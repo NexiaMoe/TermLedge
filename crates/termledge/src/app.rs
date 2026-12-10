@@ -17,7 +17,8 @@ use termledge_core::ssh_config::{export_ssh_config, import_ssh_config};
 use termledge_core::store::Store;
 use termledge_core::terminal::{
     CellPoint, ProgressKind, SmartCdTarget, TerminalEngine, TextSelection,
-    extract_command_from_prompt_line, parse_smart_cd_command, resolve_smart_cd_path,
+    extract_command_from_prompt_line, is_idle_shell_prompt, parse_smart_cd_command,
+    resolve_smart_cd_path,
 };
 use termledge_core::theme::{TerminalTheme, builtin_themes, theme_by_id};
 use termledge_core::transport::{
@@ -155,6 +156,7 @@ pub struct PaneState {
     pub last_resize_sent: Option<(u16, u16)>,
     pub resize_pending_since: Option<Instant>,
     pub last_cmd_enter_at: Option<Instant>,
+    pub last_cmd_had_prompt: bool,
     pub last_output_at: Option<Instant>,
     pub output_chunks_since_enter: u32,
     pub pending_cd_sync: Option<(SmartCdTarget, Instant)>,
@@ -558,6 +560,7 @@ impl AppController {
             last_resize_sent: None,
             resize_pending_since: None,
             last_cmd_enter_at: None,
+            last_cmd_had_prompt: false,
             last_output_at: None,
             output_chunks_since_enter: 0,
             pending_cd_sync: None,
@@ -635,6 +638,7 @@ impl AppController {
             last_resize_sent: None,
             resize_pending_since: None,
             last_cmd_enter_at: None,
+            last_cmd_had_prompt: false,
             last_output_at: None,
             output_chunks_since_enter: 0,
             pending_cd_sync: None,
@@ -700,6 +704,7 @@ impl AppController {
             last_resize_sent: None,
             resize_pending_since: None,
             last_cmd_enter_at: None,
+            last_cmd_had_prompt: false,
             last_output_at: None,
             output_chunks_since_enter: 0,
             pending_cd_sync: None,
@@ -1496,12 +1501,48 @@ impl AppController {
                 ready_cd_syncs.push((pane.id, target));
             }
 
-            // Expire fallback busy timer once output has been quiet for > 1.4s.
-            if let Some(enter_at) = pane.last_cmd_enter_at {
-                let quiet_since = pane.last_output_at.unwrap_or(enter_at).max(enter_at);
-                if now.duration_since(quiet_since) > Duration::from_millis(1400) {
+            // Clear busy state & scraped percentage immediately if the shell enters alt-screen
+            // or returns to an idle prompt.
+            if pane.engine.is_alt_screen() {
+                pane.last_cmd_enter_at = None;
+                pane.last_cmd_had_prompt = false;
+                pane.output_chunks_since_enter = 0;
+                pane.engine.clear_scraped_progress();
+            } else if let Some(enter_at) = pane.last_cmd_enter_at {
+                let output_since_enter = pane.last_output_at.is_some_and(|t| t >= enter_at);
+                if output_since_enter
+                    && now.saturating_duration_since(enter_at) >= Duration::from_millis(80)
+                    && is_idle_shell_prompt(&pane.engine.cursor_line_text())
+                {
                     pane.last_cmd_enter_at = None;
+                    pane.last_cmd_had_prompt = false;
                     pane.output_chunks_since_enter = 0;
+                    pane.engine.clear_scraped_progress();
+                } else {
+                    let quiet_since = pane.last_output_at.unwrap_or(enter_at).max(enter_at);
+                    let max_quiet = if pane.last_cmd_had_prompt {
+                        Duration::from_secs(60)
+                    } else {
+                        Duration::from_millis(1800)
+                    };
+                    if now.saturating_duration_since(quiet_since) > max_quiet {
+                        pane.last_cmd_enter_at = None;
+                        pane.last_cmd_had_prompt = false;
+                        pane.output_chunks_since_enter = 0;
+                    }
+                }
+            }
+
+            // Clear a scraped 100% progress bar once it sits idle for 1.5s, or any stale
+            // scraped progress after 6s without updates.
+            if let Some((pct, updated_at)) = pane.engine.scraped_progress() {
+                let stale_after = if pct >= 100 {
+                    Duration::from_millis(1500)
+                } else {
+                    Duration::from_secs(6)
+                };
+                if now.saturating_duration_since(updated_at) >= stale_after {
+                    pane.engine.clear_scraped_progress();
                 }
             }
 
@@ -2981,7 +3022,9 @@ impl AppController {
                                 p.pending_cd_sync = Some((cd_target, Instant::now()));
                             }
                             p.last_cmd_enter_at = None;
+                            p.last_cmd_had_prompt = false;
                             p.output_chunks_since_enter = 0;
+                            p.engine.clear_scraped_progress();
                         } else if !cmd.trim().is_empty() {
                             let osc_prog = p.engine.osc_progress();
                             if matches!(
@@ -2991,17 +3034,23 @@ impl AppController {
                             {
                                 p.engine.clear_osc_progress();
                             }
+                            p.engine.clear_scraped_progress();
                             p.last_cmd_enter_at = Some(Instant::now());
+                            p.last_cmd_had_prompt = !grid_line.trim().starts_with(cmd);
                             p.output_chunks_since_enter = 0;
                         } else {
                             p.last_cmd_enter_at = None;
+                            p.last_cmd_had_prompt = false;
                             p.output_chunks_since_enter = 0;
+                            p.engine.clear_scraped_progress();
                         }
                     }
                 } else if bytes == b"\x03" || bytes == b"\x04" {
                     p.pending_cd_sync = None;
                     p.last_cmd_enter_at = None;
+                    p.last_cmd_had_prompt = false;
                     p.output_chunks_since_enter = 0;
+                    p.engine.clear_scraped_progress();
                 }
                 if let Some(ref transport) = p.transport {
                     let _ = transport.write(&bytes);
@@ -6476,6 +6525,7 @@ fn compute_pane_progress(pane: &PaneState, enabled: bool, now: Instant) -> (i32,
     if !enabled || pane.conn_state != PaneConnState::Connected {
         return (0, 0.0);
     }
+    // 1. Explicit OSC 9;4 always takes highest priority.
     let osc = pane.engine.osc_progress();
     if osc.kind != ProgressKind::Hidden {
         return osc.to_ui();
@@ -6483,6 +6533,15 @@ fn compute_pane_progress(pane: &PaneState, enabled: bool, now: Instant) -> (i32,
     if pane.engine.is_alt_screen() {
         return (0, 0.0);
     }
+    // 2. Smart scraped inline progress (`apt update`, `apt install`, `rsync`, `scp`, `curl`, etc.)
+    if let Some((pct, updated_at)) = pane.engine.scraped_progress() {
+        let age = now.saturating_duration_since(updated_at);
+        let cmd_active = pane.engine.shell_command_running() || pane.last_cmd_enter_at.is_some();
+        if (cmd_active && age <= Duration::from_secs(6)) || age <= Duration::from_secs(2) {
+            return (1, f32::from(pct.min(100)) / 100.0);
+        }
+    }
+    // 3. Authoritative OSC 133;C busy state -> bouncing indeterminate bar after 450ms.
     if pane.engine.shell_command_running() {
         if pane
             .engine
@@ -6493,15 +6552,20 @@ fn compute_pane_progress(pane: &PaneState, enabled: bool, now: Instant) -> (i32,
         }
         return (0, 0.0);
     }
+    // 4. Fallback busy state for shells without OSC 133 (e.g. plain SSH bash).
     if !pane.engine.osc133_seen()
         && let Some(enter_at) = pane.last_cmd_enter_at
-        && let Some(out_at) = pane.last_output_at
-        && out_at >= enter_at
         && now.saturating_duration_since(enter_at) >= Duration::from_millis(450)
-        && now.saturating_duration_since(out_at) <= Duration::from_millis(1400)
-        && pane.output_chunks_since_enter >= 2
     {
-        return (3, 0.0);
+        if pane.last_cmd_had_prompt {
+            return (3, 0.0);
+        }
+        if let Some(out_at) = pane.last_output_at
+            && out_at >= enter_at
+            && now.saturating_duration_since(out_at) <= Duration::from_millis(1800)
+        {
+            return (3, 0.0);
+        }
     }
     (0, 0.0)
 }

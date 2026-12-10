@@ -290,6 +290,7 @@ struct OscScanner {
     command_started_at: Option<Instant>,
     osc_progress: TerminalProgress,
     osc_progress_updated_at: Option<Instant>,
+    just_returned_to_prompt: bool,
 }
 
 impl Default for OscScanner {
@@ -305,6 +306,7 @@ impl Default for OscScanner {
             command_started_at: None,
             osc_progress: TerminalProgress::default(),
             osc_progress_updated_at: None,
+            just_returned_to_prompt: false,
         }
     }
 }
@@ -377,6 +379,7 @@ impl OscScanner {
                 if let Some(path) = parse_osc7_uri(rest) {
                     self.osc7_seen = true;
                     self.pending_cwd = Some(path);
+                    self.just_returned_to_prompt = true;
                 }
             }
             "9" => {
@@ -390,6 +393,7 @@ impl OscScanner {
                     if !trimmed.is_empty() {
                         self.osc7_seen = true;
                         self.pending_cwd = Some(trimmed.to_string());
+                        self.just_returned_to_prompt = true;
                     }
                 }
             }
@@ -400,6 +404,7 @@ impl OscScanner {
                     "A" | "D" => {
                         self.shell_command_running = false;
                         self.command_started_at = None;
+                        self.just_returned_to_prompt = true;
                     }
                     "C" => {
                         self.shell_command_running = true;
@@ -734,6 +739,313 @@ fn normalize_posix_path(path: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrapeState {
+    Ground,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+const MAX_SCRAPE_LINE: usize = 512;
+
+/// Incremental ANSI-stripping scraper for CLI progress percentages (`apt update`, `apt install`,
+/// `rsync --progress`, `scp`, `wget`, `curl -#`, `pip`/`tqdm`, `git`, `docker`, `pacman`, etc.)
+/// that do not emit OSC 9;4. Rejects ordinary command output such as `df -h` or log files.
+struct ProgressScraper {
+    state: ScrapeState,
+    line_buf: Vec<u8>,
+    in_place: bool,
+    percent: Option<u8>,
+    updated_at: Option<Instant>,
+}
+
+impl Default for ProgressScraper {
+    fn default() -> Self {
+        Self {
+            state: ScrapeState::Ground,
+            line_buf: Vec::with_capacity(256),
+            in_place: false,
+            percent: None,
+            updated_at: None,
+        }
+    }
+}
+
+impl ProgressScraper {
+    fn clear(&mut self) {
+        self.percent = None;
+        self.updated_at = None;
+    }
+
+    fn feed(&mut self, bytes: &[u8], alt_screen: bool) {
+        if alt_screen {
+            self.clear();
+            self.line_buf.clear();
+            self.in_place = false;
+            return;
+        }
+        for &b in bytes {
+            match self.state {
+                ScrapeState::Ground => match b {
+                    0x1b => self.state = ScrapeState::Esc,
+                    b'\r' => {
+                        self.inspect_current_line();
+                        self.line_buf.clear();
+                        self.in_place = true;
+                    }
+                    b'\n' => {
+                        self.inspect_current_line();
+                        self.line_buf.clear();
+                        self.in_place = false;
+                    }
+                    0x00..=0x08 | 0x0b..=0x0c | 0x0e..=0x1f | 0x7f => {}
+                    _ => {
+                        if self.line_buf.len() < MAX_SCRAPE_LINE {
+                            self.line_buf.push(b);
+                        }
+                    }
+                },
+                ScrapeState::Esc => match b {
+                    b'[' => self.state = ScrapeState::Csi,
+                    b']' => self.state = ScrapeState::Osc,
+                    b'7' | b'8' => {
+                        // DECSC / DECRC (used by `apt` around bottom progress bar)
+                        self.inspect_current_line();
+                        self.line_buf.clear();
+                        self.in_place = true;
+                        self.state = ScrapeState::Ground;
+                    }
+                    0x1b => self.state = ScrapeState::Esc,
+                    _ => self.state = ScrapeState::Ground,
+                },
+                ScrapeState::Csi => {
+                    if (0x40..=0x7e).contains(&b) {
+                        // Cursor positioning (`H`, `f`) or erase line (`K`) marks an in-place update.
+                        if matches!(b, b'H' | b'f' | b'K') {
+                            self.inspect_current_line();
+                            self.line_buf.clear();
+                            self.in_place = true;
+                        }
+                        self.state = ScrapeState::Ground;
+                    }
+                }
+                ScrapeState::Osc => {
+                    if b == 0x07 {
+                        self.state = ScrapeState::Ground;
+                    } else if b == 0x1b {
+                        self.state = ScrapeState::OscEsc;
+                    }
+                }
+                ScrapeState::OscEsc => {
+                    if b == b'\\' {
+                        self.state = ScrapeState::Ground;
+                    } else if b == b']' {
+                        self.state = ScrapeState::Osc;
+                    } else {
+                        self.state = ScrapeState::Ground;
+                    }
+                }
+            }
+        }
+        // Also inspect any unterminated in-place line at the end of the chunk (e.g. `\r45% [Working]`).
+        self.inspect_current_line();
+    }
+
+    fn inspect_current_line(&mut self) {
+        if self.line_buf.is_empty() {
+            return;
+        }
+        let line = String::from_utf8_lossy(&self.line_buf);
+        if let Some(pct) = extract_inline_progress_percent(&line, self.in_place) {
+            self.percent = Some(pct);
+            self.updated_at = Some(Instant::now());
+        }
+    }
+}
+
+/// Extracts a `0..=100` progress percentage from a terminal progress line while rejecting
+/// ordinary output (like `df -h`, `free`, or log lines that merely contain a `%` sign).
+pub fn extract_inline_progress_percent(raw_line: &str, in_place: bool) -> Option<u8> {
+    let line = raw_line.trim();
+    if line.is_empty() || line.len() > 240 || !line.contains('%') {
+        return None;
+    }
+
+    // 1. `apt` / `apt-get` bottom progress bar: `Progress: [ 45%]` or `Progress: [100%]`
+    if let Some(idx) = line.find("Progress:") {
+        let after = &line[idx + "Progress:".len()..];
+        if let Some(open) = after.find('[')
+            && let Some(close) = after[open + 1..].find(']')
+        {
+            let inside = after[open + 1..open + 1 + close].trim();
+            if let Some(pct) = parse_trailing_percent(inside) {
+                return Some(pct);
+            }
+        }
+    }
+
+    // 2. `apt update` / `apt install` download line: `45% [Working]`, `62% [3 Packages 12 MB/20 MB 62%]`
+    if let Some(pct) = parse_leading_percent_before_bracket(line) {
+        return Some(pct);
+    }
+
+    // 3. `apt` metadata stage lines: `Reading package lists... 45%`
+    for prefix in [
+        "Reading package lists...",
+        "Building dependency tree...",
+        "Reading state information...",
+    ] {
+        if let Some(rest) = line.strip_prefix(prefix)
+            && let Some(pct) = parse_trailing_percent(rest.trim())
+        {
+            return Some(pct);
+        }
+    }
+
+    // 4. `git` clone / fetch / checkout progress lines
+    for git_stage in [
+        "Receiving objects:",
+        "Resolving deltas:",
+        "Compressing objects:",
+        "Counting objects:",
+        "Writing objects:",
+        "Updating files:",
+        "Checking out files:",
+    ] {
+        if let Some(idx) = line.find(git_stage) {
+            let after = &line[idx + git_stage.len()..];
+            if let Some(pct) = find_first_percent(after) {
+                return Some(pct);
+            }
+        }
+    }
+
+    // 5. Lines with visual progress bar glyphs (`###`, `===`, Unicode blocks `█▓▒░━▏▎▍▌▋▊▉`)
+    let has_bar_glyph = line.contains("###")
+        || line.contains("===")
+        || line.contains("==>")
+        || line.contains("-->")
+        || line.chars().any(|c| {
+            matches!(
+                c,
+                '█' | '▓' | '▒' | '░' | '━' | '╸' | '▏' | '▎' | '▍' | '▌' | '▋' | '▊' | '▉'
+            )
+        });
+    if has_bar_glyph && let Some(pct) = find_first_percent(line) {
+        return Some(pct);
+    }
+
+    // 6. In-place (`\r`-overwritten) transfer lines (`rsync --progress`, `scp`, `wget`, `curl`, `pv`)
+    if in_place {
+        let lower = line.to_ascii_lowercase();
+        let has_transfer_cue = lower.contains("b/s")
+            || lower.contains("eta")
+            || lower.contains("xfr#")
+            || lower.contains("it/s")
+            || lower.contains("kb ")
+            || lower.contains("mb ")
+            || lower.contains("gb ")
+            || lower.contains("kib")
+            || lower.contains("mib")
+            || lower.contains("gib")
+            || (line.contains('(') && line.contains('/') && line.contains(')'));
+        if has_transfer_cue && let Some(pct) = find_first_percent(line) {
+            return Some(pct);
+        }
+    }
+
+    None
+}
+
+fn parse_leading_percent_before_bracket(line: &str) -> Option<u8> {
+    let pct_idx = line.find('%')?;
+    if pct_idx == 0 || pct_idx > 6 {
+        return None;
+    }
+    let after = line[pct_idx + 1..].trim_start();
+    if !after.starts_with('[') {
+        return None;
+    }
+    parse_percent_number(&line[..pct_idx])
+}
+
+fn parse_trailing_percent(s: &str) -> Option<u8> {
+    let before = s.strip_suffix('%')?.trim();
+    parse_percent_number(before)
+}
+
+fn find_first_percent(s: &str) -> Option<u8> {
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'%' {
+            continue;
+        }
+        let mut start = idx;
+        while start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') {
+            start -= 1;
+        }
+        if start == idx {
+            continue;
+        }
+        // Reject tokens glued onto an identifier/word like `foo45%`.
+        if start > 0 && (bytes[start - 1].is_ascii_alphabetic() || bytes[start - 1] == b'_') {
+            continue;
+        }
+        if let Some(pct) = parse_percent_number(&s[start..idx]) {
+            return Some(pct);
+        }
+    }
+    None
+}
+
+fn parse_percent_number(raw: &str) -> Option<u8> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 6 {
+        return None;
+    }
+    if let Ok(v) = trimmed.parse::<u16>() {
+        return (v <= 100).then_some(v as u8);
+    }
+    if let Ok(f) = trimmed.parse::<f32>()
+        && f.is_finite()
+        && (0.0..=100.0).contains(&f)
+    {
+        return Some(f.round() as u8);
+    }
+    None
+}
+
+/// Returns `true` when `line` looks like an idle shell prompt waiting for user input
+/// (e.g. `nexia@ubuntu:~$`, `[root@box /etc]#`, `~/project ❯`, `nexia@mac ~ %`).
+/// Carefully excludes progress lines ending in `<digit>%` or `###`.
+pub fn is_idle_shell_prompt(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.len() > 140 {
+        return false;
+    }
+    if trimmed.contains("Progress:") || trimmed.contains("ETA") {
+        return false;
+    }
+    let last = match trimmed.chars().next_back() {
+        Some(c) => c,
+        None => return false,
+    };
+    let prev = trimmed.chars().rev().nth(1);
+    match last {
+        '$' | '❯' | '➜' | '›' | '»' | 'λ' => true,
+        '#' => prev != Some('#'),
+        '%' => !prev.is_some_and(|c| c.is_ascii_digit()),
+        '>' => {
+            // Avoid matching ASCII progress arrows like `===>` or `--->`.
+            !matches!(prev, Some('=' | '-' | '>'))
+                && (trimmed.contains(':') || trimmed.contains('/') || trimmed.contains('~') || trimmed.contains('@'))
+        }
+        _ => false,
+    }
+}
+
 /// Thread-safe terminal emulator wrapping `alacritty_terminal::Term`.
 /// All VT parsing runs off the UI thread; UI renderers pull immutable `TerminalSnapshot`s.
 pub struct TerminalEngine {
@@ -747,6 +1059,7 @@ struct EngineState {
     term: Term<EventProxy>,
     parser: Processor,
     osc: OscScanner,
+    scraper: ProgressScraper,
     cols: usize,
     rows: usize,
     log_file: Option<File>,
@@ -773,6 +1086,7 @@ impl TerminalEngine {
                 term,
                 parser: Processor::new(),
                 osc: OscScanner::default(),
+                scraper: ProgressScraper::default(),
                 cols,
                 rows,
                 log_file: None,
@@ -836,10 +1150,20 @@ impl TerminalEngine {
                 let _ = f.write_all(bytes);
             }
             let EngineState {
-                term, parser, osc, ..
+                term,
+                parser,
+                osc,
+                scraper,
+                ..
             } = &mut *state;
             osc.feed(bytes);
             parser.advance(term, bytes);
+            let alt = term.mode().contains(TermMode::ALT_SCREEN);
+            scraper.feed(bytes, alt);
+            // Edge-triggered: clear scraped % only when a fresh prompt or CWD sequence arrived.
+            if std::mem::take(&mut osc.just_returned_to_prompt) {
+                scraper.clear();
+            }
             self.dirty.store(true, Ordering::Release);
         }
         if let Ok(mut reply) = self.pty_reply.lock()
@@ -966,6 +1290,19 @@ impl TerminalEngine {
         if let Ok(mut state) = self.inner.lock() {
             state.osc.osc_progress = TerminalProgress::default();
             state.osc.osc_progress_updated_at = None;
+        }
+    }
+
+    pub fn scraped_progress(&self) -> Option<(u8, Instant)> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|s| Some((s.scraper.percent?, s.scraper.updated_at?)))
+    }
+
+    pub fn clear_scraped_progress(&self) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.scraper.clear();
         }
     }
 
@@ -1446,5 +1783,64 @@ mod tests {
             .as_deref(),
             Some("/opt/app")
         );
+    }
+
+    #[test]
+    fn progress_scraper_handles_apt_rsync_curl_git_and_rejects_df() {
+        // apt install CSI-positioned bottom bar
+        let engine = TerminalEngine::new(80, 24, 100);
+        engine.advance(b"\x1b7\x1b[24;0f\x1b[42m\x1b[30mProgress: [ 42%]\x1b[49m\x1b[39m [####......]\x1b8");
+        assert_eq!(engine.scraped_progress().map(|(p, _)| p), Some(42));
+
+        // apt update download line
+        engine.advance(b"\r68% [3 Packages 12.4 MB/18.2 MB 68%]");
+        assert_eq!(engine.scraped_progress().map(|(p, _)| p), Some(68));
+
+        // apt metadata reading line
+        assert_eq!(
+            extract_inline_progress_percent("Reading package lists... 85%", false),
+            Some(85)
+        );
+
+        // curl -# / tqdm / wget / git / rsync / scp
+        assert_eq!(
+            extract_inline_progress_percent("##################### 54.6%", true),
+            Some(55)
+        );
+        assert_eq!(
+            extract_inline_progress_percent("Downloading 73%|█████████   | 73/100", true),
+            Some(73)
+        );
+        assert_eq!(
+            extract_inline_progress_percent("Receiving objects:  91% (910/1000)", false),
+            Some(91)
+        );
+        assert_eq!(
+            extract_inline_progress_percent("  12,345,678  67%   12.3MB/s    0:00:03 (xfr#1)", true),
+            Some(67)
+        );
+        assert_eq!(
+            extract_inline_progress_percent("archive.tar.gz   82%   10MB   2.1MB/s   00:02 ETA", true),
+            Some(82)
+        );
+
+        // Ordinary output like `df -h` or random logs must NOT trigger progress
+        assert_eq!(
+            extract_inline_progress_percent("/dev/sda1       50G   25G   25G  50% /", false),
+            None
+        );
+        assert_eq!(
+            extract_inline_progress_percent("CPU usage is at 80% today", false),
+            None
+        );
+
+        // Idle prompt detector accepts real prompts and rejects progress output
+        assert!(is_idle_shell_prompt("nexia@ubuntu:~$ "));
+        assert!(is_idle_shell_prompt("root@server:/etc#"));
+        assert!(is_idle_shell_prompt("~/project ❯"));
+        assert!(is_idle_shell_prompt("nexia@mac ~ %"));
+        assert!(!is_idle_shell_prompt("Progress: [ 45%]"));
+        assert!(!is_idle_shell_prompt("Reading package lists... 45%"));
+        assert!(!is_idle_shell_prompt("########"));
     }
 }

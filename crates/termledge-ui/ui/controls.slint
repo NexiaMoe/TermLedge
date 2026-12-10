@@ -71,14 +71,18 @@ export component ProgressStrip inherits Rectangle {
         animate background { duration: 160ms; }
     }
 
+    // Indeterminate: a pill ping-pongs between the track edges. Position follows
+    // (1 - cos θ) / 2 over one 2000ms cycle, so it eases out of and into each
+    // turnaround and never leaves the track. animation-tick() only lives while
+    // this branch exists (state == 3), keeping idle cost at zero.
     if root.state == 3: Rectangle {
-        property <float> t: mod(animation-tick(), 1400ms) / 1400ms;
-        property <float> eased: self.t * self.t * (3 - 2 * self.t);
-        width: max(32px, parent.width * 0.3);
+        property <float> phase: mod(animation-tick(), 2000ms) / 2000ms;
+        property <float> sweep: (1 - cos(self.phase * 360deg)) / 2;
+        width: clamp(parent.width * 0.22, min(parent.width, 24px), 180px);
         height: parent.height;
-        x: -self.width + (parent.width + self.width) * self.eased;
+        x: (parent.width - self.width) * self.sweep;
         border-radius: parent.border-radius;
-        background: @linear-gradient(90deg, Theme.accent.with-alpha(0) 0%, Theme.accent 35%, Theme.accent 65%, Theme.accent.with-alpha(0) 100%);
+        background: @linear-gradient(90deg, Theme.accent.with-alpha(0.55) 0%, Theme.accent 28%, Theme.accent 72%, Theme.accent.with-alpha(0.55) 100%);
     }
 }
 

@@ -1055,6 +1055,27 @@ fn regression_explorer_cwd_sync_smart_filter_and_terminal_progress() {
         .advance(b"\x1b]133;D;0\x07");
     assert_eq!(ctrl.effective_pane_progress(pid, later), (0, 0.0));
 
+    // 8. Inline scraped progress from `apt install` drives determinate 0-100% bar without OSC 9;4
+    ctrl.panes
+        .get(&pid)
+        .unwrap()
+        .engine
+        .advance(b"\x1b7\x1b[24;0f\x1b[42mProgress: [ 73%]\x1b[49m\x1b8");
+    let (st, val) = ctrl.effective_pane_progress(pid, std::time::Instant::now());
+    assert_eq!(st, 1);
+    assert!((val - 0.73).abs() < 0.001);
+
+    // 9. Returning to OSC 7 / prompt clears scraped progress
+    ctrl.panes
+        .get(&pid)
+        .unwrap()
+        .engine
+        .advance(b"\x1b]133;A\x07");
+    assert_eq!(
+        ctrl.effective_pane_progress(pid, std::time::Instant::now()),
+        (0, 0.0)
+    );
+
     ctrl.close_pane(pid);
     let _ = std::fs::remove_dir_all(&root);
 }
