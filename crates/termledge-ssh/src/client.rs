@@ -36,7 +36,7 @@ pub enum SshError {
     HostKeyRejected,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SshConnectConfig {
     pub host_label: String,
     pub hostname: String,
@@ -49,6 +49,27 @@ pub struct SshConnectConfig {
     pub keepalive_secs: u16,
     pub cols: u16,
     pub rows: u16,
+}
+
+impl std::fmt::Debug for SshConnectConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshConnectConfig")
+            .field("host_label", &self.host_label)
+            .field("hostname", &self.hostname)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("identity_file", &self.identity_file)
+            .field(
+                "key_passphrase",
+                &self.key_passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("proxy", &self.proxy)
+            .field("keepalive_secs", &self.keepalive_secs)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .finish()
+    }
 }
 
 enum SshCommand {

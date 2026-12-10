@@ -55,7 +55,7 @@ impl EnvTag {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProxyConfig {
     #[default]
@@ -76,6 +76,42 @@ pub enum ProxyConfig {
         username: Option<String>,
         password: Option<String>,
     },
+}
+
+impl std::fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::JumpHost { target } => f
+                .debug_struct("JumpHost")
+                .field("target", target)
+                .finish(),
+            Self::Http {
+                host,
+                port,
+                username,
+                password,
+            } => f
+                .debug_struct("Http")
+                .field("host", host)
+                .field("port", port)
+                .field("username", username)
+                .field("password", &password.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::Socks5 {
+                host,
+                port,
+                username,
+                password,
+            } => f
+                .debug_struct("Socks5")
+                .field("host", host)
+                .field("port", port)
+                .field("username", username)
+                .field("password", &password.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,7 +153,7 @@ impl Default for SerialConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Host {
     pub id: String,
     pub workspace_id: String,
@@ -142,6 +178,34 @@ pub struct Host {
     pub last_local_dir: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl std::fmt::Debug for Host {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Host")
+            .field("id", &self.id)
+            .field("workspace_id", &self.workspace_id)
+            .field("folder", &self.folder)
+            .field("name", &self.name)
+            .field("protocol", &self.protocol)
+            .field("hostname", &self.hostname)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("identity_file", &self.identity_file)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("proxy", &self.proxy)
+            .field("keepalive_secs", &self.keepalive_secs)
+            .field("serial", &self.serial)
+            .field("env_tag", &self.env_tag)
+            .field("os_id", &self.os_id)
+            .field("os_pretty_name", &self.os_pretty_name)
+            .field("icon_override", &self.icon_override)
+            .field("last_remote_dir", &self.last_remote_dir)
+            .field("last_local_dir", &self.last_local_dir)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 impl Host {

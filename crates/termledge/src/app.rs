@@ -2690,6 +2690,10 @@ impl AppController {
                     .to_string_lossy()
                     .into_owned()
             };
+            // Never inject paths containing control characters (\r, \n, \0, ESC) into a PTY.
+            if clean_dir.chars().any(|c| c.is_control()) {
+                return;
+            }
             let cmd = if !is_remote && cfg!(target_os = "windows") {
                 if pane.title.to_ascii_lowercase().contains("cmd") {
                     format!("cd /d \"{}\"\r", clean_dir.replace('"', "\"\""))
@@ -4354,7 +4358,7 @@ impl AppController {
             return;
         }
         let trimmed = raw_path.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
             return;
         }
         let Some(is_remote) = self.panes.get(&pane_id).map(|p| p.ssh_config.is_some()) else {

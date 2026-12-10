@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Per-workspace sync backend configuration stored as JSON in `WorkspaceProfile.sync_target`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SyncTargetConfig {
     #[default]
@@ -36,6 +36,70 @@ pub enum SyncTargetConfig {
         url: String,
         bearer_token: String,
     },
+}
+
+impl std::fmt::Debug for SyncTargetConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Off => f.write_str("Off"),
+            Self::GoogleDrive {
+                client_id,
+                access_token,
+                refresh_token,
+                file_id,
+                api_base_url,
+                token_endpoint,
+            } => f
+                .debug_struct("GoogleDrive")
+                .field("client_id", client_id)
+                .field(
+                    "access_token",
+                    &access_token.as_ref().map(|_| "[REDACTED]"),
+                )
+                .field(
+                    "refresh_token",
+                    &refresh_token.as_ref().map(|_| "[REDACTED]"),
+                )
+                .field("file_id", file_id)
+                .field("api_base_url", api_base_url)
+                .field("token_endpoint", token_endpoint)
+                .finish(),
+            Self::WebDav {
+                url,
+                username,
+                password: _,
+            } => f
+                .debug_struct("WebDav")
+                .field("url", url)
+                .field("username", username)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::S3 {
+                endpoint,
+                bucket,
+                region,
+                access_key,
+                secret_key: _,
+                object_key,
+            } => f
+                .debug_struct("S3")
+                .field("endpoint", endpoint)
+                .field("bucket", bucket)
+                .field("region", region)
+                .field("access_key", access_key)
+                .field("secret_key", &"[REDACTED]")
+                .field("object_key", object_key)
+                .finish(),
+            Self::Rest {
+                url,
+                bearer_token: _,
+            } => f
+                .debug_struct("Rest")
+                .field("url", url)
+                .field("bearer_token", &"[REDACTED]")
+                .finish(),
+        }
+    }
 }
 
 impl SyncTargetConfig {

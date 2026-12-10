@@ -102,6 +102,14 @@ impl RemoteEditManager {
         let temp_dir = tempfile::Builder::new()
             .prefix("termledge-edit-")
             .tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                temp_dir.path(),
+                std::fs::Permissions::from_mode(0o700),
+            );
+        }
         let temp_root = std::fs::canonicalize(temp_dir.path())
             .unwrap_or_else(|_| temp_dir.path().to_path_buf());
 
@@ -170,8 +178,18 @@ impl RemoteEditManager {
         let filename = sanitize_filename(&remote_path);
         let slot_dir = self.temp_root.join(Uuid::new_v4().simple().to_string());
         tokio::fs::create_dir_all(&slot_dir).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&slot_dir, std::fs::Permissions::from_mode(0o700));
+        }
         let local_path = slot_dir.join(filename);
         tokio::fs::write(&local_path, &initial_bytes).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&local_path, std::fs::Permissions::from_mode(0o600));
+        }
 
         let canonical_local = std::fs::canonicalize(&local_path).unwrap_or(local_path);
 
@@ -405,12 +423,49 @@ fn sanitize_filename(remote_path: &str) -> String {
         .next()
         .filter(|s| !s.is_empty() && *s != "." && *s != "..")
         .unwrap_or("remote_file");
-    base.chars()
+    let cleaned: String = base
+        .chars()
         .map(|c| match c {
-            '/' | '\\' | '\0' => '_',
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
             other => other,
         })
-        .collect()
+        .collect();
+    let trimmed = cleaned.trim_end_matches([' ', '.']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "remote_file".to_string();
+    }
+    let stem = trimmed.split('.').next().unwrap_or("");
+    let is_windows_reserved = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_windows_reserved {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 #[cfg(test)]
