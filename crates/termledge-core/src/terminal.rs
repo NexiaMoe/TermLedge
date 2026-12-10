@@ -538,22 +538,40 @@ fn parse_osc9_4_progress(sub: &str) -> Option<TerminalProgress> {
 }
 
 /// Extracts the typed command portion from a terminal cursor line containing a shell prompt.
-/// Recognizes common prompt endings (`$ `, `# `, `% `, `❯ `, `➜ `, `› `, `» `, `λ `) while
-/// avoiding false splits inside quoted arguments.
+/// Recognizes Unix prompts (`$ `, `# `, `% `, `❯ `, `➜ `, `› `, `» `, `λ `) as well as
+/// Windows PowerShell (`PS C:\Users\name> cmd`) and CMD (`C:\Users\name>cmd`) prompts.
 pub fn extract_command_from_prompt_line(line: &str) -> &str {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return "";
     }
-    if trimmed == "cd"
-        || trimmed.starts_with("cd ")
-        || trimmed.starts_with("cd\t")
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "cd"
+        || lower.starts_with("cd ")
+        || lower.starts_with("cd\t")
+        || lower.starts_with("set-location ")
+        || lower.starts_with("set-location\t")
     {
         return trimmed;
     }
     for delim in ["$ ", "# ", "% ", "❯ ", "➜ ", "› ", "» ", "λ "] {
         if let Some(pos) = trimmed.find(delim) {
             let candidate = trimmed[pos + delim.len()..].trim();
+            if !candidate.is_empty() {
+                return candidate;
+            }
+        }
+    }
+    // Windows PowerShell (`PS C:\Users\nexia> cmd`) and CMD (`C:\Users\nexia>cmd`) prompts.
+    if let Some(pos) = trimmed.find('>') {
+        let prefix = trimmed[..pos].trim();
+        let looks_win_prompt = prefix.starts_with("PS ")
+            || prefix == "PS"
+            || (prefix.len() >= 2
+                && prefix.as_bytes()[0].is_ascii_alphabetic()
+                && prefix.as_bytes()[1] == b':');
+        if looks_win_prompt {
+            let candidate = trimmed[pos + 1..].trim();
             if !candidate.is_empty() {
                 return candidate;
             }
@@ -629,10 +647,15 @@ pub fn parse_smart_cd_command(raw: &str) -> Option<SmartCdTarget> {
         // Unquoted context
         match ch {
             '\\' => {
-                if i + 1 >= chars.len() {
-                    return None;
+                // Keep Windows path separators (`C:\Users`, `..\foo`) literal while still
+                // honoring POSIX backslash escapes before spaces/quotes/backslashes.
+                if i + 1 < chars.len()
+                    && matches!(chars[i + 1], ' ' | '\'' | '"' | '\\')
+                {
+                    escaped = true;
+                } else {
+                    cur.push('\\');
                 }
-                escaped = true;
                 in_token = true;
             }
             '\'' => {
@@ -669,8 +692,8 @@ pub fn parse_smart_cd_command(raw: &str) -> Option<SmartCdTarget> {
         tokens.push(cur);
     }
 
-    let first = tokens.first()?;
-    if first != "cd" {
+    let first = tokens.first()?.to_ascii_lowercase();
+    if !matches!(first.as_str(), "cd" | "chdir" | "set-location") {
         return None;
     }
 
@@ -681,7 +704,7 @@ pub fn parse_smart_cd_command(raw: &str) -> Option<SmartCdTarget> {
             idx += 1;
             break;
         }
-        if matches!(tok, "-L" | "-P" | "-e" | "-@") {
+        if matches!(tok, "-L" | "-P" | "-e" | "-@" | "/d" | "/D") {
             idx += 1;
             continue;
         }
@@ -709,14 +732,20 @@ pub fn parse_smart_cd_command(raw: &str) -> Option<SmartCdTarget> {
     }
 }
 
-/// Resolves a [`SmartCdTarget`] into a normalized POSIX path against `current_dir`, `home_dir`,
-/// and `prev_dir`.
+/// Resolves a [`SmartCdTarget`] into a normalized path (POSIX or Windows) against
+/// `current_dir`, `home_dir`, and `prev_dir`.
 pub fn resolve_smart_cd_path(
     target: &SmartCdTarget,
     current_dir: &str,
     home_dir: Option<&str>,
     prev_dir: Option<&str>,
 ) -> Option<String> {
+    let is_windows = is_windows_drive_path(current_dir)
+        || home_dir.is_some_and(is_windows_drive_path)
+        || matches!(target, SmartCdTarget::Path(raw) if is_windows_drive_path(raw));
+    if is_windows {
+        return resolve_smart_cd_windows(target, current_dir, home_dir, prev_dir);
+    }
     match target {
         SmartCdTarget::Home => home_dir.filter(|h| !h.is_empty()).map(normalize_posix_path),
         SmartCdTarget::Previous => prev_dir.filter(|p| !p.is_empty()).map(normalize_posix_path),
@@ -741,6 +770,79 @@ pub fn resolve_smart_cd_path(
             };
             Some(normalize_posix_path(&expanded))
         }
+    }
+}
+
+fn is_windows_drive_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn resolve_smart_cd_windows(
+    target: &SmartCdTarget,
+    current_dir: &str,
+    home_dir: Option<&str>,
+    prev_dir: Option<&str>,
+) -> Option<String> {
+    match target {
+        SmartCdTarget::Home => home_dir.filter(|h| !h.is_empty()).map(normalize_windows_path),
+        SmartCdTarget::Previous => prev_dir.filter(|p| !p.is_empty()).map(normalize_windows_path),
+        SmartCdTarget::Path(raw) => {
+            let expanded = if raw == "~" {
+                home_dir?.to_string()
+            } else if let Some(suffix) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+            {
+                let home = home_dir?.trim_end_matches(['\\', '/']);
+                format!("{home}\\{suffix}")
+            } else if raw.starts_with('~') {
+                return None;
+            } else if is_windows_drive_path(raw) {
+                raw.clone()
+            } else if raw.starts_with('\\') || raw.starts_with('/') {
+                let drive = current_dir
+                    .get(..2)
+                    .filter(|p| is_windows_drive_path(p))
+                    .or_else(|| home_dir.and_then(|h| h.get(..2)).filter(|p| is_windows_drive_path(p)))?;
+                format!("{drive}{raw}")
+            } else {
+                let base = if current_dir.is_empty() {
+                    home_dir?
+                } else {
+                    current_dir
+                };
+                format!("{}\\{raw}", base.trim_end_matches(['\\', '/']))
+            };
+            Some(normalize_windows_path(&expanded))
+        }
+    }
+}
+
+fn normalize_windows_path(path: &str) -> String {
+    let clean = path
+        .strip_prefix(r"\\?\")
+        .unwrap_or(path);
+    let (prefix, rest) = if is_windows_drive_path(clean) {
+        let drive = clean[..1].to_ascii_uppercase();
+        (format!("{drive}:"), &clean[2..])
+    } else {
+        (String::new(), clean)
+    };
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rest.split(['\\', '/']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        format!("{prefix}\\")
+    } else if prefix.is_empty() {
+        stack.join("\\")
+    } else {
+        format!("{prefix}\\{}", stack.join("\\"))
     }
 }
 
@@ -923,6 +1025,17 @@ fn has_shell_prompt_prefix(raw_line: &str) -> bool {
             }
         }
     }
+    if let Some(pos) = trimmed.find('>') {
+        let prefix = trimmed[..pos].trim();
+        if !prefix.is_empty()
+            && prefix.len() <= 80
+            && (prefix.starts_with("PS ")
+                || prefix == "PS"
+                || is_windows_drive_path(prefix))
+        {
+            return true;
+        }
+    }
     false
 }
 
@@ -1054,6 +1167,16 @@ pub fn looks_like_terminal_error(raw_line: &str) -> bool {
         "build failed",
         "compilation failed",
         "panicked at ",
+        // Windows PowerShell & CMD error signatures
+        "is not recognized as the name of a cmdlet",
+        "is not recognized as an internal or external command",
+        "fullyqualifiederrorid",
+        "cannot find path ",
+        "the system cannot find the path specified",
+        "the system cannot find the file specified",
+        "access is denied.",
+        "unable to connect to the remote server",
+        "running scripts is disabled on this system",
     ] {
         if lower.contains(phrase) {
             return true;
@@ -2105,11 +2228,48 @@ mod tests {
         // Normal output, echoed prompt commands, and URLs with `?` must NOT trigger Question or Error
         engine.advance(b"nexia@Ajis-MacBook-Pro ~ % echo \"error: hello\"\r\n");
         assert_eq!(engine.take_attention_event(), None);
+        engine.advance(b"PS C:\\Users\\nexia> echo \"error: hello\"\r\n");
+        assert_eq!(engine.take_attention_event(), None);
         engine.advance(b"nexia@Ajis-MacBook-Pro ~ % error: typing");
         assert_eq!(engine.take_attention_event(), None);
         engine.advance(b"\r\nFetched https://example.com/pkg?version=1\r\n");
         assert_eq!(engine.take_attention_event(), None);
         engine.advance(b"All 42 packages are up to date.\r\n");
         assert_eq!(engine.take_attention_event(), None);
+
+        // Windows PowerShell & CMD prompt extraction, cd resolution, idle check, and errors
+        assert_eq!(
+            extract_command_from_prompt_line("PS C:\\Users\\nexia> Start-Sleep 5"),
+            "Start-Sleep 5"
+        );
+        assert_eq!(
+            extract_command_from_prompt_line("C:\\Users\\nexia>cd ..\\Public"),
+            "cd ..\\Public"
+        );
+        assert!(is_idle_shell_prompt("PS C:\\Users\\nexia>"));
+        assert!(is_idle_shell_prompt("C:\\Users\\nexia>"));
+        let win_cd = parse_smart_cd_command("cd ..\\Public").expect("windows cd accepted");
+        assert_eq!(
+            resolve_smart_cd_path(&win_cd, "C:\\Users\\nexia", Some("C:\\Users\\nexia"), None)
+                .as_deref(),
+            Some("C:\\Users\\Public")
+        );
+        let win_drive = parse_smart_cd_command("cd /d D:\\Projects\\app").expect("cmd /d accepted");
+        assert_eq!(
+            resolve_smart_cd_path(
+                &win_drive,
+                "C:\\Users\\nexia",
+                Some("C:\\Users\\nexia"),
+                None
+            )
+            .as_deref(),
+            Some("D:\\Projects\\app")
+        );
+        engine.advance(
+            b"foo : The term 'foo' is not recognized as the name of a cmdlet, function.\r\n",
+        );
+        assert_eq!(engine.take_attention_event(), Some(TerminalAttention::Error));
+        engine.advance(b"'bar' is not recognized as an internal or external command,\r\n");
+        assert_eq!(engine.take_attention_event(), Some(TerminalAttention::Error));
     }
 }

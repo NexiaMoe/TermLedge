@@ -2618,7 +2618,22 @@ impl AppController {
             && pane.pending_host_key.is_none()
             && let Some(ref transport) = pane.transport
         {
-            let cmd = format!("cd {}\r", shell_quote_single(&dir));
+            let clean_dir = if is_remote {
+                dir
+            } else {
+                clean_local_path(PathBuf::from(&dir))
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let cmd = if !is_remote && cfg!(target_os = "windows") {
+                if pane.title.to_ascii_lowercase().contains("cmd") {
+                    format!("cd /d \"{}\"\r", clean_dir.replace('"', "\"\""))
+                } else {
+                    format!("cd '{}'\r", clean_dir.replace('\'', "''"))
+                }
+            } else {
+                format!("cd {}\r", shell_quote_single(&clean_dir))
+            };
             let _ = transport.write(cmd.as_bytes());
         }
     }
