@@ -27,6 +27,8 @@ export global Shell {
     // Pace of the question and error alerts on tab progress lines. 0=Slow, 1=Normal, 2=Fast.
     // Mirrors Settings.terminal-alert-speed, which this file cannot import.
     in-out property <int> alert-speed: 1;
+    // Newer release version shown as a pill in the top bar, e.g. "0.2.0". Empty: up to date or dismissed.
+    in property <string> update-version;
 
     // (key text, control, alt, shift, meta) -> handled
     callback route-key(string, bool, bool, bool, bool) -> bool;
@@ -44,6 +46,8 @@ export global Shell {
     callback close-window();
     // Left button pressed on the empty part of the top bar. The host begins moving the window.
     callback start-window-drag();
+    // Opens the GitHub release page for `update-version`.
+    callback open-update-release();
 
     // Replaced when the host installs its own handler, which then owns `sidebar-visible`.
     toggle-sidebar => {
@@ -310,6 +314,73 @@ component CountPill inherits Rectangle {
     }
 }
 
+// Quiet accent pill in the top bar announcing a newer release; clicking opens its GitHub page.
+component UpdatePill inherits Rectangle {
+    in property <string> version;
+    callback clicked;
+
+    height: 22px;
+    horizontal-stretch: 0;
+    border-radius: 11px;
+    background: touch.pressed ? Theme.accent.with-alpha(0.36) : touch.has-hover ? Theme.accent.with-alpha(0.30) : Theme.accent-soft;
+    animate background { duration: 120ms; easing: ease-out; }
+
+    accessible-role: button;
+    accessible-label: "Update available: version " + root.version + ". Open GitHub release";
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 9px;
+        spacing: 4px;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: Icons.download;
+                size: 12px;
+                colorize: Theme.accent;
+            }
+        }
+
+        Text {
+            text: "Update v" + root.version;
+            color: Theme.accent;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    Tooltip {
+        Rectangle {
+            background: Theme.raised;
+            border-radius: 5px;
+            border-width: 1px;
+            border-color: Theme.border;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 5px;
+                padding-bottom: 5px;
+                Text {
+                    text: "Update available — open GitHub release";
+                    color: Theme.text;
+                    font-size: 12px;
+                }
+            }
+        }
+    }
+}
+
 component WindowButton inherits Rectangle {
     in property <image> icon;
     in property <string> label;
@@ -505,6 +576,13 @@ export component TopBar inherits Rectangle {
                     if Shell.platform == 0: Keycap {
                         text: "⌘K";
                     }
+                }
+            }
+
+            if Shell.update-version != "": UpdatePill {
+                version: Shell.update-version;
+                clicked => {
+                    Shell.open-update-release();
                 }
             }
 

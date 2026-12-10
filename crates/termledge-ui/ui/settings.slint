@@ -38,6 +38,17 @@ export global Settings {
     in-out property <bool> restore-tabs: true;
     in-out property <bool> confirm-close: true;
 
+    // Updates
+    // Query GitHub releases for a newer version on startup.
+    in-out property <bool> auto-check-updates: true;
+    in property <string> current-version: "0.1.0";
+    // Tag of the newest release (without the leading "v"). Empty until a check finds one.
+    in property <string> update-latest-version;
+    // Result of the last check, e.g. "Up to date" or "v0.2.0 available". Empty hides it.
+    in property <string> update-status;
+    in property <bool> update-checking: false;
+    in property <bool> update-available: false;
+
     // Terminal
     in-out property <string> default-shell;
     in-out property <int> scrollback-lines: 10000;
@@ -93,6 +104,9 @@ export global Settings {
     callback set-bg-image-fit(int);
     callback set-restore-tabs(bool);
     callback set-confirm-close(bool);
+    callback set-auto-check-updates(bool);
+    callback check-for-updates();
+    callback open-update-release();
     callback set-default-shell(string);
     callback set-scrollback-lines(int);
     callback set-copy-on-select(bool);
@@ -450,6 +464,78 @@ component GeneralPage inherits VerticalLayout {
         Label {
             text: "Ask before closing a tab or pane that is still connected";
             color: Theme.text-2;
+        }
+    }
+
+    Rule { }
+
+    SettingRow {
+        label: "Check for updates";
+        Switch {
+            label: "Check for updates on startup";
+            checked: Settings.auto-check-updates;
+            toggled(on) => {
+                Settings.auto-check-updates = on;
+                Settings.set-auto-check-updates(on);
+            }
+        }
+
+        Label {
+            text: "Check GitHub releases on startup";
+            color: Theme.text-2;
+        }
+    }
+
+    SettingRow {
+        label: "Version";
+        // Current version as a quiet chip, so it reads as a value rather than a control.
+        Rectangle {
+            height: 22px;
+            horizontal-stretch: 0;
+            border-radius: 5px;
+            background: Theme.control;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            accessible-role: text;
+            accessible-label: "Current version " + Settings.current-version;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                Text {
+                    text: "v" + Settings.current-version;
+                    color: Theme.text;
+                    font-size: 12px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+        }
+
+        // The buttons come before the status so they never shift while the status text changes;
+        // the status takes the leftover width and elides, so the row never overflows.
+        Button {
+            text: "Check now";
+            busy: Settings.update-checking;
+            enabled: !Settings.update-checking;
+            clicked => {
+                Settings.check-for-updates();
+            }
+        }
+
+        if Settings.update-available: Button {
+            kind: 1;
+            text: "Download v" + Settings.update-latest-version;
+            clicked => {
+                Settings.open-update-release();
+            }
+        }
+
+        if Settings.update-status != "": Label {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: Settings.update-status;
+            color: Settings.update-available ? Theme.accent : Theme.text-2;
         }
     }
 }

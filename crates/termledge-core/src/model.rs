@@ -348,6 +348,8 @@ pub struct AppSettings {
     pub terminal_alert_question_secs: u16,
     /// Seconds to display the red error wave (0 = until user input).
     pub terminal_alert_error_secs: u16,
+    /// Automatically check GitHub Releases for newer versions on startup.
+    pub auto_check_updates: bool,
 }
 
 fn default_mono_font() -> &'static str {
@@ -407,6 +409,7 @@ impl Default for AppSettings {
             terminal_alert_speed: 1,
             terminal_alert_question_secs: 10,
             terminal_alert_error_secs: 10,
+            auto_check_updates: true,
         }
     }
 }

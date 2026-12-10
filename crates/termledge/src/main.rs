@@ -116,6 +116,9 @@ fn main() -> anyhow::Result<()> {
         c.open_hosts_tab();
         c.sync_settings_ui(&app);
         c.sync_ui(&app);
+        if c.settings.auto_check_updates {
+            c.start_update_check(false);
+        }
     }
 
     wire_shell(&app, ctrl.clone());
@@ -156,6 +159,11 @@ fn main() -> anyhow::Result<()> {
 
 fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     let shell = app.global::<Shell>();
+
+    let c = ctrl.clone();
+    shell.on_open_update_release(move || {
+        c.borrow().open_update_release();
+    });
 
     let w = app.as_weak();
     let c = ctrl.clone();
@@ -1103,6 +1111,28 @@ fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
         let mut st = c.borrow_mut();
         st.settings.confirm_close = on;
         st.save_settings();
+    });
+
+    let c = ctrl.clone();
+    s.on_set_auto_check_updates(move |on| {
+        let mut st = c.borrow_mut();
+        st.settings.auto_check_updates = on;
+        st.save_settings();
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    s.on_check_for_updates(move || {
+        let mut st = c.borrow_mut();
+        st.start_update_check(true);
+        if let Some(a) = w.upgrade() {
+            st.sync_update_ui(&a);
+        }
+    });
+
+    let c = ctrl.clone();
+    s.on_open_update_release(move || {
+        c.borrow().open_update_release();
     });
 
     let c = ctrl.clone();

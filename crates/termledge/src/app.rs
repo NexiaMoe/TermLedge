@@ -1,5 +1,6 @@
 use crate::keymap::encode_terminal_key;
 use crate::renderer::{PaneSurface, TerminalRasterizer};
+use crate::update::{CURRENT_VERSION, GITHUB_RELEASES_URL, UpdateInfo, check_github_release};
 use slint::winit_030::WinitWindowAccessor;
 use slint::{Color, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use std::collections::{HashMap, HashSet};
@@ -113,6 +114,10 @@ pub enum RuntimeMessage {
     GoogleOAuthFailed {
         workspace_id: String,
         error: String,
+    },
+    UpdateCheckFinished {
+        manual: bool,
+        result: Result<UpdateInfo, String>,
     },
 }
 
@@ -251,6 +256,10 @@ pub struct AppController {
     pub last_applied_blur: Option<(bool, bool)>,
     pub cursor_blink_epoch: Instant,
     pub last_cursor_blink_on: bool,
+    pub update_checking: bool,
+    pub update_info: Option<UpdateInfo>,
+    pub update_status: String,
+    pub update_ui_dirty: bool,
     pub ui_dirty: bool,
 }
 
@@ -398,6 +407,10 @@ impl AppController {
             last_applied_blur: None,
             cursor_blink_epoch: Instant::now(),
             last_cursor_blink_on: true,
+            update_checking: false,
+            update_info: None,
+            update_status: String::new(),
+            update_ui_dirty: true,
             ui_dirty: true,
         }
     }
@@ -1532,6 +1545,29 @@ impl AppController {
                     self.sync_ui_dirty = true;
                     self.ui_dirty = true;
                 }
+                RuntimeMessage::UpdateCheckFinished { manual, result } => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(info) => {
+                            if info.update_available {
+                                self.update_status =
+                                    format!("Update available: v{}", info.latest_version);
+                            } else if manual {
+                                self.update_status = "Up to date".to_string();
+                            } else {
+                                self.update_status.clear();
+                            }
+                            self.update_info = Some(info);
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.update_status = err;
+                            }
+                        }
+                    }
+                    self.update_ui_dirty = true;
+                    self.ui_dirty = true;
+                }
             }
         }
         changed
@@ -2153,6 +2189,55 @@ impl AppController {
             self.sync_ui_dirty = false;
             self.sync_state_to_ui(app);
         }
+        if self.update_ui_dirty {
+            self.update_ui_dirty = false;
+            self.sync_update_ui(app);
+        }
+    }
+
+    pub fn sync_update_ui(&self, app: &AppWindow) {
+        let s = app.global::<Settings>();
+        s.set_auto_check_updates(self.settings.auto_check_updates);
+        s.set_current_version(CURRENT_VERSION.into());
+        s.set_update_checking(self.update_checking);
+        s.set_update_status(self.update_status.clone().into());
+        let (available, latest) = match self.update_info.as_ref() {
+            Some(info) if info.update_available => (true, info.latest_version.clone()),
+            _ => (false, String::new()),
+        };
+        s.set_update_available(available);
+        s.set_update_latest_version(latest.clone().into());
+        app.global::<Shell>().set_update_version(latest.into());
+    }
+
+    pub fn start_update_check(&mut self, manual: bool) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.update_status = "Checking…".to_string();
+        }
+        self.update_ui_dirty = true;
+        self.ui_dirty = true;
+
+        let tx = self.msg_tx.clone();
+        let (wake_cb, wake_pending) = self.wake_handle();
+        self.runtime.spawn(async move {
+            let result = check_github_release(None).await;
+            let _ = tx.send(RuntimeMessage::UpdateCheckFinished { manual, result });
+            trigger_wake(&wake_cb, &wake_pending);
+        });
+    }
+
+    pub fn open_update_release(&self) {
+        let url = self
+            .update_info
+            .as_ref()
+            .filter(|i| i.update_available)
+            .map(|i| i.release_url.as_str())
+            .unwrap_or(GITHUB_RELEASES_URL);
+        let _ = open::that_detached(url);
     }
 
     pub fn sync_hosts_home(&self, app: &AppWindow) {
@@ -3047,6 +3132,8 @@ impl AppController {
         });
         s.set_restore_tabs(self.settings.restore_tabs);
         s.set_confirm_close(self.settings.confirm_close);
+        s.set_auto_check_updates(self.settings.auto_check_updates);
+        self.sync_update_ui(app);
         s.set_default_shell(self.settings.default_shell.clone().into());
         s.set_scrollback_lines(self.settings.scrollback_lines as i32);
         s.set_copy_on_select(self.settings.copy_on_select);
