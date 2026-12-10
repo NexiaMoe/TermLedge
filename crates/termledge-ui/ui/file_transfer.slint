@@ -406,6 +406,9 @@ component TransferRow inherits Rectangle {
 }
 
 export component FileTransferPanel inherits Rectangle {
+    // True when the panel fills a File Transfer tab (on the translucent `Theme.canvas`) rather than
+    // sitting on the opaque Tools overlay card.
+    in property <bool> in-tab;
     // The pane that New Folder, Rename and Delete act on.
     property <bool> remote-active;
     // Entries last clicked in each pane. Only trusted while their path still matches the selection.
@@ -706,7 +709,9 @@ export component FileTransferPanel inherits Rectangle {
 
             Rectangle {
                 height: min(41px + FileTransfer.transfers.length * 50px + 6px, 210px);
-                background: Theme.chrome-solid;
+                // In a translucent tab the drawer only shades the canvas below it; a solid fill
+                // would paint an opaque slab over the blurred window.
+                background: root.in-tab && Theme.translucent ? Theme.hover : Theme.chrome-solid;
                 clip: true;
 
                 HorizontalLayout {

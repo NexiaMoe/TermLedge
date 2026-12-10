@@ -108,12 +108,15 @@ component WorkspaceArea inherits Rectangle {
 
     // A File Transfer tab fills the area the panes would take.
     if Workspace.tab-kind == 2: Rectangle {
-        background: Theme.canvas-solid;
+        // Shell surface: one tinted layer at `window-opacity`, like a terminal pane.
+        background: Theme.canvas;
         border-radius: Theme.islands ? 10px : 0px;
         border-width: Theme.islands ? 1px : 0px;
         border-color: Theme.hairline;
         clip: true;
-        FileTransferPanel { }
+        FileTransferPanel {
+            in-tab: true;
+        }
     }
 
     if Workspace.tab-kind == 1: HostsHomePage { }

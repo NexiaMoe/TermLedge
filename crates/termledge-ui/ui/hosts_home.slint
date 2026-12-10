@@ -31,7 +31,10 @@ component HostCard inherits Rectangle {
 
     height: 46px;
     border-radius: 8px;
-    background: Theme.chrome-solid;
+    // Opaque: a chrome tile on the canvas. Translucent: a faint neutral overlay with the same
+    // direction of contrast (lighter in Dark, darker in Light), so the card never stacks a second
+    // palette tint over the page's single `window-opacity` layer.
+    background: Theme.translucent ? Theme.selected : Theme.chrome-solid;
 
     accessible-role: button;
     accessible-label: (root.host.env-label != "" ? root.host.name + ", " + root.host.env-label : root.host.name) + ", " + root.host.detail;
@@ -153,7 +156,10 @@ component HostGridCard inherits Rectangle {
 
     height: 96px;
     border-radius: 8px;
-    background: Theme.chrome-solid;
+    // Opaque: a chrome tile on the canvas. Translucent: a faint neutral overlay with the same
+    // direction of contrast (lighter in Dark, darker in Light), so the card never stacks a second
+    // palette tint over the page's single `window-opacity` layer.
+    background: Theme.translucent ? Theme.selected : Theme.chrome-solid;
 
     accessible-role: button;
     accessible-label: (root.host.env-label != "" ? root.host.name + ", " + root.host.env-label : root.host.name) + ", " + root.host.detail;
@@ -538,7 +544,8 @@ component FirstServer inherits Rectangle {
 }
 
 export component HostsHomePage inherits Rectangle {
-    background: Theme.canvas-solid;
+    // Shell surface: follows `window-opacity` like terminal panes (see Theme).
+    background: Theme.canvas;
     border-radius: Theme.islands ? 10px : 0px;
     border-width: Theme.islands ? 1px : 0px;
     border-color: Theme.hairline;
