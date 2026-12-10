@@ -1,0 +1,278 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { HostCardItem } from "types.slint";
+import { Button, Icon, IconButton, Label, TextField } from "controls.slint";
+import { Settings } from "settings.slint";
+
+export global HostsHome {
+    in-out property <string> filter;
+    // Already filtered, and ordered so that hosts of one folder are adjacent.
+    in property <[HostCardItem]> hosts;
+    // Saved servers in the workspace before filtering.
+    in property <int> total-host-count;
+
+    callback filter-changed(string);
+    // (host id, true when Cmd/Ctrl was held: open in a split instead of this tab)
+    callback connect-host(string, bool);
+    callback edit-host(string);
+    callback add-server();
+    callback open-local-terminal();
+}
+
+component HostCard inherits Rectangle {
+    in property <HostCardItem> host;
+    property <bool> modifier-held;
+
+    height: 46px;
+    border-radius: 8px;
+    background: Theme.chrome-solid;
+
+    accessible-role: button;
+    accessible-label: (root.host.env-label != "" ? root.host.name + ", " + root.host.env-label : root.host.name) + ", " + root.host.detail;
+    accessible-action-default => {
+        HostsHome.connect-host(root.host.id, false);
+    }
+
+    Rectangle {
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.hairline;
+        background: touch.pressed ? Theme.pressed : touch.has-hover || edit.has-hover ? Theme.hover : transparent;
+    }
+
+    touch := TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                root.modifier-held = event.modifiers.control || event.modifiers.meta;
+            }
+        }
+        clicked => {
+            HostsHome.connect-host(root.host.id, root.modifier-held);
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 48px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.host.icon;
+                size: 18px;
+            }
+        }
+
+        Label {
+            text: root.host.name;
+            font-size: 14px;
+            font-weight: 600;
+            // The name keeps its room; the address beside it is what gets cut short.
+            min-width: min(self.preferred-width, root.width * 0.45);
+        }
+
+        Label {
+            horizontal-stretch: 1;
+            text: root.host.detail;
+            color: Theme.text-2;
+            font-size: 12px;
+            font-family: Settings.font-family;
+        }
+
+        if root.host.env-label != "": VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 18px;
+                border-radius: 4px;
+                background: root.host.env-tint.with-alpha(0.18);
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    Text {
+                        text: root.host.env-label;
+                        color: root.host.env-tint;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    edit := IconButton {
+        x: parent.width - 38px;
+        icon: Icons.edit;
+        icon-size: 14px;
+        rest-color: Theme.text-3;
+        label: "Edit " + root.host.name;
+        clicked => {
+            HostsHome.edit-host(root.host.id);
+        }
+    }
+}
+
+component HostRow inherits Rectangle {
+    in property <HostCardItem> host;
+    // Empty when the host continues the folder of the row above.
+    in property <string> heading;
+    in property <length> content-x;
+    in property <length> content-width;
+
+    property <length> heading-height: root.heading != "" ? 34px : 0px;
+    height: root.heading-height + 52px;
+
+    if root.heading != "": Label {
+        x: root.content-x + 2px;
+        y: 8px;
+        width: root.content-width - 4px;
+        height: 22px;
+        text: root.heading;
+        color: Theme.text-2;
+        font-size: 12px;
+        font-weight: 600;
+    }
+    HostCard {
+        x: root.content-x;
+        y: root.heading-height;
+        width: root.content-width;
+        host: root.host;
+    }
+}
+
+component HostList inherits Rectangle {
+    property <length> content-width: max(0px, min(880px, root.width - 48px));
+    property <length> content-x: (root.width - root.content-width) / 2;
+
+    HorizontalLayout {
+        x: root.content-x;
+        y: 24px;
+        width: root.content-width;
+        height: 30px;
+        spacing: 8px;
+        TextField {
+            horizontal-stretch: 1;
+            text <=> HostsHome.filter;
+            placeholder: "Search servers...";
+            label: "Search servers";
+            icon: Icons.search;
+            has-icon: true;
+            init => {
+                self.focus-input();
+            }
+            edited(text) => {
+                HostsHome.filter-changed(text);
+            }
+            // Enter connects to the first match.
+            accepted => {
+                if (HostsHome.hosts.length > 0) {
+                    HostsHome.connect-host(HostsHome.hosts[0].id, false);
+                }
+            }
+        }
+
+        Button {
+            text: "Local terminal";
+            clicked => {
+                HostsHome.open-local-terminal();
+            }
+        }
+
+        Button {
+            text: "+ Add server";
+            kind: 1;
+            clicked => {
+                HostsHome.add-server();
+            }
+        }
+    }
+
+    ListView {
+        y: 70px;
+        height: max(0px, root.height - self.y);
+        for host[i] in HostsHome.hosts: HostRow {
+            host: host;
+            heading: i > 0 && HostsHome.hosts[i - 1].folder == host.folder ? "" : host.folder != "" ? host.folder : i > 0 ? "Ungrouped" : "";
+            content-x: root.content-x;
+            content-width: root.content-width;
+        }
+    }
+
+    if HostsHome.hosts.length == 0: Label {
+        y: 70px;
+        height: 96px;
+        text: "No hosts match";
+        color: Theme.text-2;
+        horizontal-alignment: center;
+    }
+}
+
+component FirstServer inherits Rectangle {
+    VerticalLayout {
+        alignment: center;
+        padding: 24px;
+        spacing: 8px;
+        HorizontalLayout {
+            alignment: center;
+            Icon {
+                source: Icons.ssh-host;
+                size: 32px;
+                colorize: Theme.text-3;
+            }
+        }
+
+        Rectangle {
+            height: 4px;
+        }
+
+        Text {
+            text: "Add your first server";
+            color: Theme.text;
+            font-size: 18px;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+
+        Text {
+            text: "Connect via SSH or serial, or start a local shell.";
+            color: Theme.text-2;
+            font-size: 13px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+
+        Rectangle {
+            height: 8px;
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            spacing: 8px;
+            Button {
+                text: "Add your first server";
+                kind: 1;
+                clicked => {
+                    HostsHome.add-server();
+                }
+            }
+
+            Button {
+                text: "Local terminal";
+                clicked => {
+                    HostsHome.open-local-terminal();
+                }
+            }
+        }
+    }
+}
+
+export component HostsHomePage inherits Rectangle {
+    background: Theme.canvas-solid;
+    border-radius: Theme.islands ? 10px : 0px;
+    border-width: Theme.islands ? 1px : 0px;
+    border-color: Theme.hairline;
+    clip: true;
+
+    if HostsHome.total-host-count == 0: FirstServer { }
+    if HostsHome.total-host-count > 0: HostList { }
+}

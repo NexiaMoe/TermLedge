@@ -3,13 +3,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use termledge::app::{AppController, PaneConnState, RuntimeMessage, normalize_identity_path};
+use termledge::app::{
+    AppController, PaneConnState, RuntimeMessage, TabKind, normalize_identity_path,
+};
 use termledge_core::model::{
     EnvTag, Host, Protocol, ProxyConfig, Snippet, TunnelConfig, TunnelKind, WindowTint,
     WorkspaceProfile,
 };
 use termledge_core::store::Store;
 use termledge_core::theme::builtin_themes;
+use termledge_core::transport::{SessionTransport, TransportError};
 use termledge_ssh::client::SshConnectConfig;
 use termledge_sync::{SyncKeyMaterial, SyncTargetConfig, sync_workspace};
 use termledge_vault::Vault;
@@ -455,6 +458,7 @@ fn e2e_all_four_phases_slint_callback_and_a11y_audit() {
         "chrome.slint",
         "controls.slint",
         "file_transfer.slint",
+        "hosts_home.slint",
         "overlays.slint",
         "settings.slint",
         "sidebar.slint",
@@ -561,6 +565,23 @@ fn e2e_all_four_phases_slint_callback_and_a11y_audit() {
         "Overlays.ws_set_theme",
         "Settings.set_sftp_open_in_tab",
         "FileTransfer.toggle_display_mode",
+        "HostsHome.filter_changed",
+        "HostsHome.connect_host",
+        "HostsHome.edit_host",
+        "HostsHome.add_server",
+        "HostsHome.open_local_terminal",
+        "FileExplorer.navigate",
+        "FileExplorer.filter_changed",
+        "FileExplorer.refresh",
+        "FileExplorer.open_file",
+        "FileExplorer.go_to_dir",
+        "FileExplorer.download_file",
+        "FileExplorer.upload_here",
+        "FileExplorer.copy_path",
+        "FileExplorer.duplicate_entry",
+        "FileExplorer.create_dir",
+        "FileExplorer.rename_entry",
+        "FileExplorer.delete_entry",
     ] {
         assert!(
             discovered_set.contains(required),
@@ -723,4 +744,211 @@ fn regression_close_reconnecting_ssh_tab_cleans_up_state() {
     ctrl.drain_runtime_messages();
     assert!(ctrl.tabs.is_empty());
     assert!(ctrl.panes.is_empty());
+}
+
+/// Regression 4: Renaming or editing a saved host immediately syncs open panes referencing it
+/// (title, subtitle, env tag, icon, and ssh_config.host_label) and marks UI dirty.
+#[test]
+fn regression_rename_host_syncs_open_pane_title_and_env() {
+    let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut ctrl = AppController::new(store, rt);
+    let ws_id = ctrl.settings.active_workspace_id.clone();
+
+    let mut host = make_ssh_host("host-sync-1", &ws_id, "old-server", "127.0.0.1", 10);
+    host.port = 1;
+    host.username = "ops".into();
+    host.env_tag = EnvTag::Dev;
+    host.os_id = None;
+    host.icon_override = None;
+    ctrl.persist_host(host.clone());
+
+    ctrl.open_host(&host.id, None);
+    let pid = ctrl.active_focused_pane_id().expect("ssh pane opened");
+    {
+        let pane = ctrl.panes.get(&pid).expect("pane exists");
+        assert_eq!(pane.title, "old-server");
+        assert_eq!(pane.subtitle, "ops@127.0.0.1");
+        assert_eq!(pane.env_tag, EnvTag::Dev);
+        assert_eq!(pane.ssh_config.as_ref().unwrap().host_label, "old-server");
+    }
+
+    ctrl.ui_dirty = false;
+    let mut renamed = host;
+    renamed.name = "prod-primary".into();
+    renamed.hostname = "10.0.4.99".into();
+    renamed.username = "deploy".into();
+    renamed.env_tag = EnvTag::Prod;
+    renamed.icon_override = Some("ubuntu".into());
+    ctrl.persist_host(renamed);
+
+    assert!(ctrl.ui_dirty, "persist_host must mark ui_dirty");
+    let pane = ctrl.panes.get(&pid).expect("pane still exists");
+    assert_eq!(pane.title, "prod-primary");
+    assert_eq!(pane.subtitle, "deploy@10.0.4.99");
+    assert_eq!(pane.env_tag, EnvTag::Prod);
+    assert_eq!(pane.icon_id, "ubuntu");
+    assert_eq!(
+        pane.ssh_config.as_ref().unwrap().host_label,
+        "prod-primary"
+    );
+
+    ctrl.close_pane(pid);
+}
+
+/// Regression 5: Opening a new tab opens the Hosts Launcher (`TabKind::Hosts`), connecting from it
+/// replaces the tab in-place with `TabKind::Terminal`, and splitting while on `Hosts` opens a new tab cleanly.
+#[test]
+fn regression_new_tab_opens_hosts_launcher_and_connect_replaces_it() {
+    let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+    store
+        .lock()
+        .unwrap()
+        .upsert_workspace(&WorkspaceProfile {
+            id: "ws-second".into(),
+            name: "Second".into(),
+            badge_color: "#3FB9A8".into(),
+            window_tint: WindowTint::Forest,
+            theme_override: None,
+            bg_image_override: None,
+            sync_target: None,
+            sort_order: 1,
+        })
+        .unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut ctrl = AppController::new(store, rt);
+
+    // 1. Open Hosts launcher tab.
+    let hosts_tid = ctrl.open_hosts_tab();
+    assert_eq!(ctrl.tabs.len(), 1);
+    assert_eq!(ctrl.tabs[0].id, hosts_tid);
+    assert_eq!(ctrl.tabs[0].kind, TabKind::Hosts);
+    assert_eq!(ctrl.active_tab_id(), Some(hosts_tid));
+    assert!(ctrl.active_focused_pane_id().is_none());
+
+    // 2. Connecting (split_vertical = None) replaces the Hosts tab in-place!
+    let pid1 = ctrl.open_local_tab(Some("/bin/sh"), None);
+    assert_eq!(ctrl.tabs.len(), 1, "connecting from Hosts tab must replace it in-place");
+    assert_eq!(ctrl.tabs[0].id, hosts_tid);
+    assert_eq!(ctrl.tabs[0].kind, TabKind::Terminal);
+    assert_eq!(ctrl.tabs[0].focused_pane, pid1);
+    assert_eq!(ctrl.active_focused_pane_id(), Some(pid1));
+
+    // 3. Opening a split while on a Hosts tab falls back cleanly to a new Terminal tab.
+    let hosts_tid2 = ctrl.open_hosts_tab();
+    assert_eq!(ctrl.tabs.len(), 2);
+    assert_eq!(ctrl.active_tab_id(), Some(hosts_tid2));
+    let pid2 = ctrl.open_local_tab(Some("/bin/sh"), Some(true));
+    assert_eq!(ctrl.tabs.len(), 3);
+    assert_eq!(
+        ctrl.tabs.iter().find(|t| t.id == hosts_tid2).unwrap().kind,
+        TabKind::Hosts
+    );
+    assert_eq!(ctrl.active_focused_pane_id(), Some(pid2));
+
+    // 4. Switching to an empty workspace opens a Hosts launcher tab automatically.
+    ctrl.select_workspace("ws-second");
+    let ws2_tid = ctrl.active_tab_id().expect("new workspace gets a tab");
+    assert_eq!(
+        ctrl.tabs.iter().find(|t| t.id == ws2_tid).unwrap().kind,
+        TabKind::Hosts
+    );
+
+    ctrl.close_pane(pid2);
+    ctrl.close_pane(pid1);
+}
+
+struct RecordingTransport {
+    written: Arc<Mutex<Vec<u8>>>,
+}
+
+impl SessionTransport for RecordingTransport {
+    fn write(&self, data: &[u8]) -> Result<(), TransportError> {
+        self.written.lock().unwrap().extend_from_slice(data);
+        Ok(())
+    }
+
+    fn resize(&self, _cols: u16, _rows: u16) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    fn close(&self) {}
+}
+
+/// Regression 6: File Explorer "Go to this directory" sends a safely POSIX-quoted `cd '<dir>'\r`
+/// command to the active pane transport for both directories and files (resolving parent dir).
+#[test]
+fn regression_explorer_go_to_dir_sends_quoted_cd() {
+    let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut ctrl = AppController::new(store, rt);
+
+    // Local pane case
+    let local_pid = ctrl.open_local_tab(Some("/bin/sh"), None);
+    let local_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    {
+        let pane = ctrl.panes.get_mut(&local_pid).expect("local pane exists");
+        if let Some(old) = pane.transport.take() {
+            old.close();
+        }
+        pane.transport = Some(Arc::new(RecordingTransport {
+            written: local_buf.clone(),
+        }));
+        pane.conn_state = PaneConnState::Connected;
+    }
+
+    ctrl.explorer_go_to_dir("/tmp/my dir/it's here", true);
+    assert_eq!(
+        String::from_utf8(local_buf.lock().unwrap().clone()).unwrap(),
+        "cd '/tmp/my dir/it'\\''s here'\r"
+    );
+
+    local_buf.lock().unwrap().clear();
+    ctrl.explorer_go_to_dir("/tmp/my dir/notes.txt", false);
+    assert_eq!(
+        String::from_utf8(local_buf.lock().unwrap().clone()).unwrap(),
+        "cd '/tmp/my dir'\r"
+    );
+
+    // Remote SSH pane case
+    let cfg = SshConnectConfig {
+        host_label: "mock-ssh".into(),
+        hostname: "127.0.0.1".into(),
+        port: 1,
+        username: "ops".into(),
+        password: None,
+        identity_file: None,
+        key_passphrase: None,
+        proxy: ProxyConfig::None,
+        keepalive_secs: 30,
+        cols: 80,
+        rows: 24,
+    };
+    let remote_pid = ctrl.open_ssh_pane(None, cfg, "server".into(), EnvTag::None, None);
+    let remote_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    {
+        let pane = ctrl.panes.get_mut(&remote_pid).expect("remote pane exists");
+        pane.transport = Some(Arc::new(RecordingTransport {
+            written: remote_buf.clone(),
+        }));
+        pane.conn_state = PaneConnState::Connected;
+    }
+
+    ctrl.explorer_go_to_dir("/var/log/app's dir/server.log", false);
+    assert_eq!(
+        String::from_utf8(remote_buf.lock().unwrap().clone()).unwrap(),
+        "cd '/var/log/app'\\''s dir'\r"
+    );
+
+    ctrl.close_pane(remote_pid);
+    ctrl.close_pane(local_pid);
 }

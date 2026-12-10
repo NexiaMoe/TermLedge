@@ -9,6 +9,7 @@ arboard.workspace = true
 chrono.workspace = true
 cosmic-text.workspace = true
 dirs.workspace = true
+open.workspace = true
 rfd.workspace = true
 slint.workspace = true
 termledge-core = { path = "../termledge-core" }

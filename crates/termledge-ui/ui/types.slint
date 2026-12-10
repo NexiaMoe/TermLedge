@@ -167,3 +167,25 @@ export struct SnippetVarItem {
     default-val: string,
     value: string,
 }
+
+// One saved server on the Hosts page. Rows with the same `folder` are adjacent.
+// protocol: 0=SSH, 1=Serial, 2=Local
+export struct HostCardItem {
+    id: string,
+    name: string,
+    detail: string,
+    folder: string,
+    icon: image,
+    env-label: string,
+    env-tint: color,
+    protocol: int,
+}
+
+// editing: a remote file that is open in a local editor and is uploaded again on save.
+export struct ExplorerEntry {
+    name: string,
+    path: string,
+    is-dir: bool,
+    size-text: string,
+    editing: bool,
+}

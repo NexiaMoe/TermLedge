@@ -213,6 +213,8 @@ fn e2e_workspaces_isolation_and_persistence() {
 
     let initial_work = store.list_hosts(&work_id).unwrap().len();
     let initial_personal = store.list_hosts(&personal_id).unwrap().len();
+    assert_eq!(initial_personal, 0, "ws-personal must start with 0 seeded hosts");
+    assert_eq!(initial_work, 0);
 
     let mut h_work = make_ssh_host(work_id.clone(), "prod-db-1", "10.0.4.12", "deploy");
     h_work.env_tag = EnvTag::Prod;
@@ -312,6 +314,7 @@ fn e2e_host_crud_proxies_serial_and_settings_persistence() {
     };
 
     let initial_count = store.lock().unwrap().list_hosts(&ws_id).unwrap().len();
+    assert_eq!(initial_count, 0, "ws-personal must start with 0 seeded hosts");
     {
         let s = store.lock().unwrap();
         for h in [&bastion, &internal, &socks_host, &http_host, &serial_host] {

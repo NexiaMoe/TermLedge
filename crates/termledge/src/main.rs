@@ -14,8 +14,8 @@ use termledge_core::store::Store;
 use termledge_ssh::client::SshConnectConfig;
 use termledge_ssh::dialer::parse_user_host_port;
 use termledge_ui::{
-    AppWindow, FileTransfer, Overlays, Settings, Shell, SidebarState, Snippets, SyncState, Tunnels,
-    Vault as VaultUi, Workspace,
+    AppWindow, FileExplorer, FileTransfer, HostsHome, Overlays, Settings, Shell, Snippets,
+    SyncState, Tunnels, Vault as VaultUi, Workspace,
 };
 use termledge_vault::{Vault, keychain};
 
@@ -86,8 +86,10 @@ fn main() -> anyhow::Result<()> {
             .set_tabs(ModelRc::from(c.tab_model.clone()));
         app.global::<Workspace>()
             .set_panes(ModelRc::from(c.pane_model.clone()));
-        app.global::<SidebarState>()
-            .set_rows(ModelRc::from(c.sidebar_model.clone()));
+        app.global::<HostsHome>()
+            .set_hosts(ModelRc::from(c.hosts_model.clone()));
+        app.global::<FileExplorer>()
+            .set_entries(ModelRc::from(c.explorer_model.clone()));
         app.global::<Workspace>()
             .set_ime_preedit(String::new().into());
         let wake_weak = app.as_weak();
@@ -109,14 +111,15 @@ fn main() -> anyhow::Result<()> {
                 }
             });
         }));
-        c.open_local_tab(None, None);
+        c.open_hosts_tab();
         c.sync_settings_ui(&app);
         c.sync_ui(&app);
     }
 
     wire_shell(&app, ctrl.clone());
     wire_workspace(&app, ctrl.clone());
-    wire_sidebar(&app, ctrl.clone());
+    wire_hosts_home(&app, ctrl.clone());
+    wire_file_explorer(&app, ctrl.clone());
     wire_settings(&app, ctrl.clone());
     wire_overlays(&app, ctrl.clone());
     wire_file_transfer(&app, ctrl.clone());
@@ -171,7 +174,7 @@ fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                 "t" => {
                     if !overlay_open {
                         let mut st = c.borrow_mut();
-                        st.open_local_tab(None, None);
+                        st.open_hosts_tab();
                         st.sync_ui(&a);
                         return true;
                     }
@@ -180,13 +183,13 @@ fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                     if !overlay_open {
                         let mut st = c.borrow_mut();
                         if let Some(tid) = st.active_tab_id()
-                            && let Some((is_sftp, pid)) = st
+                            && let Some((kind, pid)) = st
                                 .tabs
                                 .iter()
                                 .find(|t| t.id == tid)
-                                .map(|t| (t.is_sftp, t.focused_pane))
+                                .map(|t| (t.kind, t.focused_pane))
                         {
-                            if is_sftp {
+                            if kind != app::TabKind::Terminal {
                                 st.close_tab(tid);
                             } else {
                                 st.close_pane(pid);
@@ -251,9 +254,7 @@ fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                 "f" => {
                     if !overlay_open {
                         let mut st = c.borrow_mut();
-                        if let Some(tid) = st.active_tab_id()
-                            && let Some(pid) =
-                                st.tabs.iter().find(|t| t.id == tid).map(|t| t.focused_pane)
+                        if let Some(pid) = st.active_focused_pane_id()
                             && let Some(pane) = st.panes.get_mut(&pid)
                         {
                             pane.find_open = !pane.find_open;
@@ -283,6 +284,8 @@ fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     shell.on_select_workspace(move |ws_id| {
         if let Some(a) = w.upgrade() {
             let mut st = c.borrow_mut();
+            st.hosts_home_filter.clear();
+            a.global::<HostsHome>().set_filter(String::new().into());
             st.select_workspace(ws_id.as_str());
             st.sync_settings_ui(&a);
             st.sync_ui(&a);
@@ -446,10 +449,8 @@ fn wire_workspace(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     ws.on_new_tab(move || {
         if let Some(a) = w.upgrade() {
             let mut st = c.borrow_mut();
-            st.open_local_tab(None, None);
+            st.open_hosts_tab();
             st.sync_ui(&a);
-            let wg = a.global::<Workspace>();
-            wg.set_focus_epoch(wg.get_focus_epoch() + 1);
         }
     });
 
@@ -512,7 +513,10 @@ fn wire_workspace(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
         if let Some(a) = w.upgrade() {
             let mut st = c.borrow_mut();
             if let Some(tid) = st.active_tab_id()
-                && let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tid)
+                && let Some(tab) = st
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == tid && t.kind == app::TabKind::Terminal)
             {
                 tab.tree.reset_divider(div_id as u64);
                 st.sync_ui(&a);
@@ -527,7 +531,11 @@ fn wire_workspace(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
             let mut st = c.borrow_mut();
             if let Some(tid) = st.active_tab_id() {
                 let target = pane_id as u64;
-                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tid) {
+                if let Some(tab) = st
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == tid && t.kind == app::TabKind::Terminal)
+                {
                     tab.focused_pane = target;
                 }
                 if let Some(p) = st.panes.get(&target) {
@@ -661,107 +669,183 @@ fn wire_workspace(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     });
 }
 
-fn wire_sidebar(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
-    let sb = app.global::<SidebarState>();
+fn wire_hosts_home(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
+    let hh = app.global::<HostsHome>();
 
     let w = app.as_weak();
     let c = ctrl.clone();
-    sb.on_filter_changed(move |text| {
+    hh.on_filter_changed(move |text| {
         if let Some(a) = w.upgrade() {
             let mut st = c.borrow_mut();
-            st.sidebar_filter = text.to_string();
-            st.sync_sidebar(&a);
+            st.hosts_home_filter = text.to_string();
+            st.sync_hosts_home(&a);
         }
     });
 
     let w = app.as_weak();
     let c = ctrl.clone();
-    sb.on_row_clicked(move |id| {
+    hh.on_connect_host(move |host_id, in_split| {
         if let Some(a) = w.upgrade() {
             let mut st = c.borrow_mut();
-            let id_s = id.to_string();
-            if id_s.starts_with("folder:") {
-                if !st.collapsed_folders.remove(&id_s) {
-                    st.collapsed_folders.insert(id_s.clone());
-                }
-            } else if let Some(pid_s) = id_s.strip_prefix("sftp-pane:")
-                && let Ok(pid) = pid_s.parse::<u64>()
-            {
-                st.selected_sidebar_id = Some(id_s);
-                st.open_file_transfer(&a, Some(pid));
-                st.sync_sidebar(&a);
-                return;
-            }
-            st.selected_sidebar_id = Some(id_s);
-            st.sync_sidebar(&a);
+            st.open_host(host_id.as_str(), in_split.then_some(true));
+            st.sync_ui(&a);
+            let wg = a.global::<Workspace>();
+            wg.set_focus_epoch(wg.get_focus_epoch() + 1);
         }
     });
 
     let w = app.as_weak();
     let c = ctrl.clone();
-    sb.on_row_activated(move |id, in_split| {
-        if let Some(a) = w.upgrade() {
-            let mut st = c.borrow_mut();
-            if let Some(host_id) = id.as_str().strip_prefix("host:") {
-                st.open_host(host_id, in_split.then_some(true));
-                st.sync_ui(&a);
-                let wg = a.global::<Workspace>();
-                wg.set_focus_epoch(wg.get_focus_epoch() + 1);
-            } else if let Some(pid_s) = id.as_str().strip_prefix("sftp-pane:")
-                && let Ok(pid) = pid_s.parse::<u64>()
-            {
-                st.open_file_transfer(&a, Some(pid));
-            } else if id.as_str().starts_with("tunnel:") {
-                st.open_tunnels_panel(&a, false);
-            } else if let Some(snippet_id) = id.as_str().strip_prefix("snippet:") {
-                st.run_snippet_ui(&a, snippet_id);
-            }
-        }
-    });
-
-    let w = app.as_weak();
-    let c = ctrl.clone();
-    sb.on_toggle_switch(move |id, on| {
+    hh.on_edit_host(move |host_id| {
         if let Some(a) = w.upgrade()
-            && let Some(tunnel_id) = id.as_str().strip_prefix("tunnel:")
+            && c.borrow().prepare_edit_host(&a, host_id.as_str())
         {
+            a.global::<Shell>().set_overlay(2);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    hh.on_add_server(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow().prepare_quick_connect(&a);
+            a.global::<Shell>().set_overlay(2);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    hh.on_open_local_terminal(move || {
+        if let Some(a) = w.upgrade() {
             let mut st = c.borrow_mut();
-            st.toggle_tunnel(tunnel_id, on);
+            st.open_local_tab(None, None);
+            st.sync_ui(&a);
+            let wg = a.global::<Workspace>();
+            wg.set_focus_epoch(wg.get_focus_epoch() + 1);
+        }
+    });
+}
+
+fn wire_file_explorer(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
+    let fe = app.global::<FileExplorer>();
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    fe.on_navigate(move |path| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.explorer_navigate(path.as_str());
+            st.sync_file_explorer(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    fe.on_filter_changed(move |text| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.explorer_filter = text.to_string();
+            st.sync_file_explorer(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    fe.on_refresh(move || {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.explorer_refresh();
+            st.sync_file_explorer(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    fe.on_open_file(move |path| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.explorer_open_file(path.as_str());
+            st.sync_file_explorer(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    fe.on_go_to_dir(move |entry_path, is_dir| {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut()
+                .explorer_go_to_dir(entry_path.as_str(), is_dir);
+            let wg = a.global::<Workspace>();
+            wg.set_focus_epoch(wg.get_focus_epoch() + 1);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    fe.on_download_file(move |remote_path| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.explorer_download_file(remote_path.as_str());
             st.sync_ui(&a);
         }
     });
 
     let w = app.as_weak();
     let c = ctrl.clone();
-    sb.on_add_clicked(move |section| {
+    fe.on_upload_here(move || {
         if let Some(a) = w.upgrade() {
-            match section {
-                0 => {
-                    c.borrow().prepare_quick_connect(&a);
-                    a.global::<Shell>().set_overlay(2);
-                }
-                1 => {
-                    c.borrow_mut().open_file_transfer(&a, None);
-                }
-                2 => {
-                    c.borrow_mut().open_tunnels_panel(&a, true);
-                }
-                3 => {
-                    c.borrow_mut().open_snippets_panel(&a, true);
-                }
-                _ => {}
-            }
+            let mut st = c.borrow_mut();
+            st.explorer_upload_here();
+            st.sync_ui(&a);
+        }
+    });
+
+    let c = ctrl.clone();
+    fe.on_copy_path(move |path| {
+        c.borrow().explorer_copy_path(path.as_str());
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    fe.on_duplicate_entry(move |path, is_dir| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.explorer_duplicate_entry(path.as_str(), is_dir);
+            st.sync_file_explorer(&a);
         }
     });
 
     let w = app.as_weak();
     let c = ctrl.clone();
-    sb.on_edit_row(move |id| {
-        if let Some(a) = w.upgrade()
-            && let Some(host_id) = id.as_str().strip_prefix("host:")
-            && c.borrow().prepare_edit_host(&a, host_id)
-        {
-            a.global::<Shell>().set_overlay(2);
+    fe.on_create_dir(move |name| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.explorer_create_dir(name.as_str());
+            st.sync_file_explorer(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    fe.on_rename_entry(move |old_path, new_name| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.explorer_rename_entry(old_path.as_str(), new_name.as_str());
+            a.global::<FileExplorer>()
+                .set_selected_path(String::new().into());
+            st.sync_file_explorer(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    fe.on_delete_entry(move |path, is_dir| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.explorer_delete_entry(path.as_str(), is_dir);
+            a.global::<FileExplorer>()
+                .set_selected_path(String::new().into());
+            st.sync_file_explorer(&a);
         }
     });
 }

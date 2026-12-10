@@ -10,6 +10,10 @@ export global Workspace {
     in property <bool> can-split: true;
     // The active tab is a File Transfer tab: the workspace area shows the file panes instead of terminals.
     in property <bool> active-tab-is-sftp: false;
+    // 0=Terminal, 1=Hosts page, 2=File Transfer
+    in property <int> active-tab-kind: 0;
+    // `active-tab-kind` with `active-tab-is-sftp` folded in.
+    out property <int> tab-kind: self.active-tab-is-sftp ? 2 : self.active-tab-kind;
     in property <image> bg-image;
     in property <bool> has-bg-image;
     in-out property <float> bg-image-opacity: 0.3;

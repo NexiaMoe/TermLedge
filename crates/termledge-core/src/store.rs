@@ -135,30 +135,6 @@ impl Store {
             sort_order: 0,
         })?;
 
-        let now = Utc::now().timestamp();
-        self.upsert_host(&Host {
-            id: "host-local-personal".to_string(),
-            workspace_id: "ws-personal".to_string(),
-            folder: None,
-            name: "local-shell".to_string(),
-            protocol: Protocol::Local,
-            hostname: "localhost".to_string(),
-            port: 0,
-            username: std::env::var("USER").unwrap_or_default(),
-            identity_file: None,
-            proxy: ProxyConfig::None,
-            keepalive_secs: 0,
-            serial: None,
-            env_tag: EnvTag::None,
-            os_id: None,
-            os_pretty_name: None,
-            icon_override: None,
-            last_remote_dir: None,
-            last_local_dir: None,
-            created_at: now,
-            updated_at: now,
-        })?;
-
         Ok(())
     }
 
@@ -609,8 +585,37 @@ mod tests {
         assert_eq!(workspaces[0].name, "Personal");
 
         let personal_hosts = store.list_hosts("ws-personal").unwrap();
+        assert!(personal_hosts.is_empty());
+
+        let now = Utc::now().timestamp();
+        store
+            .upsert_host(&Host {
+                id: "host-prod-1".to_string(),
+                workspace_id: "ws-personal".to_string(),
+                folder: None,
+                name: "prod-1".to_string(),
+                protocol: Protocol::Ssh,
+                hostname: "10.0.4.12".to_string(),
+                port: 22,
+                username: "deploy".to_string(),
+                identity_file: None,
+                proxy: ProxyConfig::None,
+                keepalive_secs: 30,
+                serial: None,
+                env_tag: EnvTag::Prod,
+                os_id: None,
+                os_pretty_name: None,
+                icon_override: None,
+                last_remote_dir: None,
+                last_local_dir: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let personal_hosts = store.list_hosts("ws-personal").unwrap();
         assert_eq!(personal_hosts.len(), 1);
-        assert_eq!(personal_hosts[0].protocol, Protocol::Local);
+        assert_eq!(personal_hosts[0].protocol, Protocol::Ssh);
 
         store
             .update_host_os(&personal_hosts[0].id, "ubuntu", Some("Ubuntu 24.04 LTS"))

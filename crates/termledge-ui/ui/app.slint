@@ -1,9 +1,10 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { WorkspaceItem, TabItem, PaneItem, DividerItem, SidebarRow, ThemeSwatch, PaletteItem, HostOption, FileEntry, TransferItem, TunnelItem, VaultSecretItem, SnippetItem, SnippetVarItem } from "types.slint";
+import { WorkspaceItem, TabItem, PaneItem, DividerItem, SidebarRow, ThemeSwatch, PaletteItem, HostOption, FileEntry, TransferItem, TunnelItem, VaultSecretItem, SnippetItem, SnippetVarItem, HostCardItem, ExplorerEntry } from "types.slint";
 import { Button, Card, IconButton, Label, SegmentedControl } from "controls.slint";
 import { Shell, TopBar } from "chrome.slint";
-import { SidebarState, Sidebar } from "sidebar.slint";
+import { FileExplorer, Sidebar, ExplorerContextMenu } from "sidebar.slint";
+import { HostsHome, HostsHomePage } from "hosts_home.slint";
 import { Workspace, Divider } from "workspace.slint";
 import { PaneHost } from "terminal_pane.slint";
 import { Settings, SettingsModal } from "settings.slint";
@@ -14,11 +15,12 @@ import { Vault, VaultModal } from "vault.slint";
 import { Snippets, SnippetsPanel, SnippetVarModal } from "snippets.slint";
 import { SyncState } from "sync.slint";
 
-export { Theme, Icons, Shell, Workspace, SidebarState, Settings, Overlays }
+export { Theme, Icons, Shell, Workspace, FileExplorer, HostsHome, Settings, Overlays }
 export { WorkspaceItem, TabItem, PaneItem, DividerItem, SidebarRow, ThemeSwatch, PaletteItem }
 export { FileTransfer, Tunnels, HostOption, FileEntry, TransferItem, TunnelItem }
 export { Vault, Snippets, VaultSecretItem, SnippetItem, SnippetVarItem }
 export { SyncState }
+export { HostCardItem, ExplorerEntry }
 
 component ToolModal inherits Card {
     property <length> header-height: 48px;
@@ -71,7 +73,7 @@ component WorkspaceArea inherits Rectangle {
         Workspace.workspace-resized(self.width, self.height);
     }
 
-    if !Workspace.active-tab-is-sftp: Rectangle {
+    if Workspace.tab-kind == 0: Rectangle {
         for pane in Workspace.panes: PaneHost {
             pane: pane;
             area-width: root.width;
@@ -84,7 +86,7 @@ component WorkspaceArea inherits Rectangle {
     }
 
     // A File Transfer tab fills the area the panes would take.
-    if Workspace.active-tab-is-sftp: Rectangle {
+    if Workspace.tab-kind == 2: Rectangle {
         background: Theme.canvas-solid;
         border-radius: Theme.islands ? 10px : 0px;
         border-width: Theme.islands ? 1px : 0px;
@@ -93,7 +95,9 @@ component WorkspaceArea inherits Rectangle {
         FileTransferPanel { }
     }
 
-    if Workspace.panes.length == 0 && !Workspace.active-tab-is-sftp: Rectangle {
+    if Workspace.tab-kind == 1: HostsHomePage { }
+
+    if Workspace.panes.length == 0 && Workspace.tab-kind == 0: Rectangle {
         background: Theme.islands ? transparent : Theme.canvas;
         VerticalLayout {
             alignment: center;
@@ -121,8 +125,10 @@ component WorkspaceArea inherits Rectangle {
 export component AppWindow inherits Window {
     property <int> overlay: Shell.overlay;
     property <length> edge: Theme.islands ? 4px : 0px;
-    property <length> sidebar-space: Shell.sidebar-visible ? Shell.sidebar-width : 0px;
-    property <length> area-x: Theme.islands ? (Shell.sidebar-visible ? 8px + root.sidebar-space + root.edge : root.edge) : root.sidebar-space;
+    // The file explorer belongs to a terminal tab; the Hosts page and File Transfer take the full width.
+    property <bool> sidebar-shown: Shell.sidebar-visible && Workspace.tab-kind == 0;
+    property <length> sidebar-space: root.sidebar-shown ? Shell.sidebar-width : 0px;
+    property <length> area-x: Theme.islands ? (root.sidebar-shown ? 8px + root.sidebar-space + root.edge : root.edge) : root.sidebar-space;
 
     title: "TermLedge";
     preferred-width: 1280px;
@@ -158,6 +164,14 @@ export component AppWindow inherits Window {
                 root.dismiss-overlay();
                 return accept;
             }
+            if (event.text == Key.Escape && FileExplorer.menu-open) {
+                FileExplorer.menu-open = false;
+                return accept;
+            }
+            if (event.text == Key.Escape && root.sidebar-shown && FileExplorer.inline-prompt != 0) {
+                FileExplorer.inline-prompt = 0;
+                return accept;
+            }
             return Shell.route-key(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta) ? accept : reject;
         }
 
@@ -177,7 +191,7 @@ export component AppWindow inherits Window {
             y: top-bar.height;
             width: root.sidebar-space;
             height: parent.height - top-bar.height - (Theme.islands ? 8px : 0px);
-            visible: Shell.sidebar-visible;
+            visible: root.sidebar-shown;
         }
 
         WorkspaceArea {
@@ -187,7 +201,7 @@ export component AppWindow inherits Window {
             height: max(0px, parent.height - top-bar.height - root.edge);
         }
 
-        if Shell.sidebar-visible: TouchArea {
+        if root.sidebar-shown: TouchArea {
             x: (Theme.islands ? 8px : 0px) + root.sidebar-space - 2px;
             y: top-bar.height;
             width: 5px;
@@ -197,6 +211,24 @@ export component AppWindow inherits Window {
                 if (self.pressed) {
                     Shell.sidebar-width = clamp(Shell.sidebar-width + self.mouse-x - self.pressed-x, 180px, 420px);
                 }
+            }
+        }
+
+        if FileExplorer.menu-open && root.sidebar-shown: Rectangle {
+            TouchArea {
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down) {
+                        FileExplorer.menu-open = false;
+                    }
+                }
+                scroll-event => {
+                    return accept;
+                }
+            }
+
+            ExplorerContextMenu {
+                x: clamp(FileExplorer.menu-x, 8px, max(8px, parent.width - self.width - 8px));
+                y: clamp(FileExplorer.menu-y, 8px, max(8px, parent.height - self.height - 8px));
             }
         }
 

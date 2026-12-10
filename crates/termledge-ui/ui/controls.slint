@@ -443,6 +443,7 @@ export component TextField inherits Rectangle {
     in property <bool> password;
     in property <bool> numeric;
     in property <string> font-family;
+    in property <length> font-size: 13px;
     in property <bool> enabled: true;
     out property <bool> has-focus: input.has-focus;
     callback edited(string);
@@ -480,7 +481,7 @@ export component TextField inherits Rectangle {
                 width: parent.width;
                 text: root.placeholder;
                 color: Theme.text-3;
-                font-size: 13px;
+                font-size: root.font-size;
                 vertical-alignment: center;
                 overflow: elide;
             }
@@ -491,7 +492,7 @@ export component TextField inherits Rectangle {
                 enabled: root.enabled;
                 single-line: true;
                 color: Theme.text;
-                font-size: 13px;
+                font-size: root.font-size;
                 font-family: root.font-family;
                 vertical-alignment: center;
                 selection-background-color: Theme.accent;

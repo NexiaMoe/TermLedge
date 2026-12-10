@@ -243,6 +243,89 @@ pub fn local_delete(path: &Path) -> Result<(), SftpError> {
     Ok(())
 }
 
+/// Safely POSIX-quotes `path` using single quotes (escaping embedded `'` as `'\''`).
+pub fn shell_quote_single(path: &str) -> String {
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+fn split_name_ext(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(idx) if idx > 0 && idx < name.len() - 1 => (&name[..idx], &name[idx..]),
+        _ => (name, ""),
+    }
+}
+
+pub(crate) fn duplicate_name_indexed(name: &str, index: usize) -> String {
+    let (stem, ext) = split_name_ext(name);
+    if index <= 1 {
+        format!("{stem} copy{ext}")
+    } else {
+        format!("{stem} copy {index}{ext}")
+    }
+}
+
+/// Computes a clean copy filename (e.g. `"nginx.conf"` -> `"nginx copy.conf"`,
+/// `"Makefile"` -> `"Makefile copy"`, `"archive.tar.gz"` -> `"archive.tar copy.gz"`).
+pub fn duplicate_name(name: &str) -> String {
+    duplicate_name_indexed(name, 1)
+}
+
+/// Copies a local file (or recursively copies a directory) to a unique non-colliding sibling
+/// (`foo copy.ext`, `foo copy 2.ext`, ...).
+pub fn local_duplicate(path: &Path) -> Result<PathBuf, SftpError> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| SftpError::InvalidPath(path.display().to_string()))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| SftpError::InvalidPath(path.display().to_string()))?;
+
+    let meta = std::fs::metadata(path)?;
+
+    let mut index = 1usize;
+    let dest = loop {
+        let candidate_name = duplicate_name_indexed(file_name, index);
+        let candidate = parent.join(&candidate_name);
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            break candidate;
+        }
+        index += 1;
+    };
+
+    if meta.is_dir() {
+        copy_dir_recursive(path, &dest)?;
+    } else {
+        std::fs::copy(path, &dest)?;
+    }
+
+    Ok(dest)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), SftpError> {
+    std::fs::create_dir(dst)?;
+    for entry_res in std::fs::read_dir(src)? {
+        let entry = entry_res?;
+        let file_type = entry.file_type()?;
+        let src_child = entry.path();
+        let dst_child = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&src_child, &dst_child)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&src_child, &dst_child)?;
+        } else if file_type.is_symlink()
+            && let Ok(meta) = std::fs::metadata(&src_child)
+            && meta.is_file()
+        {
+            std::fs::copy(&src_child, &dst_child)?;
+        }
+    }
+    if let Ok(meta) = std::fs::metadata(src) {
+        let _ = std::fs::set_permissions(dst, meta.permissions());
+    }
+    Ok(())
+}
+
 /// Formats a byte count into a human-readable string (e.g., `512 B`, `1.5 KB`, `2.3 MB`).
 pub fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -381,5 +464,77 @@ mod tests {
         let after = list_local_dir(root).unwrap();
         let after_names: Vec<&str> = after.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(after_names, vec!["Alpha_dir", "apple.txt"]);
+    }
+
+    #[test]
+    fn test_shell_quote_single() {
+        assert_eq!(shell_quote_single(""), "''");
+        assert_eq!(shell_quote_single("/var/log/nginx"), "'/var/log/nginx'");
+        assert_eq!(
+            shell_quote_single("/home/user/my docs/app"),
+            "'/home/user/my docs/app'"
+        );
+        assert_eq!(
+            shell_quote_single("/tmp/it's a 'test'"),
+            "'/tmp/it'\\''s a '\\''test'\\'''"
+        );
+        assert_eq!(
+            shell_quote_single("/data/日本語/café résumé"),
+            "'/data/日本語/café résumé'"
+        );
+    }
+
+    #[test]
+    fn test_duplicate_name() {
+        assert_eq!(duplicate_name("nginx.conf"), "nginx copy.conf");
+        assert_eq!(duplicate_name("Makefile"), "Makefile copy");
+        assert_eq!(duplicate_name("archive.tar.gz"), "archive.tar copy.gz");
+        assert_eq!(duplicate_name(".bashrc"), ".bashrc copy");
+        assert_eq!(duplicate_name(".env.local"), ".env copy.local");
+        assert_eq!(duplicate_name_indexed("nginx.conf", 2), "nginx copy 2.conf");
+        assert_eq!(duplicate_name_indexed("Makefile", 3), "Makefile copy 3");
+    }
+
+    #[test]
+    fn test_local_duplicate_file_dir_and_collisions() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        // File duplication + collision increment
+        let orig_file = root.join("nginx.conf");
+        std::fs::write(&orig_file, b"server { listen 80; }").unwrap();
+
+        let dup1 = local_duplicate(&orig_file).unwrap();
+        assert_eq!(dup1, root.join("nginx copy.conf"));
+        assert_eq!(std::fs::read(&dup1).unwrap(), b"server { listen 80; }");
+
+        let dup2 = local_duplicate(&orig_file).unwrap();
+        assert_eq!(dup2, root.join("nginx copy 2.conf"));
+        assert_eq!(std::fs::read(&dup2).unwrap(), b"server { listen 80; }");
+
+        let dup3 = local_duplicate(&orig_file).unwrap();
+        assert_eq!(dup3, root.join("nginx copy 3.conf"));
+
+        // Recursive directory duplication + collision increment
+        let orig_dir = root.join("configs");
+        let nested_dir = orig_dir.join("sub");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::write(orig_dir.join("root.txt"), b"root").unwrap();
+        std::fs::write(nested_dir.join("deep.txt"), b"deep").unwrap();
+
+        let dir_dup1 = local_duplicate(&orig_dir).unwrap();
+        assert_eq!(dir_dup1, root.join("configs copy"));
+        assert_eq!(std::fs::read(dir_dup1.join("root.txt")).unwrap(), b"root");
+        assert_eq!(
+            std::fs::read(dir_dup1.join("sub").join("deep.txt")).unwrap(),
+            b"deep"
+        );
+
+        let dir_dup2 = local_duplicate(&orig_dir).unwrap();
+        assert_eq!(dir_dup2, root.join("configs copy 2"));
+        assert_eq!(
+            std::fs::read(dir_dup2.join("sub").join("deep.txt")).unwrap(),
+            b"deep"
+        );
     }
 }

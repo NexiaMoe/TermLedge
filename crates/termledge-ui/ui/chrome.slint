@@ -306,7 +306,9 @@ export component TopBar inherits Rectangle {
 
             IconButton {
                 icon: Icons.sidebar-toggle;
-                label: Shell.sidebar-visible ? "Hide sidebar" : "Show sidebar";
+                label: Shell.sidebar-visible ? "Hide file explorer" : "Show file explorer";
+                // The explorer only exists beside a terminal tab.
+                enabled: Workspace.tab-kind == 0;
                 clicked => {
                     Shell.toggle-sidebar();
                 }
@@ -354,22 +356,22 @@ export component TopBar inherits Rectangle {
                 }
             }
 
-            if Shell.tool-panels-mode == 1: IconButton {
+            IconButton {
                 icon: Icons.file-transfer;
                 label: "File Transfer";
                 clicked => {
                     Shell.open-tool-panel(0);
                 }
             }
-            if Shell.tool-panels-mode == 1 || Shell.tunnels-active > 0: CountPill {
+            CountPill {
                 icon: Icons.tunnel;
                 count: Shell.tunnels-active;
-                label: Shell.tunnels-active == 1 ? "1 tunnel open" : Shell.tunnels-active + " tunnels open";
+                label: Shell.tunnels-active == 0 ? "Tunnels" : Shell.tunnels-active == 1 ? "Tunnels, 1 open" : "Tunnels, " + Shell.tunnels-active + " open";
                 clicked => {
                     Shell.open-tool-panel(1);
                 }
             }
-            if Shell.tool-panels-mode == 1: IconButton {
+            IconButton {
                 icon: Icons.snippet;
                 label: "Snippets";
                 clicked => {

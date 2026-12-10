@@ -1,13 +1,17 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh_sftp::client::SftpSession;
+use russh_sftp::client::error::Error as SftpProtocolError;
+use russh_sftp::protocol::StatusCode;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::entries::{
-    FileEntryInfo, format_permissions, join_remote_path, normalize_remote_path, sort_entries,
+    FileEntryInfo, duplicate_name_indexed, format_permissions, join_remote_path,
+    normalize_remote_path, parent_remote_path, sort_entries,
 };
 use crate::error::SftpError;
 
@@ -227,6 +231,82 @@ impl SftpClient {
     /// Writes `data` to `remote_path`, creating or truncating the remote file.
     pub async fn write_all(&self, remote_path: &str, data: &[u8]) -> Result<(), SftpError> {
         self.session.write(remote_path, data).await?;
+        Ok(())
+    }
+
+    /// Duplicates a remote file (or recursively duplicates a directory) into a unique
+    /// non-colliding sibling (`foo copy.ext`, `foo copy 2.ext`, ...), returning the new path.
+    pub async fn duplicate(&self, path: &str, is_dir: bool) -> Result<String, SftpError> {
+        let norm = normalize_remote_path(path);
+        if norm == "/" || norm == "." {
+            return Err(SftpError::InvalidPath(path.to_string()));
+        }
+        let parent =
+            parent_remote_path(&norm).ok_or_else(|| SftpError::InvalidPath(path.to_string()))?;
+        let name = norm
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| SftpError::InvalidPath(path.to_string()))?;
+
+        let mut index = 1usize;
+        let dest = loop {
+            let candidate_name = duplicate_name_indexed(name, index);
+            let candidate = join_remote_path(&parent, &candidate_name);
+            match self.session.metadata(&candidate).await {
+                Ok(_) => index += 1,
+                Err(SftpProtocolError::Status(status))
+                    if status.status_code == StatusCode::NoSuchFile =>
+                {
+                    break candidate;
+                }
+                Err(err) => return Err(SftpError::Protocol(err)),
+            }
+        };
+
+        if !is_dir {
+            self.copy_remote_file(&norm, &dest).await?;
+            return Ok(dest);
+        }
+
+        self.session.create_dir(&dest).await?;
+        let mut queue = VecDeque::new();
+        queue.push_back((norm, dest.clone()));
+
+        while let Some((src_dir, dst_dir)) = queue.pop_front() {
+            let entries = self.session.read_dir(&src_dir).await?;
+            for entry in entries {
+                let child_name = entry.file_name();
+                if child_name == "." || child_name == ".." {
+                    continue;
+                }
+                let src_child = join_remote_path(&src_dir, &child_name);
+                let dst_child = join_remote_path(&dst_dir, &child_name);
+                if entry.metadata().is_dir() {
+                    self.session.create_dir(&dst_child).await?;
+                    queue.push_back((src_child, dst_child));
+                } else {
+                    self.copy_remote_file(&src_child, &dst_child).await?;
+                }
+            }
+        }
+
+        Ok(dest)
+    }
+
+    async fn copy_remote_file(&self, src: &str, dst: &str) -> Result<(), SftpError> {
+        let mut src_file = self.session.open(src).await?;
+        let mut dst_file = self.session.create(dst).await?;
+        let mut buf = vec![0u8; TRANSFER_CHUNK_SIZE];
+        loop {
+            let n = src_file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            dst_file.write_all(&buf[..n]).await?;
+        }
+        dst_file.close().await?;
+        src_file.close().await?;
         Ok(())
     }
 
@@ -712,5 +792,70 @@ mod tests {
 
         assert_eq!(downloaded, payload.len() as u64);
         assert_eq!(std::fs::read(&dst_file).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn test_sftp_duplicate_file_dir_and_collisions() {
+        let remote_root = TempDir::new().unwrap();
+        let client = test_support::spawn_test_client(remote_root.path(), Duration::ZERO).await;
+
+        client.mkdir("/etc").await.unwrap();
+        client
+            .write_all("/etc/nginx.conf", b"worker_processes auto;")
+            .await
+            .unwrap();
+
+        let dup1 = client.duplicate("/etc/nginx.conf", false).await.unwrap();
+        assert_eq!(dup1, "/etc/nginx copy.conf");
+        assert_eq!(
+            client.read_all(&dup1).await.unwrap(),
+            b"worker_processes auto;"
+        );
+
+        let dup2 = client.duplicate("/etc/nginx.conf", false).await.unwrap();
+        assert_eq!(dup2, "/etc/nginx copy 2.conf");
+        assert_eq!(
+            client.read_all(&dup2).await.unwrap(),
+            b"worker_processes auto;"
+        );
+
+        // Recursive directory duplicate + collision increment
+        client.mkdir("/etc/sites").await.unwrap();
+        client.mkdir("/etc/sites/enabled").await.unwrap();
+        client
+            .write_all("/etc/sites/default.conf", b"default")
+            .await
+            .unwrap();
+        client
+            .write_all("/etc/sites/enabled/app.conf", b"app")
+            .await
+            .unwrap();
+
+        let dir_dup1 = client.duplicate("/etc/sites", true).await.unwrap();
+        assert_eq!(dir_dup1, "/etc/sites copy");
+        assert_eq!(
+            client
+                .read_all("/etc/sites copy/default.conf")
+                .await
+                .unwrap(),
+            b"default"
+        );
+        assert_eq!(
+            client
+                .read_all("/etc/sites copy/enabled/app.conf")
+                .await
+                .unwrap(),
+            b"app"
+        );
+
+        let dir_dup2 = client.duplicate("/etc/sites", true).await.unwrap();
+        assert_eq!(dir_dup2, "/etc/sites copy 2");
+        assert_eq!(
+            client
+                .read_all("/etc/sites copy 2/enabled/app.conf")
+                .await
+                .unwrap(),
+            b"app"
+        );
     }
 }

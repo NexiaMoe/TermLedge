@@ -6641,6 +6641,7 @@ dependencies = [
  "chrono",
  "cosmic-text",
  "dirs",
+ "open",
  "rfd",
  "slint",
  "tempfile",
