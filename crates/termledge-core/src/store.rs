@@ -66,6 +66,7 @@ impl Store {
                  port INTEGER NOT NULL DEFAULT 22,
                  username TEXT NOT NULL DEFAULT '',
                  identity_file TEXT,
+                 password TEXT,
                  proxy_json TEXT NOT NULL,
                  keepalive_secs INTEGER NOT NULL DEFAULT 30,
                  serial_json TEXT,
@@ -112,7 +113,28 @@ impl Store {
              );",
         )?;
 
+        self.ensure_hosts_password_column()?;
         self.seed_defaults_if_empty()?;
+        Ok(())
+    }
+
+    fn ensure_hosts_password_column(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(hosts)")?;
+        let mut has_password = false;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let col_name: String = row.get(1)?;
+            if col_name == "password" {
+                has_password = true;
+                break;
+            }
+        }
+        drop(rows);
+        drop(stmt);
+        if !has_password {
+            self.conn
+                .execute("ALTER TABLE hosts ADD COLUMN password TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -201,7 +223,7 @@ impl Store {
     pub fn list_hosts(&self, workspace_id: &str) -> Result<Vec<Host>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, workspace_id, folder, name, protocol, hostname, port, username,
-                    identity_file, proxy_json, keepalive_secs, serial_json, env_tag_json,
+                    identity_file, password, proxy_json, keepalive_secs, serial_json, env_tag_json,
                     os_id, os_pretty_name, icon_override, last_remote_dir, last_local_dir,
                     created_at, updated_at
              FROM hosts
@@ -210,9 +232,9 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![workspace_id], |r| {
             let proto_s: String = r.get(4)?;
-            let proxy_s: String = r.get(9)?;
-            let serial_s: Option<String> = r.get(11)?;
-            let env_s: String = r.get(12)?;
+            let proxy_s: String = r.get(10)?;
+            let serial_s: Option<String> = r.get(12)?;
+            let env_s: String = r.get(13)?;
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -223,29 +245,30 @@ impl Store {
                 r.get::<_, u16>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
                 proxy_s,
-                r.get::<_, u16>(10)?,
+                r.get::<_, u16>(11)?,
                 serial_s,
                 env_s,
-                r.get::<_, Option<String>>(13)?,
                 r.get::<_, Option<String>>(14)?,
                 r.get::<_, Option<String>>(15)?,
                 r.get::<_, Option<String>>(16)?,
                 r.get::<_, Option<String>>(17)?,
-                r.get::<_, i64>(18)?,
+                r.get::<_, Option<String>>(18)?,
                 r.get::<_, i64>(19)?,
+                r.get::<_, i64>(20)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
             let t = row?;
             let protocol: Protocol = serde_json::from_str(&format!("\"{}\"", t.4))?;
-            let proxy: ProxyConfig = serde_json::from_str(&t.9)?;
-            let serial: Option<SerialConfig> = match t.11 {
+            let proxy: ProxyConfig = serde_json::from_str(&t.10)?;
+            let serial: Option<SerialConfig> = match t.12 {
                 Some(s) => Some(serde_json::from_str(&s)?),
                 None => None,
             };
-            let env_tag: EnvTag = serde_json::from_str(&t.12)?;
+            let env_tag: EnvTag = serde_json::from_str(&t.13)?;
             out.push(Host {
                 id: t.0,
                 workspace_id: t.1,
@@ -256,17 +279,18 @@ impl Store {
                 port: t.6,
                 username: t.7,
                 identity_file: t.8,
+                password: t.9,
                 proxy,
-                keepalive_secs: t.10,
+                keepalive_secs: t.11,
                 serial,
                 env_tag,
-                os_id: t.13,
-                os_pretty_name: t.14,
-                icon_override: t.15,
-                last_remote_dir: t.16,
-                last_local_dir: t.17,
-                created_at: t.18,
-                updated_at: t.19,
+                os_id: t.14,
+                os_pretty_name: t.15,
+                icon_override: t.16,
+                last_remote_dir: t.17,
+                last_local_dir: t.18,
+                created_at: t.19,
+                updated_at: t.20,
             });
         }
         Ok(out)
@@ -285,14 +309,14 @@ impl Store {
         self.conn.execute(
             "INSERT INTO hosts (
                  id, workspace_id, folder, name, protocol, hostname, port, username,
-                 identity_file, proxy_json, keepalive_secs, serial_json, env_tag_json,
+                 identity_file, password, proxy_json, keepalive_secs, serial_json, env_tag_json,
                  os_id, os_pretty_name, icon_override, last_remote_dir, last_local_dir,
                  created_at, updated_at
              ) VALUES (
                  ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                 ?9, ?10, ?11, ?12, ?13,
-                 ?14, ?15, ?16, ?17, ?18,
-                 ?19, ?20
+                 ?9, ?10, ?11, ?12, ?13, ?14,
+                 ?15, ?16, ?17, ?18, ?19,
+                 ?20, ?21
              )
              ON CONFLICT(id) DO UPDATE SET
                  workspace_id = excluded.workspace_id,
@@ -303,6 +327,7 @@ impl Store {
                  port = excluded.port,
                  username = excluded.username,
                  identity_file = excluded.identity_file,
+                 password = excluded.password,
                  proxy_json = excluded.proxy_json,
                  keepalive_secs = excluded.keepalive_secs,
                  serial_json = excluded.serial_json,
@@ -323,6 +348,7 @@ impl Store {
                 host.port,
                 host.username,
                 host.identity_file,
+                host.password,
                 proxy_json,
                 host.keepalive_secs,
                 serial_json,
@@ -599,6 +625,7 @@ mod tests {
                 port: 22,
                 username: "deploy".to_string(),
                 identity_file: None,
+                password: Some("#Dtest123!".to_string()),
                 proxy: ProxyConfig::None,
                 keepalive_secs: 30,
                 serial: None,
@@ -616,6 +643,7 @@ mod tests {
         let personal_hosts = store.list_hosts("ws-personal").unwrap();
         assert_eq!(personal_hosts.len(), 1);
         assert_eq!(personal_hosts[0].protocol, Protocol::Ssh);
+        assert_eq!(personal_hosts[0].password.as_deref(), Some("#Dtest123!"));
 
         store
             .update_host_os(&personal_hosts[0].id, "ubuntu", Some("Ubuntu 24.04 LTS"))
@@ -637,5 +665,85 @@ mod tests {
         settings.font_size = 15;
         store.save_settings(&settings).unwrap();
         assert_eq!(store.load_settings().unwrap().font_size, 15);
+    }
+
+    #[test]
+    fn migrates_legacy_hosts_table_missing_password_column() {
+        let dir = std::env::temp_dir().join(format!("termledge-migrate-{}", uuid::Uuid::new_v4()));
+        let db_path = dir.join("termledge.db");
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE workspaces (
+                     id TEXT PRIMARY KEY,
+                     name TEXT NOT NULL,
+                     badge_color TEXT NOT NULL,
+                     window_tint TEXT NOT NULL,
+                     theme_override TEXT,
+                     bg_image_override TEXT,
+                     sync_target TEXT,
+                     sort_order INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO workspaces (id, name, badge_color, window_tint, sort_order)
+                     VALUES ('ws-personal', 'Personal', '#5B9BF8', 'slate', 0);
+                 CREATE TABLE hosts (
+                     id TEXT PRIMARY KEY,
+                     workspace_id TEXT NOT NULL,
+                     folder TEXT,
+                     name TEXT NOT NULL,
+                     protocol TEXT NOT NULL,
+                     hostname TEXT NOT NULL,
+                     port INTEGER NOT NULL DEFAULT 22,
+                     username TEXT NOT NULL DEFAULT '',
+                     identity_file TEXT,
+                     proxy_json TEXT NOT NULL,
+                     keepalive_secs INTEGER NOT NULL DEFAULT 30,
+                     serial_json TEXT,
+                     env_tag_json TEXT NOT NULL,
+                     os_id TEXT,
+                     os_pretty_name TEXT,
+                     icon_override TEXT,
+                     last_remote_dir TEXT,
+                     last_local_dir TEXT,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let now = Utc::now().timestamp();
+        store
+            .upsert_host(&Host {
+                id: "host-pw-1".to_string(),
+                workspace_id: "ws-personal".to_string(),
+                folder: None,
+                name: "pw-box".to_string(),
+                protocol: Protocol::Ssh,
+                hostname: "10.0.0.5".to_string(),
+                port: 22,
+                username: "root".to_string(),
+                identity_file: None,
+                password: Some("#Dsecret!".to_string()),
+                proxy: ProxyConfig::None,
+                keepalive_secs: 30,
+                serial: None,
+                env_tag: EnvTag::None,
+                os_id: None,
+                os_pretty_name: None,
+                icon_override: None,
+                last_remote_dir: None,
+                last_local_dir: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let hosts = store.list_hosts("ws-personal").unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].password.as_deref(), Some("#Dsecret!"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

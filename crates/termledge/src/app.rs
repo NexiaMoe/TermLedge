@@ -1031,7 +1031,7 @@ impl AppController {
                     hostname: host.hostname.clone(),
                     port: host.port,
                     username: host.username.clone(),
-                    password: None,
+                    password: host.password.clone(),
                     identity_file: host.identity_file.clone(),
                     key_passphrase: None,
                     proxy: resolved_proxy,
@@ -3510,6 +3510,7 @@ impl AppController {
                         port: 0,
                         username: String::new(),
                         identity_file: None,
+                        password: None,
                         proxy: ProxyConfig::None,
                         keepalive_secs: 0,
                         serial: Some(serial),
@@ -3629,6 +3630,7 @@ impl AppController {
                         port,
                         username,
                         identity_file,
+                        password: password.clone(),
                         proxy,
                         keepalive_secs,
                         serial: None,
@@ -3665,6 +3667,11 @@ impl AppController {
                     pane.subtitle = format!("{}@{}", host.username, host.hostname);
                     if let Some(ref mut cfg) = pane.ssh_config {
                         cfg.host_label = host.name.clone();
+                        cfg.hostname = host.hostname.clone();
+                        cfg.port = host.port;
+                        cfg.username = host.username.clone();
+                        cfg.password = host.password.clone();
+                        cfg.identity_file = host.identity_file.clone();
                     }
                 }
             }
@@ -3858,8 +3865,15 @@ impl AppController {
         });
         ov.set_qc_user(host.username.clone().into());
         ov.set_qc_keepalive(host.keepalive_secs.to_string().into());
-        ov.set_qc_auth_mode(0);
-        ov.set_qc_password(String::new().into());
+        if let Some(ref pw) = host.password
+            && !pw.is_empty()
+        {
+            ov.set_qc_auth_mode(1);
+            ov.set_qc_password(pw.clone().into());
+        } else {
+            ov.set_qc_auth_mode(0);
+            ov.set_qc_password(String::new().into());
+        }
         ov.set_qc_identity(host.identity_file.clone().unwrap_or_default().into());
 
         match &host.proxy {

@@ -128,6 +128,7 @@ fn make_ssh_host(id: &str, workspace_id: &str, name: &str, hostname: &str, ts: i
         port: 22,
         username: "deploy".into(),
         identity_file: Some("~/.ssh/id_ed25519".into()),
+        password: None,
         proxy: ProxyConfig::None,
         keepalive_secs: 30,
         serial: None,
@@ -1154,4 +1155,40 @@ fn local_shell_exit_auto_closes_pane_and_falls_back_to_hosts() {
         active.is_some_and(|t| t.kind == termledge::app::TabKind::Hosts),
         "closing the last local tab on `exit` should open the Hosts launcher"
     );
+}
+
+#[test]
+fn saved_host_password_persists_and_wires_into_open_host() {
+    let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut ctrl = AppController::new(store.clone(), rt);
+
+    let mut host = make_ssh_host("h-pw-1", "ws-personal", "pw-server", "127.0.0.1", 10);
+    host.port = 1; // unreachable localhost port so test stays offline
+    host.identity_file = None;
+    host.password = Some("#Dxxxx".to_string());
+    ctrl.persist_host(host.clone());
+
+    // Reload from SQLite and confirm password round-tripped cleanly.
+    let reloaded = store.lock().unwrap().list_hosts("ws-personal").unwrap();
+    let saved = reloaded.iter().find(|h| h.id == "h-pw-1").expect("saved host");
+    assert_eq!(saved.password.as_deref(), Some("#Dxxxx"));
+    assert_eq!(saved.identity_file, None);
+
+    // Opening the saved host passes the stored password into SshConnectConfig.
+    ctrl.open_host("h-pw-1", None);
+    let pane = ctrl
+        .panes
+        .values()
+        .find(|p| p.host_id.as_deref() == Some("h-pw-1"))
+        .expect("ssh pane opened");
+    let cfg = pane.ssh_config.as_ref().expect("ssh_config present");
+    assert_eq!(cfg.password.as_deref(), Some("#Dxxxx"));
+    assert_eq!(cfg.identity_file, None);
+
+    let pid = pane.id;
+    ctrl.close_pane(pid);
 }

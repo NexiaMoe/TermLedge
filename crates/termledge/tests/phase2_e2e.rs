@@ -31,6 +31,7 @@ fn make_ssh_host(workspace_id: &str, name: &str, hostname: &str, username: &str)
         port: 22,
         username: username.to_string(),
         identity_file: None,
+        password: None,
         proxy: ProxyConfig::None,
         keepalive_secs: 30,
         serial: None,

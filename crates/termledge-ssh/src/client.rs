@@ -403,14 +403,27 @@ async fn authenticate(
     passphrase: Option<&str>,
     password: Option<&str>,
 ) -> Result<(), SshError> {
-    let mut candidate_keys: Vec<PathBuf> = Vec::new();
-    if let Some(p) = identity_file
-        && !p.is_empty()
+    let explicit_key = identity_file.filter(|p| !p.trim().is_empty());
+    let explicit_password = password.filter(|pw| !pw.is_empty());
+
+    // When the user explicitly chose Password authentication (password set, no identity file),
+    // try password + keyboard-interactive directly without burning server `MaxAuthTries` on
+    // unrelated local `~/.ssh/id_*` keys first.
+    if explicit_key.is_none()
+        && let Some(pw) = explicit_password
     {
+        if authenticate_with_password_or_kbd(session, username, pw).await? {
+            return Ok(());
+        }
+        return Err(SshError::AuthFailed(username.to_string()));
+    }
+
+    let mut candidate_keys: Vec<PathBuf> = Vec::new();
+    if let Some(p) = explicit_key {
         candidate_keys.push(expand_tilde(p));
-    } else if let Ok(home) = std::env::var("HOME") {
+    } else if let Some(home) = user_home_dir() {
         for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
-            let path = PathBuf::from(&home).join(".ssh").join(name);
+            let path = home.join(".ssh").join(name);
             if path.exists() {
                 candidate_keys.push(path);
             }
@@ -430,23 +443,76 @@ async fn authenticate(
         }
     }
 
-    if let Some(pw) = password
-        && !pw.is_empty()
+    if let Some(pw) = explicit_password
+        && authenticate_with_password_or_kbd(session, username, pw).await?
     {
-        let res = session.authenticate_password(username, pw).await?;
-        if res.success() {
-            return Ok(());
-        }
+        return Ok(());
     }
 
     Err(SshError::AuthFailed(username.to_string()))
 }
 
-fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
+async fn authenticate_with_password_or_kbd(
+    session: &mut client::Handle<ClientHandler>,
+    username: &str,
+    password: &str,
+) -> Result<bool, SshError> {
+    if let Ok(res) = session.authenticate_password(username, password).await
+        && res.success()
     {
-        return PathBuf::from(home).join(rest);
+        return Ok(true);
+    }
+
+    // Many OpenSSH servers (Ubuntu/Debian/Proxmox/macOS with PAM or
+    // KbdInteractiveAuthentication) reject `password` and expect `keyboard-interactive`.
+    let mut resp = match session
+        .authenticate_keyboard_interactive_start(username, None)
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return Ok(false),
+    };
+    for _ in 0..8 {
+        match resp {
+            client::KeyboardInteractiveAuthResponse::Success => return Ok(true),
+            client::KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+            client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                let answers = prompts
+                    .iter()
+                    .map(|p| {
+                        if p.prompt.is_empty() {
+                            String::new()
+                        } else {
+                            password.to_string()
+                        }
+                    })
+                    .collect();
+                resp = match session
+                    .authenticate_keyboard_interactive_respond(answers)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(_) => return Ok(false),
+                };
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path
+        .strip_prefix("~/")
+        .or_else(|| path.strip_prefix("~\\"))
+        && let Some(home) = user_home_dir()
+    {
+        return home.join(rest);
     }
     PathBuf::from(path)
 }

@@ -128,6 +128,8 @@ pub struct Host {
     pub port: u16,
     pub username: String,
     pub identity_file: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
     pub proxy: ProxyConfig,
     pub keepalive_secs: u16,
     pub serial: Option<SerialConfig>,

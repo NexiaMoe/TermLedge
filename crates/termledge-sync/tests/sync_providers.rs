@@ -25,6 +25,7 @@ fn sample_host(id: &str, name: &str, hostname: &str, updated_at: i64) -> Host {
         port: 22,
         username: "deploy".to_string(),
         identity_file: Some("~/.ssh/id_ed25519".to_string()),
+        password: None,
         proxy: ProxyConfig::None,
         keepalive_secs: 30,
         serial: None,

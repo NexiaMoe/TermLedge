@@ -128,6 +128,7 @@ pub fn import_ssh_config(content: &str, workspace_id: &str) -> Vec<Host> {
                 port,
                 username,
                 identity_file,
+                password: None,
                 proxy,
                 keepalive_secs,
                 serial: None,

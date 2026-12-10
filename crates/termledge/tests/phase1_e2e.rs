@@ -34,6 +34,7 @@ fn make_ssh_host(workspace_id: impl Into<String>, name: &str, hostname: &str, us
         port: 22,
         username: username.into(),
         identity_file: None,
+        password: None,
         proxy: ProxyConfig::None,
         keepalive_secs: 30,
         serial: None,
@@ -293,6 +294,7 @@ fn e2e_host_crud_proxies_serial_and_settings_persistence() {
         port: 0,
         username: String::new(),
         identity_file: None,
+        password: None,
         proxy: ProxyConfig::None,
         keepalive_secs: 0,
         serial: Some(SerialConfig {
