@@ -19,7 +19,7 @@ use termledge_core::store::Store;
 use termledge_core::terminal::{
     CellPoint, ProgressKind, SmartCdTarget, TerminalAttention, TerminalEngine, TextSelection,
     extract_command_from_prompt_line, is_idle_shell_prompt, parse_smart_cd_command,
-    resolve_smart_cd_path,
+    resolve_smart_cd_path, summarize_running_command,
 };
 use termledge_core::theme::{TerminalTheme, builtin_themes, theme_by_id};
 use termledge_core::transport::{
@@ -163,6 +163,8 @@ pub struct PaneState {
     pub output_chunks_since_enter: u32,
     pub pending_cd_sync: Option<(SmartCdTarget, Instant)>,
     pub attention: Option<(TerminalAttention, Instant)>,
+    pub running_command: Option<(String, Instant)>,
+    pub last_tab_cmd_shown: Option<String>,
     pub last_progress_ui: (i32, f32),
 }
 
@@ -582,6 +584,8 @@ impl AppController {
             output_chunks_since_enter: 0,
             pending_cd_sync: None,
             attention: None,
+            running_command: None,
+            last_tab_cmd_shown: None,
             last_progress_ui: (0, 0.0),
         };
         self.panes.insert(pane_id, pane);
@@ -661,6 +665,8 @@ impl AppController {
             output_chunks_since_enter: 0,
             pending_cd_sync: None,
             attention: None,
+            running_command: None,
+            last_tab_cmd_shown: None,
             last_progress_ui: (0, 0.0),
         };
         self.panes.insert(pane_id, pane);
@@ -721,6 +727,8 @@ impl AppController {
             output_chunks_since_enter: 0,
             pending_cd_sync: None,
             attention: None,
+            running_command: None,
+            last_tab_cmd_shown: None,
             last_progress_ui: (0, 0.0),
         };
         self.panes.insert(pane_id, pane);
@@ -1087,8 +1095,17 @@ impl AppController {
                                     pane.pending_cd_sync = None;
                                     if !pane.engine.shell_command_running() {
                                         pane.last_cmd_enter_at = None;
+                                        if !pane.engine.is_alt_screen() {
+                                            pane.running_command = None;
+                                        }
                                     }
                                     cwd_update = Some(cwd);
+                                }
+                                if pane.engine.osc133_seen()
+                                    && !pane.engine.shell_command_running()
+                                    && !pane.engine.is_alt_screen()
+                                {
+                                    pane.running_command = None;
                                 }
                             }
                             if let Some(cwd) = cwd_update
@@ -1113,6 +1130,7 @@ impl AppController {
                             if let Some(pane) = self.panes.get_mut(&pane_id) {
                                 pane.transport = None;
                                 pane.ssh_session = None;
+                                pane.running_command = None;
                                 disconnected_host = pane.host_id.clone();
                                 if pane.ssh_config.is_some() && self.settings.auto_reconnect {
                                     let (attempt, delay) = pane.reconnect_backoff.next_delay();
@@ -1572,6 +1590,7 @@ impl AppController {
                     pane.last_cmd_enter_at = None;
                     pane.last_cmd_had_prompt = false;
                     pane.output_chunks_since_enter = 0;
+                    pane.running_command = None;
                     pane.engine.clear_scraped_progress();
                 } else {
                     let quiet_since = pane.last_output_at.unwrap_or(enter_at).max(enter_at);
@@ -1584,8 +1603,17 @@ impl AppController {
                         pane.last_cmd_enter_at = None;
                         pane.last_cmd_had_prompt = false;
                         pane.output_chunks_since_enter = 0;
+                        if !pane.last_cmd_had_prompt {
+                            pane.running_command = None;
+                        }
                     }
                 }
+            } else if pane.running_command.is_some()
+                && !pane.engine.is_alt_screen()
+                && is_idle_shell_prompt(&pane.engine.cursor_line_text())
+            {
+                // Returning from an alt-screen TUI (vim, htop, less) back to the shell prompt.
+                pane.running_command = None;
             }
 
             // Clear a scraped 100% progress bar once it sits idle for 1.5s, or any stale
@@ -1638,6 +1666,11 @@ impl AppController {
             let next_prog = compute_pane_progress(pane, &alert_settings, now);
             if pane.last_progress_ui != next_prog {
                 pane.last_progress_ui = next_prog;
+                self.ui_dirty = true;
+            }
+            let next_tab_cmd = active_running_command_label(pane, now).map(str::to_string);
+            if pane.last_tab_cmd_shown != next_tab_cmd {
+                pane.last_tab_cmd_shown = next_tab_cmd;
                 self.ui_dirty = true;
             }
         }
@@ -1854,7 +1887,18 @@ impl AppController {
                     }
                     TabKind::Terminal => {
                         let lead = self.panes.get(&t.focused_pane);
-                        let title = lead.map(|p| p.title.clone()).unwrap_or_else(|| "Tab".into());
+                        let base_title = lead.map(|p| p.title.clone()).unwrap_or_else(|| "Tab".into());
+                        let title = if let Some(p) = lead
+                            && let Some(cmd_label) = active_running_command_label(p, now_ui)
+                        {
+                            if p.host_id.is_some() {
+                                format!("{base_title} · {cmd_label}")
+                            } else {
+                                cmd_label.to_string()
+                            }
+                        } else {
+                            base_title
+                        };
                         let icon = lead
                             .map(|p| icon_for_id(&icons, &p.icon_id))
                             .unwrap_or_else(|| icons.get_local_terminal());
@@ -3169,6 +3213,7 @@ impl AppController {
                             p.last_cmd_enter_at = None;
                             p.last_cmd_had_prompt = false;
                             p.output_chunks_since_enter = 0;
+                            p.running_command = None;
                             p.engine.clear_scraped_progress();
                         } else if !cmd.trim().is_empty() {
                             let osc_prog = p.engine.osc_progress();
@@ -3180,13 +3225,16 @@ impl AppController {
                                 p.engine.clear_osc_progress();
                             }
                             p.engine.clear_scraped_progress();
-                            p.last_cmd_enter_at = Some(Instant::now());
+                            let now = Instant::now();
+                            p.last_cmd_enter_at = Some(now);
                             p.last_cmd_had_prompt = !grid_line.trim().starts_with(cmd);
                             p.output_chunks_since_enter = 0;
+                            p.running_command = summarize_running_command(cmd).map(|s| (s, now));
                         } else {
                             p.last_cmd_enter_at = None;
                             p.last_cmd_had_prompt = false;
                             p.output_chunks_since_enter = 0;
+                            p.running_command = None;
                             p.engine.clear_scraped_progress();
                         }
                     }
@@ -3195,6 +3243,7 @@ impl AppController {
                     p.last_cmd_enter_at = None;
                     p.last_cmd_had_prompt = false;
                     p.output_chunks_since_enter = 0;
+                    p.running_command = None;
                     p.engine.clear_scraped_progress();
                 }
                 if let Some(ref transport) = p.transport {
@@ -6780,6 +6829,20 @@ pub fn parse_hex_color(hex: &str) -> Color {
 
 pub fn color_to_hex(c: Color) -> String {
     format!("#{:02X}{:02X}{:02X}", c.red(), c.green(), c.blue())
+}
+
+fn active_running_command_label(pane: &PaneState, now: Instant) -> Option<&str> {
+    if pane.conn_state != PaneConnState::Connected {
+        return None;
+    }
+    let (label, started_at) = pane.running_command.as_ref()?;
+    if pane.engine.is_alt_screen()
+        || now.saturating_duration_since(*started_at) >= Duration::from_millis(180)
+    {
+        Some(label.as_str())
+    } else {
+        None
+    }
 }
 
 fn compute_pane_progress(pane: &PaneState, settings: &AppSettings, now: Instant) -> (i32, f32) {

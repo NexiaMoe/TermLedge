@@ -537,6 +537,80 @@ fn parse_osc9_4_progress(sub: &str) -> Option<TerminalProgress> {
     }
 }
 
+/// Produces a concise 1–2 word label for a running shell command to show in the tab title
+/// (e.g. `"winget install"`, `"apt update"`, `"cargo build"`, `"Start-Sleep"`, `"nvim"`).
+pub fn summarize_running_command(raw_cmd: &str) -> Option<String> {
+    let trimmed = raw_cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = trimmed.split_whitespace().collect();
+    // Skip leading `VAR=val` env assignments.
+    while let Some(first) = parts.first() {
+        if first.contains('=') && !first.starts_with('=') && parts.len() > 1 {
+            parts.remove(0);
+        } else {
+            break;
+        }
+    }
+    // Unwrap common privilege/runner prefixes (`sudo`, `doas`, `time`, `env`) when followed by a command.
+    while let Some(first) = parts.first() {
+        let low = first.to_ascii_lowercase();
+        if matches!(low.as_str(), "sudo" | "doas" | "time" | "env") && parts.len() > 1 {
+            parts.remove(0);
+            // Skip short flags on sudo/env (e.g. `sudo -E apt update`).
+            while parts.first().is_some_and(|p| p.starts_with('-')) && parts.len() > 1 {
+                parts.remove(0);
+            }
+        } else {
+            break;
+        }
+    }
+
+    let raw_cmd_tok = parts.first()?.trim_matches(['"', '\'']);
+    if raw_cmd_tok.is_empty() {
+        return None;
+    }
+    // Strip path prefix and `.exe` suffix for a clean command name.
+    let base = raw_cmd_tok
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw_cmd_tok);
+    let base = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(base);
+    if base.is_empty() {
+        return None;
+    }
+
+    // Include a 2nd word only when it looks like a subcommand (e.g. `install`, `build`, `update`,
+    // `compose`, `push`), not a flag (`-y`), number (`5`), IP, URL, or file path.
+    let label = if let Some(second_raw) = parts.get(1) {
+        let second = second_raw.trim_matches(['"', '\'']);
+        let is_subcommand = !second.is_empty()
+            && second.len() <= 16
+            && !second.starts_with('-')
+            && !second.contains(['/', '\\', '.', ':', '=', ';', '|', '&', '$', '(', ')'])
+            && second.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && second
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if is_subcommand {
+            format!("{base} {second}")
+        } else {
+            base.to_string()
+        }
+    } else {
+        base.to_string()
+    };
+
+    let clipped: String = label.chars().take(28).collect();
+    (!clipped.is_empty()).then_some(clipped)
+}
+
 /// Extracts the typed command portion from a terminal cursor line containing a shell prompt.
 /// Recognizes Unix prompts (`$ `, `# `, `% `, `❯ `, `➜ `, `› `, `» `, `λ `) as well as
 /// Windows PowerShell (`PS C:\Users\name> cmd`) and CMD (`C:\Users\name>cmd`) prompts.
@@ -1739,8 +1813,11 @@ impl TerminalEngine {
             }
             let cell = indexed.cell;
             let flags = cell.flags;
-            let mut fg = resolve_color(cell.fg, theme, true, flags.contains(CellFlags::BOLD));
             let (mut bg, mut is_default_bg) = resolve_bg(cell.bg, theme);
+            let mut fg = resolve_color(cell.fg, theme, true, flags.contains(CellFlags::BOLD));
+            if flags.contains(CellFlags::DIM) && !is_named_dim_color(cell.fg) {
+                fg = dim_color(fg, bg);
+            }
             if flags.contains(CellFlags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
                 is_default_bg = false;
@@ -1800,6 +1877,31 @@ impl TerminalEngine {
     }
 }
 
+fn is_named_dim_color(color: Color) -> bool {
+    matches!(
+        color,
+        Color::Named(
+            NamedColor::DimForeground
+                | NamedColor::DimBlack
+                | NamedColor::DimRed
+                | NamedColor::DimGreen
+                | NamedColor::DimYellow
+                | NamedColor::DimBlue
+                | NamedColor::DimMagenta
+                | NamedColor::DimCyan
+                | NamedColor::DimWhite
+        )
+    )
+}
+
+/// Blends a foreground color softly toward the background (~48% fg / 52% bg) for SGR 2 (`DIM`),
+/// making shell inline predictions (PowerShell 7 PSReadLine, zsh-autosuggestions, fish) clearly
+/// distinguishable from typed text on both dark and light themes.
+fn dim_color(fg: Rgb, bg: Rgb) -> Rgb {
+    let mix = |f: u8, b: u8| -> u8 { ((u16::from(f) * 48 + u16::from(b) * 52) / 100) as u8 };
+    Rgb(mix(fg.0, bg.0), mix(fg.1, bg.1), mix(fg.2, bg.2))
+}
+
 fn resolve_bg(color: Color, theme: &TerminalTheme) -> (Rgb, bool) {
     match color {
         Color::Named(NamedColor::Background) => (theme.bg, true),
@@ -1812,9 +1914,8 @@ fn resolve_color(color: Color, theme: &TerminalTheme, is_fg: bool, bold: bool) -
         Color::Spec(rgb) => Rgb(rgb.r, rgb.g, rgb.b),
         Color::Indexed(idx) => xterm_256(idx, theme),
         Color::Named(named) => match named {
-            NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::DimForeground => {
-                theme.fg
-            }
+            NamedColor::Foreground | NamedColor::BrightForeground => theme.fg,
+            NamedColor::DimForeground => dim_color(theme.fg, theme.bg),
             NamedColor::Background => theme.bg,
             NamedColor::Cursor => theme.cursor,
             NamedColor::Black => theme.ansi[if bold && is_fg { 8 } else { 0 }],
@@ -1833,13 +1934,14 @@ fn resolve_color(color: Color, theme: &TerminalTheme, is_fg: bool, bold: bool) -
             NamedColor::BrightMagenta => theme.ansi[13],
             NamedColor::BrightCyan => theme.ansi[14],
             NamedColor::BrightWhite => theme.ansi[15],
-            _ => {
-                if is_fg {
-                    theme.fg
-                } else {
-                    theme.bg
-                }
-            }
+            NamedColor::DimBlack => dim_color(theme.ansi[0], theme.bg),
+            NamedColor::DimRed => dim_color(theme.ansi[1], theme.bg),
+            NamedColor::DimGreen => dim_color(theme.ansi[2], theme.bg),
+            NamedColor::DimYellow => dim_color(theme.ansi[3], theme.bg),
+            NamedColor::DimBlue => dim_color(theme.ansi[4], theme.bg),
+            NamedColor::DimMagenta => dim_color(theme.ansi[5], theme.bg),
+            NamedColor::DimCyan => dim_color(theme.ansi[6], theme.bg),
+            NamedColor::DimWhite => dim_color(theme.ansi[7], theme.bg),
         },
     }
 }
@@ -2271,5 +2373,45 @@ mod tests {
         assert_eq!(engine.take_attention_event(), Some(TerminalAttention::Error));
         engine.advance(b"'bar' is not recognized as an internal or external command,\r\n");
         assert_eq!(engine.take_attention_event(), Some(TerminalAttention::Error));
+    }
+
+    #[test]
+    fn dim_sgr2_softens_inline_prediction_and_command_summary_picks_1_or_2_words() {
+        let theme = theme_by_id("dark-copper");
+        let engine = TerminalEngine::new(60, 4, 100);
+        // PowerShell 7 InlinePrediction emits SGR 3;2 (italic + dim) for ghost text
+        engine.advance(b"winget \x1b[3;2minstall\x1b[0m");
+        let snap = engine.snapshot(&theme);
+        // Normal 'w' uses full theme.fg; dimmed 'i' at col 7 is blended softly toward theme.bg
+        assert_eq!(snap.cells[0].fg, theme.fg);
+        assert!(snap.cells[7].italic);
+        assert_ne!(snap.cells[7].fg, theme.fg);
+        assert!(snap.cells[7].fg.0 < theme.fg.0 && snap.cells[7].fg.0 > theme.bg.0);
+
+        // Command tab-title summarizer
+        assert_eq!(
+            summarize_running_command("winget install OpenVPNTechnologies.OpenVPN").as_deref(),
+            Some("winget install")
+        );
+        assert_eq!(
+            summarize_running_command("sudo apt install -y nginx").as_deref(),
+            Some("apt install")
+        );
+        assert_eq!(
+            summarize_running_command("Start-Sleep 5").as_deref(),
+            Some("Start-Sleep")
+        );
+        assert_eq!(
+            summarize_running_command("nvim src/main.rs").as_deref(),
+            Some("nvim")
+        );
+        assert_eq!(
+            summarize_running_command("cargo test --workspace").as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            summarize_running_command("C:\\Windows\\System32\\ping.exe 1.1.1.1").as_deref(),
+            Some("ping")
+        );
     }
 }
