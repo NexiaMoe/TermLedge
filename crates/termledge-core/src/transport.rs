@@ -1,7 +1,10 @@
 use crate::model::{SerialConfig, SerialFlowControl, SerialParity};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
-use std::sync::Mutex;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -37,9 +40,10 @@ pub trait SessionTransport: Send + Sync {
 }
 
 pub struct LocalPtySession {
-    writer: Mutex<Option<Box<dyn Write + Send>>>,
-    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
-    killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>>,
+    disconnected: Arc<AtomicBool>,
 }
 
 impl LocalPtySession {
@@ -85,35 +89,100 @@ impl LocalPtySession {
             .take_writer()
             .map_err(|e| TransportError::Pty(e.to_string()))?;
 
+        let writer = Arc::new(Mutex::new(Some(writer)));
+        let master = Arc::new(Mutex::new(Some(pair.master)));
+        let killer = Arc::new(Mutex::new(Some(killer)));
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let reader_done = Arc::new(AtomicBool::new(false));
+        let child_exited = Arc::new(AtomicBool::new(false));
+
         let _ = tx.send(SessionEvent::Connected);
 
-        std::thread::Builder::new()
-            .name("termledge-pty-read".to_string())
-            .spawn(move || {
-                let mut buf = [0u8; 8192];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if tx.send(SessionEvent::Output(buf[..n].to_vec())).is_err() {
+        // Reader thread: streams PTY output to the terminal engine.
+        {
+            let tx_read = tx.clone();
+            let disconnected_read = disconnected.clone();
+            let reader_done_read = reader_done.clone();
+            let child_exited_read = child_exited.clone();
+            std::thread::Builder::new()
+                .name("termledge-pty-read".to_string())
+                .spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    let mut read_err: Option<String> = None;
+                    loop {
+                        match reader.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if tx_read.send(SessionEvent::Output(buf[..n].to_vec())).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                // Linux PTYs report EIO (errno 5) when the slave side closes;
+                                // Windows ConPTY reports BrokenPipe / similar once the master
+                                // handle is dropped after the child exits. Treat those as EOF.
+                                let is_eof_like = e.kind() == std::io::ErrorKind::BrokenPipe
+                                    || e.raw_os_error() == Some(5)
+                                    || child_exited_read.load(Ordering::Acquire)
+                                    || disconnected_read.load(Ordering::Acquire);
+                                if !is_eof_like {
+                                    read_err = Some(e.to_string());
+                                }
                                 break;
                             }
                         }
-                        Err(e) => {
-                            let _ = tx.send(SessionEvent::Disconnected(Some(e.to_string())));
-                            return;
-                        }
                     }
-                }
-                let _ = child.wait();
-                let _ = tx.send(SessionEvent::Disconnected(None));
-            })
-            .map_err(TransportError::Io)?;
+                    reader_done_read.store(true, Ordering::Release);
+                    if !disconnected_read.swap(true, Ordering::AcqRel) {
+                        let _ = tx_read.send(SessionEvent::Disconnected(read_err));
+                    }
+                })
+                .map_err(TransportError::Io)?;
+        }
+
+        // Child-wait thread: detects shell exit immediately even on Windows ConPTY,
+        // where `reader.read()` stays blocked until the master PTY handle is dropped.
+        {
+            let tx_wait = tx;
+            let writer_wait = writer.clone();
+            let master_wait = master.clone();
+            let killer_wait = killer.clone();
+            let disconnected_wait = disconnected.clone();
+            std::thread::Builder::new()
+                .name("termledge-pty-wait".to_string())
+                .spawn(move || {
+                    let _ = child.wait();
+                    child_exited.store(true, Ordering::Release);
+
+                    // Give the reader thread a brief window to drain any final output bytes
+                    // before tearing down the PTY handles (which unblocks ConPTY on Windows).
+                    for _ in 0..8 {
+                        if reader_done.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+
+                    // Drop handles outside their mutexes so closing ConPTY never stalls callers.
+                    let k = killer_wait.lock().ok().and_then(|mut g| g.take());
+                    drop(k);
+                    let w = writer_wait.lock().ok().and_then(|mut g| g.take());
+                    drop(w);
+                    let m = master_wait.lock().ok().and_then(|mut g| g.take());
+                    drop(m);
+
+                    if !disconnected_wait.swap(true, Ordering::AcqRel) {
+                        let _ = tx_wait.send(SessionEvent::Disconnected(None));
+                    }
+                })
+                .map_err(TransportError::Io)?;
+        }
 
         Ok(Self {
-            writer: Mutex::new(Some(writer)),
-            master: Mutex::new(Some(pair.master)),
-            killer: Mutex::new(Some(killer)),
+            writer,
+            master,
+            killer,
+            disconnected,
         })
     }
 }
@@ -156,19 +225,17 @@ impl SessionTransport for LocalPtySession {
     }
 
     fn close(&self) {
-        if let Ok(mut guard) = self.killer.lock()
-            && let Some(mut killer) = guard.take()
-        {
+        self.disconnected.store(true, Ordering::Release);
+        let k = self.killer.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut killer) = k {
             let _ = killer.kill();
         }
-        if let Ok(mut guard) = self.writer.lock()
-            && let Some(mut w) = guard.take()
-        {
-            let _ = w.flush();
+        let w = self.writer.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut writer) = w {
+            let _ = writer.flush();
         }
-        if let Ok(mut guard) = self.master.lock() {
-            guard.take();
-        }
+        let m = self.master.lock().ok().and_then(|mut g| g.take());
+        drop(m);
     }
 }
 
@@ -299,4 +366,46 @@ fn find_in_path(exe: &str) -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_pty_emits_clean_disconnect_on_shell_exit_while_handle_alive() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        #[cfg(windows)]
+        let (shell, exit_cmd) = ("cmd.exe", b"exit\r\n".as_slice());
+        #[cfg(not(windows))]
+        let (shell, exit_cmd) = ("/bin/sh", b"exit\n".as_slice());
+
+        let session = LocalPtySession::spawn(80, 24, Some(shell), tx).expect("spawn shell");
+        session.write(exit_cmd).expect("write exit");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut disconnected: Option<Option<String>> = None;
+        while std::time::Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(SessionEvent::Disconnected(err)) => {
+                    disconnected = Some(err);
+                    break;
+                }
+                Ok(_) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        // Keep `session` alive until after verifying disconnect arrived (reproduces ConPTY
+        // deadlock when `pair.master` was still held in `LocalPtySession`).
+        drop(session);
+
+        assert_eq!(
+            disconnected,
+            Some(None),
+            "expected clean Disconnected(None) after typing exit"
+        );
+    }
 }

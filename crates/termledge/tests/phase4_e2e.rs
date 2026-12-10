@@ -1110,3 +1110,48 @@ fn regression_explorer_cwd_sync_smart_filter_and_terminal_progress() {
     ctrl.close_pane(pid);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn local_shell_exit_auto_closes_pane_and_falls_back_to_hosts() {
+    let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut ctrl = AppController::new(store, rt);
+
+    #[cfg(windows)]
+    let (shell, exit_cmd) = (Some("cmd.exe"), b"exit\r\n".as_slice());
+    #[cfg(not(windows))]
+    let (shell, exit_cmd) = (Some("/bin/sh"), b"exit\n".as_slice());
+
+    let pid = ctrl.open_local_tab(shell, None);
+    assert!(ctrl.panes.contains_key(&pid));
+
+    // Send `exit` directly to the PTY transport.
+    ctrl.panes
+        .get(&pid)
+        .and_then(|p| p.transport.as_ref())
+        .expect("local transport")
+        .write(exit_cmd)
+        .expect("write exit");
+
+    // Drain runtime messages until the exited local pane closes automatically.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && ctrl.panes.contains_key(&pid) {
+        ctrl.drain_runtime_messages();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+
+    assert!(
+        !ctrl.panes.contains_key(&pid),
+        "local shell pane should auto-close after clean `exit`"
+    );
+    let active = ctrl
+        .active_tab_id()
+        .and_then(|tid| ctrl.tabs.iter().find(|t| t.id == tid));
+    assert!(
+        active.is_some_and(|t| t.kind == termledge::app::TabKind::Hosts),
+        "closing the last local tab on `exit` should open the Hosts launcher"
+    );
+}

@@ -1127,12 +1127,26 @@ impl AppController {
                         SessionEvent::Disconnected(err) => {
                             let mut disconnected_host: Option<String> = None;
                             let mut is_reconnecting = false;
+                            let mut auto_close_local = false;
                             if let Some(pane) = self.panes.get_mut(&pane_id) {
                                 pane.transport = None;
                                 pane.ssh_session = None;
                                 pane.running_command = None;
+                                pane.last_tab_cmd_shown = None;
+                                pane.last_cmd_enter_at = None;
+                                pane.last_cmd_had_prompt = false;
+                                pane.output_chunks_since_enter = 0;
+                                pane.attention = None;
+                                pane.engine.clear_scraped_progress();
+                                pane.engine.clear_osc_progress();
                                 disconnected_host = pane.host_id.clone();
-                                if pane.ssh_config.is_some() && self.settings.auto_reconnect {
+                                let is_local_shell = pane.ssh_config.is_none()
+                                    && pane.host_id.is_none()
+                                    && pane.icon_id == "terminal";
+                                if is_local_shell && err.is_none() {
+                                    auto_close_local = true;
+                                } else if pane.ssh_config.is_some() && self.settings.auto_reconnect
+                                {
                                     let (attempt, delay) = pane.reconnect_backoff.next_delay();
                                     pane.conn_state = PaneConnState::Reconnecting;
                                     pane.reconnect_attempt = attempt;
@@ -1148,22 +1162,29 @@ impl AppController {
                                 }
                                 self.ui_dirty = true;
                             }
-                            if let Some(client) = self.sftp_clients.remove(&pane_id) {
-                                let last = client.last_remote_dir();
-                                self.sftp_last_dirs.insert(pane_id, last.clone());
-                                if let Some(ref hid) = disconnected_host {
-                                    self.persist_host_remote_dir(hid, &last);
+                            if auto_close_local {
+                                self.close_pane(pane_id);
+                                if self.active_tab_id().is_none() {
+                                    self.open_hosts_tab();
                                 }
-                            }
-                            self.sftp_opening.remove(&pane_id);
-                            if self.ft_active_pane == Some(pane_id) {
-                                self.ft_reconnecting = is_reconnecting;
-                                self.ft_connecting = false;
-                            }
-                            if let Some(hid) = disconnected_host
-                                && self.find_connected_ssh_for_host(&hid).is_none()
-                            {
-                                self.spawn_stop_host_tunnels(hid);
+                            } else {
+                                if let Some(client) = self.sftp_clients.remove(&pane_id) {
+                                    let last = client.last_remote_dir();
+                                    self.sftp_last_dirs.insert(pane_id, last.clone());
+                                    if let Some(ref hid) = disconnected_host {
+                                        self.persist_host_remote_dir(hid, &last);
+                                    }
+                                }
+                                self.sftp_opening.remove(&pane_id);
+                                if self.ft_active_pane == Some(pane_id) {
+                                    self.ft_reconnecting = is_reconnecting;
+                                    self.ft_connecting = false;
+                                }
+                                if let Some(hid) = disconnected_host
+                                    && self.find_connected_ssh_for_host(&hid).is_none()
+                                {
+                                    self.spawn_stop_host_tunnels(hid);
+                                }
                             }
                         }
                         SessionEvent::OsDetected {
