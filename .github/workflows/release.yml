@@ -67,12 +67,43 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} -p termledge
 
-      - name: Package Unix archive
-        if: runner.os != 'Windows'
+      - name: Package macOS app bundle
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          APP="dist/TermLedge.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/termledge" "$APP/Contents/MacOS/termledge"
+          cp assets/icons/termledge.icns "$APP/Contents/Resources/termledge.icns"
+          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${VERSION:-0.1.0}"
+          cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>TermLedge</string>
+            <key>CFBundleDisplayName</key><string>TermLedge</string>
+            <key>CFBundleIdentifier</key><string>moe.nexia.termledge</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleExecutable</key><string>termledge</string>
+            <key>CFBundleIconFile</key><string>termledge.icns</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          cp README.md dist/
+          tar -czf "${{ matrix.artifact }}.tar.gz" -C dist .
+
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/termledge" dist/
+          cp assets/icons/termledge-256.png dist/termledge.png
           cp README.md dist/
           tar -czf "${{ matrix.artifact }}.tar.gz" -C dist .
 
