@@ -329,51 +329,148 @@ export component Checkbox inherits Rectangle {
     }
 }
 
+// One indicator pill slides behind the labels to the chosen segment on a spring curve.
+// Each segment is as wide as its label in bold plus padding, so the selected label never
+// grows and segments never reflow. Extra width is shared equally, and a control squeezed
+// below its natural width shrinks every segment in proportion and elides the labels.
+// Hidden bold Texts measure the labels, so the pill and each segment use the same numbers.
+// `current` outside the options hides the pill.
 export component SegmentedControl inherits Rectangle {
     in property <[string]> options;
     in property <int> current;
     callback selected(int);
 
+    property <int> count: max(1, root.options.length);
+    property <length> inset: 3px;
+    property <length> gap: 2px;
+    property <length> label-padding: 12px;
+    property <length> padding-sum: root.count * 2 * root.label-padding;
+    property <length> natural-width: all-labels.preferred-width + root.padding-sum;
+    property <length> available: root.width - 2 * root.inset - (root.count - 1) * root.gap;
+    property <float> scale: root.natural-width > 0 ? min(1, root.available / root.natural-width) : 1;
+    property <length> extra: max(0px, root.available - root.natural-width) / root.count;
+    property <bool> has-current: root.current >= 0 && root.current < root.options.length;
+    property <int> pill-index: clamp(root.current, 0, root.count - 1);
+
     height: 32px;
+    preferred-width: root.natural-width + (root.count - 1) * root.gap + 2 * root.inset;
+    min-width: self.preferred-width;
     border-radius: 7px;
     border-width: 1px;
     border-color: Theme.border;
     background: Theme.dark ? Theme.field : Theme.chrome-solid;
 
-    HorizontalLayout {
-        padding: 3px;
-        spacing: 2px;
-        for option[i] in root.options: Rectangle {
-            border-radius: 5px;
-            border-width: i == root.current ? 1px : 0px;
-            border-color: Theme.border;
-            background: i == root.current ? (Theme.dark ? Theme.control-hover : Theme.raised) : seg-touch.has-hover ? Theme.hover : transparent;
-            accessible-role: button;
-            accessible-label: option;
-            accessible-checkable: true;
-            accessible-checked: i == root.current;
-            accessible-action-default => {
-                root.selected(i);
-            }
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                Text {
-                    text: option;
-                    color: i == root.current ? Theme.text : Theme.text-2;
-                    font-size: 13px;
-                    font-weight: i == root.current ? 600 : 400;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
+    all-labels := HorizontalLayout {
+        visible: false;
+        for option in root.options: Text {
+            text: option;
+            font-size: 13px;
+            font-weight: 600;
+        }
+    }
+    pill-before := HorizontalLayout {
+        visible: false;
+        for j in root.pill-index: Text {
+            text: root.options[j];
+            font-size: 13px;
+            font-weight: 600;
+        }
+    }
+    pill-label := Text {
+        visible: false;
+        text: root.options[root.pill-index];
+        font-size: 13px;
+        font-weight: 600;
+    }
 
-            seg-touch := TouchArea {
-                clicked => {
-                    root.selected(i);
-                }
+    Rectangle {
+        x: root.inset + (pill-before.preferred-width + root.pill-index * 2 * root.label-padding) * root.scale + root.pill-index * (root.extra + root.gap);
+        y: root.inset;
+        width: (pill-label.preferred-width + 2 * root.label-padding) * root.scale + root.extra;
+        height: root.height - 2 * root.inset;
+        visible: root.has-current;
+        border-radius: 5px;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.dark ? Theme.control-hover : Theme.raised;
+        animate x, width { duration: 240ms; easing: cubic-bezier(0.32, 1.32, 0.36, 1.0); }
+    }
+
+    for option[i] in root.options: Rectangle {
+        x: root.inset + (before.preferred-width + i * 2 * root.label-padding) * root.scale + i * (root.extra + root.gap);
+        y: root.inset;
+        width: (bold.preferred-width + 2 * root.label-padding) * root.scale + root.extra;
+        height: root.height - 2 * root.inset;
+        border-radius: 5px;
+        background: i != root.current && seg-touch.has-hover ? Theme.hover : transparent;
+        accessible-role: button;
+        accessible-label: option;
+        accessible-checkable: true;
+        accessible-checked: i == root.current;
+        accessible-action-default => {
+            root.selected(i);
+        }
+
+        before := HorizontalLayout {
+            visible: false;
+            for j in i: Text {
+                text: root.options[j];
+                font-size: 13px;
+                font-weight: 600;
             }
         }
+        bold := Text {
+            visible: false;
+            text: option;
+            font-size: 13px;
+            font-weight: 600;
+        }
+
+        Text {
+            x: root.label-padding * root.scale;
+            width: parent.width - 2 * root.label-padding * root.scale;
+            text: option;
+            color: i == root.current ? Theme.text : Theme.text-2;
+            font-size: 13px;
+            font-weight: i == root.current ? 600 : 400;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        seg-touch := TouchArea {
+            clicked => {
+                root.selected(i);
+            }
+        }
+    }
+}
+
+// Collapsible block. Height eases between 0 and the content's preferred height and the
+// content fades with it; children are laid out top to bottom. Clipped content cannot take
+// focus, so collapsed fields drop out of Tab navigation.
+export component Accordion inherits Rectangle {
+    in property <bool> open;
+    in property <length> spacing;
+    // Space above the content that collapses with it, in place of the parent layout's
+    // spacing, so a closed accordion leaves no gap.
+    in property <length> lead;
+
+    height: root.open ? content.preferred-height : 0px;
+    opacity: root.open ? 1 : 0;
+    visible: self.height > 0;
+    clip: true;
+    animate height, opacity { duration: 180ms; easing: ease-out; }
+
+    content := VerticalLayout {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: self.preferred-height;
+        padding-top: root.lead;
+        spacing: root.spacing;
+        @children
     }
 }
 

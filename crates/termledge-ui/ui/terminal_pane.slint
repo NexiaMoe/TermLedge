@@ -601,6 +601,7 @@ export component PaneHost inherits Rectangle {
 
     init => {
         root.host-key-seen = root.host-key-live;
+        root.connecting-seen = root.connecting-live;
     }
     changed host-key-live => {
         root.host-key-fading = !root.host-key-live;
@@ -612,6 +613,25 @@ export component PaneHost inherits Rectangle {
         running: root.host-key-fading && !root.host-key-live;
         triggered => {
             root.host-key-fading = false;
+        }
+    }
+
+    // Same mount-for-fade-out pattern as the host-key sheet, for the connecting indicator.
+    // The host-key sheet takes over while it is up.
+    property <bool> connecting-live: root.pane.connecting && !root.pane.host-key-active;
+    property <bool> connecting-seen;
+    property <bool> connecting-fading;
+
+    changed connecting-live => {
+        root.connecting-fading = !root.connecting-live;
+        root.connecting-seen = root.connecting-live;
+    }
+
+    Timer {
+        interval: Motion.exit-hold;
+        running: root.connecting-fading && !root.connecting-live;
+        triggered => {
+            root.connecting-fading = false;
         }
     }
 
@@ -664,6 +684,53 @@ export component PaneHost inherits Rectangle {
         state: root.pane.progress-state;
         value: root.pane.progress-value;
         speed: Settings.terminal-alert-speed;
+    }
+    // Connecting: sits where the terminal's first line will print, so it reads as part of
+    // the canvas. Mounted only while connecting or fading out, so animation-tick() costs
+    // nothing once the session is up.
+    if root.connecting-live || root.connecting-seen || root.connecting-fading: HorizontalLayout {
+        x: 12px;
+        y: root.header-height + root.banner-height + 8px;
+        width: min(self.preferred-width, max(0px, parent.width - 24px));
+        height: max(18px, Settings.font-size * 1.5px);
+        spacing: 10px;
+        opacity: root.connecting-live ? 1 : 0;
+        animate opacity { duration: Motion.exit; easing: ease-out; }
+        accessible-role: progress-indicator;
+        accessible-label: root.pane.connecting-text != "" ? root.pane.connecting-text : "Connecting";
+
+        // Three dots bob in a staggered sine wave, brightening as they rise.
+        dots := Rectangle {
+            property <angle> theta: mod(animation-tick(), 1200ms) / 1200ms * 360deg;
+            width: 3 * 5px + 2 * 4px;
+            horizontal-stretch: 0;
+            for i in 3: Rectangle {
+                property <float> lift: (1 + sin(dots.theta - i * 70deg)) / 2;
+                x: i * 9px;
+                y: (parent.height - self.height) / 2 + 2px - self.lift * 4px;
+                width: 5px;
+                height: 5px;
+                border-radius: 2.5px;
+                background: Theme.accent;
+                opacity: 0.4 + 0.6 * self.lift;
+            }
+        }
+
+        // A brighter band sweeps across the text, then rests briefly off the right edge.
+        Text {
+            property <float> sweep: mod(animation-tick(), 1800ms) / 1800ms * 1.7 - 0.35;
+            property <float> band: 0.2;
+            property <float> s0: clamp(self.sweep - self.band, 0, 1);
+            property <float> s1: clamp(self.sweep, 0, 1);
+            property <float> s2: clamp(self.sweep + self.band, 0, 1);
+            text: root.pane.connecting-text;
+            font-family: Settings.font-family;
+            font-size: Settings.font-size * 1px;
+            vertical-alignment: center;
+            overflow: elide;
+            color: @linear-gradient(90deg, Theme.text-2 0, Theme.text-2 self.s0, Theme.text self.s1, Theme.text-2 self.s2, Theme.text-2 1);
+            accessible-role: none;
+        }
     }
     if root.pane.find-open && !root.pane.host-key-active: FindBar {
         x: max(8px, parent.width - self.width - 12px);

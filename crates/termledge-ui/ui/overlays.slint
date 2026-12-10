@@ -2,7 +2,7 @@ import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { PaletteItem, ThemeSwatch } from "types.slint";
-import { Button, Card, Checkbox, Icon, IconButton, Keycap, Label, SegmentedControl, TextField } from "controls.slint";
+import { Accordion, Button, Card, Checkbox, Icon, IconButton, Keycap, Label, SegmentedControl, TextField } from "controls.slint";
 import { Shell } from "chrome.slint";
 import { Settings } from "settings.slint";
 import { Workspace } from "workspace.slint";
@@ -460,9 +460,9 @@ component SshFields inherits VerticalLayout {
     }
 }
 
+// Fields for the chosen proxy kind expand under the selector. Each accordion carries the
+// gap above itself, so a closed one leaves no space and the layout has no spacing.
 component SshProxyFields inherits VerticalLayout {
-    spacing: 12px;
-
     LabeledField {
         label: "Proxy or jump host";
         HorizontalLayout {
@@ -477,73 +477,87 @@ component SshProxyFields inherits VerticalLayout {
         }
     }
 
-    if Overlays.qc-proxy-mode == 1: LabeledField {
-        label: "Jump host";
-        TextField {
-            text <=> Overlays.qc-jump-host;
+    Accordion {
+        open: Overlays.qc-proxy-mode == 1;
+        lead: 12px;
+        LabeledField {
             label: "Jump host";
-            placeholder: "user@bastion:22 or saved host";
-            font-family: Settings.font-family;
-            accepted => {
-                Overlays.quick-connect();
+            TextField {
+                text <=> Overlays.qc-jump-host;
+                label: "Jump host";
+                placeholder: "user@bastion:22 or saved host";
+                font-family: Settings.font-family;
+                accepted => {
+                    Overlays.quick-connect();
+                }
             }
         }
     }
-    if Overlays.qc-proxy-mode >= 2: HorizontalLayout {
-        spacing: 8px;
-        LabeledField {
-            horizontal-stretch: 1;
-            label: "Proxy host";
-            TextField {
-                text <=> Overlays.qc-proxy-host;
+
+    Accordion {
+        open: Overlays.qc-proxy-mode >= 2;
+        lead: 12px;
+        HorizontalLayout {
+            spacing: 8px;
+            LabeledField {
+                horizontal-stretch: 1;
                 label: "Proxy host";
-                placeholder: "proxy.internal";
-                font-family: Settings.font-family;
-                accepted => {
-                    Overlays.quick-connect();
+                TextField {
+                    text <=> Overlays.qc-proxy-host;
+                    label: "Proxy host";
+                    placeholder: "proxy.internal";
+                    font-family: Settings.font-family;
+                    accepted => {
+                        Overlays.quick-connect();
+                    }
                 }
             }
-        }
 
-        LabeledField {
-            width: 92px;
-            label: "Port";
-            TextField {
-                text <=> Overlays.qc-proxy-port;
-                label: "Proxy port";
-                placeholder: Overlays.qc-proxy-mode == 2 ? "8080" : "1080";
-                numeric: true;
-                font-family: Settings.font-family;
-                accepted => {
-                    Overlays.quick-connect();
+            LabeledField {
+                width: 92px;
+                label: "Port";
+                TextField {
+                    text <=> Overlays.qc-proxy-port;
+                    label: "Proxy port";
+                    placeholder: Overlays.qc-proxy-mode == 2 ? "8080" : "1080";
+                    numeric: true;
+                    font-family: Settings.font-family;
+                    accepted => {
+                        Overlays.quick-connect();
+                    }
                 }
             }
         }
     }
-    if Overlays.qc-proxy-mode >= 2 && (Overlays.qc-proxy-host != "" || Overlays.qc-proxy-user != "" || Overlays.qc-proxy-pass != ""): HorizontalLayout {
-        spacing: 8px;
-        HalfField {
-            label: "Proxy username";
-            TextField {
-                text <=> Overlays.qc-proxy-user;
+
+    Accordion {
+        open: Overlays.qc-proxy-mode >= 2 && (Overlays.qc-proxy-host != "" || Overlays.qc-proxy-user != "" || Overlays.qc-proxy-pass != "");
+        lead: 12px;
+        HorizontalLayout {
+            spacing: 8px;
+            HalfField {
                 label: "Proxy username";
-                placeholder: "Optional";
-                font-family: Settings.font-family;
-                accepted => {
-                    Overlays.quick-connect();
+                TextField {
+                    text <=> Overlays.qc-proxy-user;
+                    label: "Proxy username";
+                    placeholder: "Optional";
+                    font-family: Settings.font-family;
+                    accepted => {
+                        Overlays.quick-connect();
+                    }
                 }
             }
-        }
 
-        HalfField {
-            label: "Proxy password";
-            TextField {
-                text <=> Overlays.qc-proxy-pass;
+            HalfField {
                 label: "Proxy password";
-                placeholder: "Optional";
-                password: true;
-                accepted => {
-                    Overlays.quick-connect();
+                TextField {
+                    text <=> Overlays.qc-proxy-pass;
+                    label: "Proxy password";
+                    placeholder: "Optional";
+                    password: true;
+                    accepted => {
+                        Overlays.quick-connect();
+                    }
                 }
             }
         }
@@ -781,60 +795,75 @@ export component QuickConnectModal inherits Card {
                 }
             }
             if root.has-advanced: SectionDivider { }
-            if root.has-advanced: Rectangle {
-                height: 30px;
-                border-radius: 6px;
-                background: adv-touch.has-hover ? Theme.hover : transparent;
-                accessible-role: button;
-                accessible-label: "Advanced options";
-                accessible-expandable: true;
-                accessible-expanded: root.advanced-open;
-                accessible-action-default => {
-                    root.advanced-open = !root.advanced-open;
-                }
-                accessible-action-expand => {
-                    root.advanced-open = !root.advanced-open;
-                }
-
-                adv-touch := TouchArea {
-                    clicked => {
+            // Header row and its accordion share one layout item, so the body's spacing
+            // never leaves a gap under a closed section.
+            if root.has-advanced: VerticalLayout {
+                Rectangle {
+                    height: 30px;
+                    border-radius: 6px;
+                    background: adv-touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: button;
+                    accessible-label: "Advanced options";
+                    accessible-expandable: true;
+                    accessible-expanded: root.advanced-open;
+                    accessible-action-default => {
                         root.advanced-open = !root.advanced-open;
                     }
+                    accessible-action-expand => {
+                        root.advanced-open = !root.advanced-open;
+                    }
+
+                    adv-touch := TouchArea {
+                        clicked => {
+                            root.advanced-open = !root.advanced-open;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        padding-right: 6px;
+                        spacing: 6px;
+                        cross-axis-alignment: center;
+
+                        Icon {
+                            source: Icons.chevron-right;
+                            colorize: root.advanced-open || adv-touch.has-hover ? Theme.text : Theme.text-2;
+                            transform-rotation: root.advanced-open ? 90deg : 0deg;
+                            animate transform-rotation { duration: 180ms; easing: ease-out; }
+                        }
+
+                        Label {
+                            text: "Advanced";
+                            font-size: 13px;
+                            font-weight: 500;
+                            color: root.advanced-open || adv-touch.has-hover ? Theme.text : Theme.text-2;
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+
+                        Label {
+                            text: root.advanced-summary;
+                            font-size: 12px;
+                            color: Theme.text-3;
+                            opacity: root.advanced-open ? 0 : 1;
+                            visible: self.opacity > 0;
+                            animate opacity { duration: 180ms; easing: ease-out; }
+                        }
+                    }
                 }
 
-                HorizontalLayout {
-                    padding-left: 4px;
-                    padding-right: 6px;
-                    spacing: 6px;
-                    cross-axis-alignment: center;
-
-                    Icon {
-                        source: root.advanced-open ? Icons.chevron-down : Icons.chevron-right;
-                        colorize: root.advanced-open || adv-touch.has-hover ? Theme.text : Theme.text-2;
-                    }
-
-                    Label {
-                        text: "Advanced";
-                        font-size: 13px;
-                        font-weight: 500;
-                        color: root.advanced-open || adv-touch.has-hover ? Theme.text : Theme.text-2;
-                    }
-
-                    Rectangle {
-                        horizontal-stretch: 1;
-                    }
-
-                    if !root.advanced-open: Label {
-                        text: root.advanced-summary;
-                        font-size: 12px;
-                        color: Theme.text-3;
+                Accordion {
+                    open: root.advanced-open;
+                    lead: 12px;
+                    spacing: 12px;
+                    if Overlays.qc-protocol == 0: SshProxyFields { }
+                    if Overlays.qc-protocol == 0 && root.show-org: SectionDivider { }
+                    if root.show-org: OrganizationFields {
+                        show-environment: Overlays.qc-protocol == 0;
                     }
                 }
-            }
-            if root.advanced-open && Overlays.qc-protocol == 0: SshProxyFields { }
-            if root.advanced-open && Overlays.qc-protocol == 0 && root.show-org: SectionDivider { }
-            if root.advanced-open && root.show-org: OrganizationFields {
-                show-environment: Overlays.qc-protocol == 0;
             }
             if Overlays.qc-error != "": HorizontalLayout {
                 spacing: 8px;

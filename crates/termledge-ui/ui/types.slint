@@ -39,6 +39,10 @@ export struct PaneItem {
     frame-height: length,
     reconnecting: bool,
     reconnect-text: string,
+    // Session is being established. Shown over the canvas instead of being written to the
+    // terminal, e.g. connecting-text "Connecting to user@host:22".
+    connecting: bool,
+    connecting-text: string,
     find-open: bool,
     find-count-text: string,
     host-key-active: bool,

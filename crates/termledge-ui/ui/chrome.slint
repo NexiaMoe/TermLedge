@@ -1,7 +1,7 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { WorkspaceItem, TabItem } from "types.slint";
-import { Icon, IconButton, Keycap, Label, ProgressStrip, Spinner } from "controls.slint";
+import { Icon, IconButton, Keycap, Label, Spinner } from "controls.slint";
 import { Workspace } from "workspace.slint";
 
 export global Shell {
@@ -81,11 +81,56 @@ component Tab inherits Rectangle {
     background: root.tab.active ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
 
     accessible-role: AccessibleRole.tab;
-    accessible-label: root.tab.disconnected ? root.tab.title + ", disconnected" : root.tab.title;
+    accessible-label: root.tab.title + (root.tab.disconnected ? ", disconnected"
+        : root.tab.progress-state == 5 ? ", waiting for input"
+        : root.tab.progress-state == 2 || root.tab.progress-state == 6 ? ", command failed"
+        : root.tab.progress-state != 0 ? ", running" : "");
     accessible-item-selectable: true;
     accessible-item-selected: root.tab.active;
     accessible-action-default => {
         Workspace.select-tab(root.tab.id);
+    }
+
+    // Command progress and terminal alerts wash across the pill behind its contents.
+    // Mounted only while a state is set, so animation-tick() costs nothing when idle.
+    if root.tab.progress-state != 0: wash := Rectangle {
+        property <int> state: root.tab.progress-state;
+        property <duration> question-period: Shell.alert-speed == 0 ? 1800ms : Shell.alert-speed == 2 ? 650ms : 1100ms;
+        property <duration> error-period: Shell.alert-speed == 0 ? 3800ms : Shell.alert-speed == 2 ? 1500ms : 2600ms;
+        width: parent.width;
+        height: parent.height;
+        border-radius: parent.border-radius;
+        clip: true;
+
+        // Working (normal, busy, paused): a soft sheen sweeps left to right, eases to a stop
+        // past the right edge and rests for the last fifth of each 1600ms cycle.
+        if wash.state == 1 || wash.state == 3 || wash.state == 4: Rectangle {
+            property <float> phase: mod(animation-tick(), 1600ms) / 1600ms;
+            property <float> sweep: (1 - cos(min(1, self.phase / 0.8) * 180deg)) / 2;
+            property <color> sheen: Theme.accent.with-alpha(Theme.dark ? 0.2 : 0.16);
+            width: max(36px, parent.width * 0.45);
+            height: parent.height;
+            x: -self.width + (parent.width + self.width) * self.sweep;
+            background: @linear-gradient(100deg, transparent 0%, self.sheen 50%, transparent 100%);
+        }
+
+        // Question: yellow breathes across the pill, starting bright.
+        if wash.state == 5: Rectangle {
+            property <float> phase: mod(animation-tick(), wash.question-period) / wash.question-period;
+            width: parent.width;
+            height: parent.height;
+            background: Theme.warning;
+            opacity: 0.06 + 0.16 * (1 + cos(self.phase * 360deg)) / 2;
+        }
+
+        // Error: slower red breathing, resting on a faint wash.
+        if wash.state == 2 || wash.state == 6: Rectangle {
+            property <float> phase: mod(animation-tick(), wash.error-period) / wash.error-period;
+            width: parent.width;
+            height: parent.height;
+            background: Theme.danger;
+            opacity: 0.05 + 0.15 * (1 - cos(self.phase * 360deg)) / 2;
+        }
     }
 
     touch := TouchArea {
@@ -141,19 +186,6 @@ component Tab inherits Rectangle {
                 }
             }
         }
-    }
-
-    // Bottom-edge progress line, inset past the 6px corners so it sits on the straight edge
-    // of the pill. Absolutely positioned, so the title and close button never move.
-    if root.tab.progress-state != 0: ProgressStrip {
-        x: 6px;
-        y: parent.height - self.height;
-        width: max(0px, parent.width - 12px);
-        height: 2px;
-        border-radius: 1px;
-        state: root.tab.progress-state;
-        value: root.tab.progress-value;
-        speed: Shell.alert-speed;
     }
 
     // Inactive tabs show their close button over the title on hover so the tab strip does not reflow.

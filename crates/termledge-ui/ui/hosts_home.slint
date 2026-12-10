@@ -290,9 +290,8 @@ component ViewToggleSegment inherits Rectangle {
 
     width: 28px;
     border-radius: 4px;
-    border-width: root.checked ? 1px : 0px;
-    border-color: Theme.border;
-    background: root.checked ? (Theme.dark ? Theme.control-hover : Theme.raised) : touch.pressed ? Theme.pressed : touch.has-hover ? Theme.hover : transparent;
+    // The checked look comes from the sliding pill in ViewToggle.
+    background: root.checked ? transparent : touch.pressed ? Theme.pressed : touch.has-hover ? Theme.hover : transparent;
 
     accessible-role: button;
     accessible-label: root.label;
@@ -346,9 +345,24 @@ component ViewToggle inherits Rectangle {
     border-color: Theme.border;
     background: Theme.dark ? Theme.field : Theme.chrome-solid;
 
+    // Springs between the two 28px segments, which sit 3px in and 2px apart.
+    property <float> pill-index: HostsHome.grid-view ? 1 : 0;
+    animate pill-index { duration: 240ms; easing: cubic-bezier(0.32, 1.32, 0.36, 1.0); }
+
     function choose(grid: bool) {
         HostsHome.grid-view = grid;
         HostsHome.set-grid-view(grid);
+    }
+
+    Rectangle {
+        x: 3px + root.pill-index * 30px;
+        y: 3px;
+        width: 28px;
+        height: root.height - 6px;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.dark ? Theme.control-hover : Theme.raised;
     }
 
     HorizontalLayout {

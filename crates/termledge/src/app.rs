@@ -246,6 +246,8 @@ pub struct AppController {
     next_tab_id: TabId,
     next_pane_id: PaneId,
     pub last_applied_blur: Option<bool>,
+    pub cursor_blink_epoch: Instant,
+    pub last_cursor_blink_on: bool,
     pub ui_dirty: bool,
 }
 
@@ -391,6 +393,8 @@ impl AppController {
             next_tab_id: 1,
             next_pane_id: 1,
             last_applied_blur: None,
+            cursor_blink_epoch: Instant::now(),
+            last_cursor_blink_on: true,
             ui_dirty: true,
         }
     }
@@ -668,13 +672,6 @@ impl AppController {
 
         let scrollback = self.settings.scrollback_lines as usize;
         let engine = Arc::new(TerminalEngine::new(100, 30, scrollback));
-        engine.advance(
-            format!(
-                "Connecting to {}@{}:{}...\r\n",
-                cfg.username, cfg.hostname, cfg.port
-            )
-            .as_bytes(),
-        );
 
         let pane = PaneState {
             id: pane_id,
@@ -1152,6 +1149,9 @@ impl AppController {
                         pane.reconnect_at = None;
                         pane.last_reconnect_secs = None;
                         pane.last_error = None;
+                        pane.engine.mark_dirty();
+                        self.cursor_blink_epoch = Instant::now();
+                        self.last_cursor_blink_on = true;
                         self.ui_dirty = true;
                         pane.host_id.clone()
                     } else {
@@ -1651,12 +1651,30 @@ impl AppController {
         // create a darker inner rectangle inside translucent panes.
         let bg_alpha: u8 = 0;
 
+        let cursor_blink_on = !self.settings.cursor_blink
+            || (now
+                .saturating_duration_since(self.cursor_blink_epoch)
+                .as_millis()
+                / 530)
+                .is_multiple_of(2);
+        if cursor_blink_on != self.last_cursor_blink_on {
+            self.last_cursor_blink_on = cursor_blink_on;
+            for &(pid, focused) in &active_panes {
+                if focused && let Some(pane) = self.panes.get(&pid) {
+                    pane.engine.mark_dirty();
+                }
+            }
+        }
+
         let mut updated_pane_ids = Vec::new();
         for (pid, focused) in active_panes {
             if let Some(pane) = self.panes.get_mut(&pid)
                 && (pane.engine.take_dirty() || pane.frame_w == 0.0)
             {
-                let snap = pane.engine.snapshot(&theme);
+                let mut snap = pane.engine.snapshot(&theme);
+                if pane.conn_state == PaneConnState::Connecting || (focused && !cursor_blink_on) {
+                    snap.cursor_visible = false;
+                }
                 let active_match = if pane.find_matches.is_empty() {
                     None
                 } else {
@@ -1940,6 +1958,17 @@ impl AppController {
                                 String::new(),
                             ),
                         };
+                    let connecting = p.conn_state == PaneConnState::Connecting;
+                    let connecting_text = if connecting {
+                        p.ssh_config
+                            .as_ref()
+                            .map(|c| {
+                                format!("Connecting to {}@{}:{}", c.username, c.hostname, c.port)
+                            })
+                            .unwrap_or_else(|| format!("Connecting to {}", p.title))
+                    } else {
+                        String::new()
+                    };
                     let (progress_state, progress_value) =
                         compute_pane_progress(p, &self.settings, now);
                     Some(PaneItem {
@@ -1958,6 +1987,8 @@ impl AppController {
                         frame: p.frame.clone(),
                         frame_width: p.frame_w,
                         frame_height: p.frame_h,
+                        connecting,
+                        connecting_text: connecting_text.into(),
                         reconnecting,
                         reconnect_text: reconnect_text.into(),
                         find_open: p.find_open,
@@ -3040,12 +3071,15 @@ impl AppController {
         };
 
         let targets = self.target_panes_for_input(pane_id);
+        self.cursor_blink_epoch = Instant::now();
+        let force_cursor_show = !self.last_cursor_blink_on;
+        self.last_cursor_blink_on = true;
         for pid in targets {
             if let Some(p) = self.panes.get_mut(&pid) {
                 if p.conn_state != PaneConnState::Connected || p.pending_host_key.is_some() {
                     continue;
                 }
-                if p.selection.take().is_some() {
+                if p.selection.take().is_some() || force_cursor_show {
                     p.engine.mark_dirty();
                 }
                 let bytes = if pid == pane_id {

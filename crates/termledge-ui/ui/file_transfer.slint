@@ -2,7 +2,7 @@ import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { HostOption, FileEntry, TransferItem } from "types.slint";
-import { Button, Card, Icon, IconButton, Label, Spinner, TextField } from "controls.slint";
+import { Accordion, Button, Card, Icon, IconButton, Label, Spinner, TextField } from "controls.slint";
 import { Settings } from "settings.slint";
 
 // In callbacks that take a bool first, true means the remote side and false the local side.
@@ -696,72 +696,77 @@ export component FileTransferPanel inherits Rectangle {
         }
 
         // Docked transfer queue drawer sits cleanly below both file lists so remote rows are never obscured.
-        if FileTransfer.transfers.length > 0 && FileTransfer.queue-expanded: Rectangle {
-            height: 1px;
-            background: Theme.hairline;
-        }
-        if FileTransfer.transfers.length > 0 && FileTransfer.queue-expanded: Rectangle {
-            height: min(41px + FileTransfer.transfers.length * 50px + 6px, 210px);
-            background: Theme.chrome-solid;
-            clip: true;
-
-            HorizontalLayout {
-                y: 0;
-                height: 36px;
-                padding-left: 14px;
-                padding-right: 8px;
-                spacing: 8px;
-                cross-axis-alignment: center;
-                Icon {
-                    source: Icons.transfers;
-                    size: 14px;
-                    colorize: FileTransfer.active-transfer-count > 0 ? Theme.accent : Theme.text-2;
-                }
-
-                Label {
-                    text: "Transfers";
-                    font-weight: 600;
-                }
-
-                Label {
-                    horizontal-stretch: 1;
-                    text: FileTransfer.transfer-summary;
-                    color: Theme.text-2;
-                    font-size: 12px;
-                }
-
-                Button {
-                    height: 24px;
-                    text: "Clear done";
-                    clicked => {
-                        FileTransfer.clear-completed-transfers();
-                    }
-                }
-
-                IconButton {
-                    width: 24px;
-                    height: 24px;
-                    icon: Icons.chevron-down;
-                    label: "Hide transfers";
-                    clicked => {
-                        FileTransfer.queue-expanded = false;
-                    }
-                }
-            }
-
+        // Opening and closing it eases the lists' height instead of jumping.
+        if FileTransfer.transfers.length > 0: Accordion {
+            open: FileTransfer.queue-expanded;
             Rectangle {
-                y: 36px;
                 height: 1px;
                 background: Theme.hairline;
             }
 
-            ListView {
-                x: 0;
-                y: 37px;
-                width: parent.width;
-                height: parent.height - 37px;
-                for item in FileTransfer.transfers: TransferRow {
-                    item: item;
+            Rectangle {
+                height: min(41px + FileTransfer.transfers.length * 50px + 6px, 210px);
+                background: Theme.chrome-solid;
+                clip: true;
+
+                HorizontalLayout {
+                    y: 0;
+                    height: 36px;
+                    padding-left: 14px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    Icon {
+                        source: Icons.transfers;
+                        size: 14px;
+                        colorize: FileTransfer.active-transfer-count > 0 ? Theme.accent : Theme.text-2;
+                    }
+
+                    Label {
+                        text: "Transfers";
+                        font-weight: 600;
+                    }
+
+                    Label {
+                        horizontal-stretch: 1;
+                        text: FileTransfer.transfer-summary;
+                        color: Theme.text-2;
+                        font-size: 12px;
+                    }
+
+                    Button {
+                        height: 24px;
+                        text: "Clear done";
+                        clicked => {
+                            FileTransfer.clear-completed-transfers();
+                        }
+                    }
+
+                    IconButton {
+                        width: 24px;
+                        height: 24px;
+                        icon: Icons.chevron-down;
+                        label: "Hide transfers";
+                        clicked => {
+                            FileTransfer.queue-expanded = false;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    y: 36px;
+                    height: 1px;
+                    background: Theme.hairline;
+                }
+
+                ListView {
+                    x: 0;
+                    y: 37px;
+                    width: parent.width;
+                    height: parent.height - 37px;
+                    for item in FileTransfer.transfers: TransferRow {
+                        item: item;
+                    }
                 }
             }
         }

@@ -998,7 +998,12 @@ fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     s.on_set_cursor_blink(move |blink| {
         let mut st = c.borrow_mut();
         st.settings.cursor_blink = blink;
+        st.cursor_blink_epoch = std::time::Instant::now();
+        st.last_cursor_blink_on = true;
         st.save_settings();
+        for p in st.panes.values() {
+            p.engine.mark_dirty();
+        }
     });
 
     let w = app.as_weak();
