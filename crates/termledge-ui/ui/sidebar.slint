@@ -55,7 +55,8 @@ component ItemRow inherits Rectangle {
     in property <SidebarRow> entry;
     property <bool> modifier-held;
     property <bool> edit-shown: root.entry.kind == 2 && (touch.has-hover || edit.has-hover);
-    height: 26px;
+    property <bool> two-line-tunnel: root.entry.has-switch && root.entry.detail != "";
+    height: root.two-line-tunnel ? 40px : 26px;
 
     accessible-role: list-item;
     accessible-label: root.entry.detail != "" ? root.entry.label + ", " + root.entry.detail : root.entry.label;
@@ -110,7 +111,22 @@ component ItemRow inherits Rectangle {
                 colorize: root.entry.selected ? Theme.text : Theme.text-2;
             }
         }
-        Label {
+        if root.two-line-tunnel: VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px;
+            Label {
+                text: root.entry.label;
+                color: Theme.text;
+                font-size: 12px;
+            }
+            Label {
+                text: root.entry.detail;
+                color: Theme.text-3;
+                font-size: 11px;
+            }
+        }
+        if !root.two-line-tunnel: Label {
             text: root.entry.label;
             color: root.entry.kind == 1 ? Theme.text-2 : Theme.text;
             horizontal-stretch: root.entry.kind == 3 ? 0 : 1;
@@ -118,7 +134,7 @@ component ItemRow inherits Rectangle {
             min-width: min(self.preferred-width, root.width * (root.entry.has-switch ? 0.42 : 0.55));
         }
 
-        if root.entry.detail != "": Label {
+        if !root.two-line-tunnel && root.entry.detail != "": Label {
             text: root.entry.detail;
             color: Theme.text-3;
             font-size: 11px;
@@ -180,7 +196,7 @@ export component Sidebar inherits Rectangle {
 
         ListView {
             for row in SidebarState.rows: Rectangle {
-                height: row.kind == 0 ? 36px : 26px;
+                height: row.kind == 0 ? 36px : (row.has-switch && row.detail != "" ? 40px : 26px);
                 if row.kind == 0: SectionRow {
                     entry: row;
                 }

@@ -161,9 +161,8 @@ export component CommandPalette inherits Card {
     }
 
     init => {
-        Overlays.palette-query = "";
         Overlays.palette-selected = 0;
-        Overlays.palette-query-changed("");
+        Overlays.palette-query-changed(Overlays.palette-query);
         input.focus();
     }
 
@@ -183,7 +182,7 @@ export component CommandPalette inherits Card {
             horizontal-stretch: 1;
             height: 30px;
             clip: true;
-            if input.text == "": Text {
+            if Overlays.palette-query == "": Text {
                 x: 0;
                 width: parent.width;
                 text: "Search hosts, commands and settings";

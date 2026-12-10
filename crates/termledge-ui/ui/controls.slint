@@ -252,7 +252,7 @@ export component SegmentedControl inherits Rectangle {
     border-radius: 7px;
     border-width: 1px;
     border-color: Theme.border;
-    background: Theme.field;
+    background: Theme.dark ? Theme.field : Theme.chrome-solid;
 
     HorizontalLayout {
         padding: 3px;
@@ -261,7 +261,7 @@ export component SegmentedControl inherits Rectangle {
             border-radius: 5px;
             border-width: i == root.current ? 1px : 0px;
             border-color: Theme.border;
-            background: i == root.current ? Theme.control-hover : seg-touch.has-hover ? Theme.hover : transparent;
+            background: i == root.current ? (Theme.dark ? Theme.control-hover : Theme.raised) : seg-touch.has-hover ? Theme.hover : transparent;
             accessible-role: button;
             accessible-label: option;
             accessible-checkable: true;

@@ -159,6 +159,7 @@ fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
         if primary {
             match ch.as_str() {
                 "k" if !shift || cfg!(not(target_os = "macos")) => {
+                    a.global::<Overlays>().set_palette_query("".into());
                     a.global::<Shell>().set_overlay(1);
                     c.borrow().update_palette(&a, "");
                     return true;
@@ -323,7 +324,10 @@ fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     shell.on_open_overlay(move |which| {
         if let Some(a) = w.upgrade() {
             match which {
-                1 => c.borrow().update_palette(&a, ""),
+                1 => {
+                    a.global::<Overlays>().set_palette_query("".into());
+                    c.borrow().update_palette(&a, "");
+                }
                 2 => c.borrow().prepare_quick_connect(&a),
                 3 => c.borrow().sync_settings_ui(&a),
                 6 => {

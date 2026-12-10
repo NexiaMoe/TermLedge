@@ -680,62 +680,80 @@ export component FileTransferPanel inherits Rectangle {
                 }
             }
         }
-    }
 
-    if FileTransfer.transfers.length > 0 && FileTransfer.queue-expanded: Card {
-        x: parent.width - self.width - 16px;
-        y: parent.height - self.height - 54px;
-        width: min(400px, parent.width - 32px);
-        height: min(41px + FileTransfer.transfers.length * 50px + 6px, max(141px, parent.height - 120px), 347px);
-        clip: true;
-
-        HorizontalLayout {
-            y: 0;
-            height: 40px;
-            padding-left: 12px;
-            padding-right: 6px;
-            spacing: 8px;
-            cross-axis-alignment: center;
-            Label {
-                horizontal-stretch: 1;
-                text: "Transfers";
-                font-weight: 600;
-            }
-
-            Button {
-                height: 26px;
-                text: "Clear done";
-                clicked => {
-                    FileTransfer.clear-completed-transfers();
-                }
-            }
-
-            IconButton {
-                icon: Icons.chevron-down;
-                label: "Hide transfers";
-                clicked => {
-                    FileTransfer.queue-expanded = false;
-                }
-            }
-        }
-
-        Rectangle {
-            y: 40px;
+        // Docked transfer queue drawer sits cleanly below both file lists so remote rows are never obscured.
+        if FileTransfer.transfers.length > 0 && FileTransfer.queue-expanded: Rectangle {
             height: 1px;
             background: Theme.hairline;
         }
+        if FileTransfer.transfers.length > 0 && FileTransfer.queue-expanded: Rectangle {
+            height: min(41px + FileTransfer.transfers.length * 50px + 6px, 210px);
+            background: Theme.chrome-solid;
+            clip: true;
 
-        ListView {
-            x: 0;
-            y: 41px;
-            width: parent.width;
-            height: parent.height - 42px;
-            for item in FileTransfer.transfers: TransferRow {
-                item: item;
+            HorizontalLayout {
+                y: 0;
+                height: 36px;
+                padding-left: 14px;
+                padding-right: 8px;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                Icon {
+                    source: Icons.transfers;
+                    size: 14px;
+                    colorize: FileTransfer.active-transfer-count > 0 ? Theme.accent : Theme.text-2;
+                }
+
+                Label {
+                    text: "Transfers";
+                    font-weight: 600;
+                }
+
+                Label {
+                    horizontal-stretch: 1;
+                    text: FileTransfer.transfer-summary;
+                    color: Theme.text-2;
+                    font-size: 12px;
+                }
+
+                Button {
+                    height: 24px;
+                    text: "Clear done";
+                    clicked => {
+                        FileTransfer.clear-completed-transfers();
+                    }
+                }
+
+                IconButton {
+                    width: 24px;
+                    height: 24px;
+                    icon: Icons.chevron-down;
+                    label: "Hide transfers";
+                    clicked => {
+                        FileTransfer.queue-expanded = false;
+                    }
+                }
+            }
+
+            Rectangle {
+                y: 36px;
+                height: 1px;
+                background: Theme.hairline;
+            }
+
+            ListView {
+                x: 0;
+                y: 37px;
+                width: parent.width;
+                height: parent.height - 37px;
+                for item in FileTransfer.transfers: TransferRow {
+                    item: item;
+                }
             }
         }
     }
-    if FileTransfer.transfers.length > 0: Rectangle {
+
+    if FileTransfer.transfers.length > 0 && !FileTransfer.queue-expanded: Rectangle {
         x: parent.width - self.width - 16px;
         y: parent.height - self.height - 16px;
         width: min(pill-content.preferred-width, parent.width - 32px);
