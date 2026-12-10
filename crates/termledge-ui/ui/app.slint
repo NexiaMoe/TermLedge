@@ -27,6 +27,7 @@ component ToolModal inherits Card {
     SegmentedControl {
         x: 12px;
         y: 8px;
+        width: min(330px, parent.width - 64px);
         options: ["File Transfer", "Tunnels", "Snippets"];
         current: Shell.active-tool-panel;
         selected(index) => {

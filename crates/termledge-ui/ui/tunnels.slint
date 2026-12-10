@@ -304,7 +304,7 @@ component TunnelRow inherits Rectangle {
         }
 
         Label {
-            text: root.item.kind == 2 ? "SOCKS5 on " + root.item.bind-addr + ":" + root.item.bind-port : root.item.bind-addr + ":" + root.item.bind-port + " -> " + root.item.target-host + ":" + root.item.target-port;
+            text: root.item.kind == 2 ? "SOCKS5 on " + root.item.bind-addr + ":" + root.item.bind-port : root.item.bind-addr + ":" + root.item.bind-port + " → " + root.item.target-host + ":" + root.item.target-port;
             color: root.item.enabled ? Theme.text : Theme.text-2;
         }
 

@@ -359,6 +359,10 @@ component TransferRow inherits Rectangle {
                 FileTransfer.resume-transfer(root.item.id);
             }
         }
+        // Finished rows have no button; the gap keeps their size in the same column.
+        if root.item.status == 3: Rectangle {
+            width: 24px;
+        }
         if root.item.status != 3: IconButton {
             width: 24px;
             height: 24px;

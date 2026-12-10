@@ -303,6 +303,7 @@ export component LabeledField inherits VerticalLayout {
 // Two of these in a row share the width equally, whatever their content.
 component HalfField inherits LabeledField {
     horizontal-stretch: 1;
+    min-width: 0px;
     preferred-width: 0px;
 }
 
@@ -338,7 +339,7 @@ component SshFields inherits VerticalLayout {
         }
 
         LabeledField {
-            width: 84px;
+            width: 92px;
             label: "Port";
             TextField {
                 text <=> Overlays.qc-port;
@@ -423,8 +424,10 @@ component SshFields inherits VerticalLayout {
             }
         }
     }
+}
 
-    SectionDivider { }
+component SshProxyFields inherits VerticalLayout {
+    spacing: 12px;
 
     LabeledField {
         label: "Proxy or jump host";
@@ -469,7 +472,7 @@ component SshFields inherits VerticalLayout {
         }
 
         LabeledField {
-            width: 84px;
+            width: 92px;
             label: "Port";
             TextField {
                 text <=> Overlays.qc-proxy-port;
@@ -483,7 +486,7 @@ component SshFields inherits VerticalLayout {
             }
         }
     }
-    if Overlays.qc-proxy-mode >= 2: HorizontalLayout {
+    if Overlays.qc-proxy-mode >= 2 && (Overlays.qc-proxy-host != "" || Overlays.qc-proxy-user != "" || Overlays.qc-proxy-pass != ""): HorizontalLayout {
         spacing: 8px;
         HalfField {
             label: "Proxy username";
@@ -688,6 +691,11 @@ export component QuickConnectModal inherits Card {
 
     property <bool> editing: Overlays.qc-editing-host-id != "";
     property <bool> confirming-delete;
+    property <bool> advanced-open: false;
+    property <bool> show-org: Overlays.qc-protocol != 2 && (Overlays.qc-save || root.editing);
+    property <bool> has-advanced: Overlays.qc-protocol == 0 || root.show-org;
+    property <string> proxy-summary: Overlays.qc-proxy-mode == 1 ? "Jump Host" : Overlays.qc-proxy-mode == 2 ? "HTTP" : Overlays.qc-proxy-mode == 3 ? "SOCKS5" : "";
+    property <string> advanced-summary: Overlays.qc-protocol == 0 ? (root.proxy-summary != "" && Overlays.qc-folder != "" ? root.proxy-summary + " · " + Overlays.qc-folder : root.proxy-summary != "" ? root.proxy-summary : Overlays.qc-folder != "" ? Overlays.qc-folder : root.show-org ? "Proxy, name, folder" : "Proxy or jump host") : (Overlays.qc-folder != "" ? Overlays.qc-folder : "Name, folder");
     property <length> header-height: 52px;
     property <length> footer-height: 55px;
 
@@ -738,8 +746,60 @@ export component QuickConnectModal inherits Card {
                     }
                 }
             }
-            if Overlays.qc-protocol != 2 && (Overlays.qc-save || root.editing): SectionDivider { }
-            if Overlays.qc-protocol != 2 && (Overlays.qc-save || root.editing): OrganizationFields {
+            if root.has-advanced: SectionDivider { }
+            if root.has-advanced: Rectangle {
+                height: 30px;
+                border-radius: 6px;
+                background: adv-touch.has-hover ? Theme.hover : transparent;
+                accessible-role: button;
+                accessible-label: "Advanced options";
+                accessible-expandable: true;
+                accessible-expanded: root.advanced-open;
+                accessible-action-default => {
+                    root.advanced-open = !root.advanced-open;
+                }
+                accessible-action-expand => {
+                    root.advanced-open = !root.advanced-open;
+                }
+
+                adv-touch := TouchArea {
+                    clicked => {
+                        root.advanced-open = !root.advanced-open;
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 4px;
+                    padding-right: 6px;
+                    spacing: 6px;
+                    cross-axis-alignment: center;
+
+                    Icon {
+                        source: root.advanced-open ? Icons.chevron-down : Icons.chevron-right;
+                        colorize: root.advanced-open || adv-touch.has-hover ? Theme.text : Theme.text-2;
+                    }
+
+                    Label {
+                        text: "Advanced";
+                        font-size: 13px;
+                        font-weight: 500;
+                        color: root.advanced-open || adv-touch.has-hover ? Theme.text : Theme.text-2;
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+
+                    if !root.advanced-open: Label {
+                        text: root.advanced-summary;
+                        font-size: 12px;
+                        color: Theme.text-3;
+                    }
+                }
+            }
+            if root.advanced-open && Overlays.qc-protocol == 0: SshProxyFields { }
+            if root.advanced-open && Overlays.qc-protocol == 0 && root.show-org: SectionDivider { }
+            if root.advanced-open && root.show-org: OrganizationFields {
                 show-environment: Overlays.qc-protocol == 0;
             }
             if Overlays.qc-error != "": HorizontalLayout {

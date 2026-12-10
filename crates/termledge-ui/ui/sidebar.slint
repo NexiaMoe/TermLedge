@@ -114,6 +114,8 @@ component ItemRow inherits Rectangle {
             text: root.entry.label;
             color: root.entry.kind == 1 ? Theme.text-2 : Theme.text;
             horizontal-stretch: root.entry.kind == 3 ? 0 : 1;
+            // The name keeps its room; the detail beside it is what gets cut short.
+            min-width: min(self.preferred-width, root.width * (root.entry.has-switch ? 0.42 : 0.55));
         }
 
         if root.entry.detail != "": Label {

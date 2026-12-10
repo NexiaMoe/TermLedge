@@ -119,10 +119,14 @@ export component SyncSettingsPage inherits VerticalLayout {
                 placeholder: "https://s3.amazonaws.com";
                 text <=> SyncState.endpoint;
             }
+        }
 
+        SettingRow {
+            height: 20px;
             Label {
                 text: "R2 and MinIO endpoints also work";
                 color: Theme.text-2;
+                font-size: 12px;
             }
         }
 

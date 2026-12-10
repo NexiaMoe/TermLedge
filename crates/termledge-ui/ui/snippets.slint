@@ -73,16 +73,57 @@ component SnippetForm inherits VerticalLayout {
         Rectangle { }
     }
 
-    FormRow {
-        label: "Command";
-        TextField {
+    // A snippet can hold several lines, so the command box grows with its text.
+    HorizontalLayout {
+        padding-top: 5px;
+        padding-bottom: 5px;
+        Label {
+            width: 96px;
+            height: 30px;
+            text: "Command";
+            color: Theme.text-2;
+        }
+
+        Rectangle {
             horizontal-stretch: 1;
-            label: "Command";
-            placeholder: "tail -n {{lines:200}} -f {{path}}";
-            font-family: Settings.font-family;
-            text <=> Snippets.form-body;
-            accepted => {
-                Snippets.save-snippet();
+            height: clamp(body.preferred-height + 12px, 30px, 126px);
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: body.has-focus ? Theme.accent : Theme.border;
+            background: Theme.field;
+            forward-focus: body;
+
+            Rectangle {
+                x: 8px;
+                y: 6px;
+                width: parent.width - 16px;
+                height: parent.height - 12px;
+                clip: true;
+                if body.text == "" && body.preedit-text == "": Text {
+                    x: 0;
+                    width: parent.width;
+                    height: 18px;
+                    text: "tail -n {{lines:200}} -f {{path}}";
+                    color: Theme.text-3;
+                    font-size: 13px;
+                    font-family: Settings.font-family;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                body := TextInput {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    text <=> Snippets.form-body;
+                    single-line: false;
+                    wrap: word-wrap;
+                    color: Theme.text;
+                    font-size: 13px;
+                    font-family: Settings.font-family;
+                    selection-background-color: Theme.accent;
+                    selection-foreground-color: Theme.accent-text;
+                    accessible-label: "Command";
+                }
             }
         }
     }

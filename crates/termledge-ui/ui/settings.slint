@@ -832,6 +832,7 @@ export component SettingsModal inherits Card {
             content-width: self.visible-width;
             content-height: page.preferred-height + 16px;
             page := VerticalLayout {
+                x: 0;
                 width: scroll.visible-width - 24px;
                 alignment: start;
                 if Settings.category == 0: GeneralPage { }
