@@ -1,7 +1,7 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { WorkspaceItem, TabItem, PaneItem, DividerItem, SidebarRow, ThemeSwatch, PaletteItem, HostOption, FileEntry, TransferItem, TunnelItem, VaultSecretItem, SnippetItem, SnippetVarItem, HostCardItem, HostGroupItem, ExplorerEntry } from "types.slint";
-import { Button, Card, IconButton, Label, SegmentedControl } from "controls.slint";
+import { Button, Card, IconButton, Label, Motion, SegmentedControl } from "controls.slint";
 import { Shell, TopBar } from "chrome.slint";
 import { FileExplorer, Sidebar, ExplorerContextMenu } from "sidebar.slint";
 import { HostsHome, HostsHomePage } from "hosts_home.slint";
@@ -63,13 +63,15 @@ component ToolModal inherits Card {
 }
 
 // Dims the window behind an overlay, fading in over one tick after it appears
-// (see Card for why the switch waits a tick). The workspace popover keeps it clear.
+// (see Card for why the switch waits a tick) and out while `closing`.
+// The workspace popover keeps it clear.
 component Scrim inherits Rectangle {
     in property <bool> clear;
+    in property <bool> closing;
     property <bool> entered;
     background: root.clear ? transparent : Theme.scrim;
-    opacity: root.entered ? 1 : 0;
-    animate opacity { duration: 130ms; easing: ease-out; }
+    opacity: root.entered && !root.closing ? 1 : 0;
+    animate opacity { duration: root.closing ? Motion.exit : 130ms; easing: ease-out; }
     animate background { duration: 130ms; easing: ease-out; }
 
     Timer {
@@ -161,10 +163,88 @@ export component AppWindow inherits Window {
     background: Theme.translucent ? transparent : Theme.islands ? Theme.backdrop-solid : Theme.chrome-solid;
     forward-focus: keys;
 
-    // Keyboard focus returns to the terminal whenever an overlay closes.
+    // A closed overlay stays mounted for its fade-out (`Motion.exit-hold`) while `Shell.overlay`
+    // already reads 0, so the host, Escape and keyboard focus see it closed at once.
+    // `overlay-seen` is `overlay` as of the last change handler: until that handler runs, an
+    // overlay that just dropped to 0 is still shown from it, so there is no unmounted frame.
+    property <int> overlay-seen;
+    // The overlay fading out, or 0.
+    property <int> overlay-fading;
+    // Reopening the overlay that is fading out unmounts it for a tick first, so it comes back
+    // as a fresh instance (its `init` takes focus and resets state again).
+    property <bool> overlay-remount;
+    property <int> shown-overlay: root.overlay != 0
+        ? (root.overlay == root.overlay-fading || root.overlay-remount ? 0 : root.overlay)
+        : (root.overlay-fading != 0 ? root.overlay-fading : root.overlay-seen);
+    property <bool> overlay-closing: root.overlay == 0;
+
+    // The explorer menu fades out the same way when `FileExplorer.menu-open` drops. Hiding
+    // the sidebar takes it away at once, since the row it points at is gone.
+    property <bool> menu-live: FileExplorer.menu-open && root.sidebar-shown;
+    property <bool> menu-seen;
+    property <bool> menu-fading;
+    property <bool> menu-remount;
+    property <bool> menu-shown: root.menu-live
+        ? !root.menu-fading && !root.menu-remount
+        : root.sidebar-shown && (root.menu-fading || root.menu-seen);
+
     changed overlay => {
         if (root.overlay == 0) {
+            root.overlay-fading = root.overlay-seen;
+            // Keyboard focus returns to the terminal whenever an overlay closes.
             Workspace.focus-epoch += 1;
+        } else {
+            if (root.overlay == root.overlay-fading) {
+                root.overlay-remount = true;
+            }
+            root.overlay-fading = 0;
+        }
+        root.overlay-seen = root.overlay;
+    }
+
+    changed menu-live => {
+        if (root.menu-live) {
+            if (root.menu-fading) {
+                root.menu-remount = true;
+            }
+            root.menu-fading = false;
+        } else {
+            root.menu-fading = root.menu-seen && root.sidebar-shown;
+        }
+        root.menu-seen = root.menu-live;
+    }
+
+    Timer {
+        interval: Motion.exit-hold;
+        running: root.overlay == 0 && root.overlay-fading != 0;
+        triggered => {
+            if (root.overlay == 0) {
+                root.overlay-fading = 0;
+            }
+        }
+    }
+
+    Timer {
+        interval: 1ms;
+        running: root.overlay-remount;
+        triggered => {
+            root.overlay-remount = false;
+        }
+    }
+
+    Timer {
+        interval: Motion.exit-hold;
+        running: root.menu-fading && !root.menu-live;
+        triggered => {
+            root.menu-fading = false;
+        }
+    }
+
+    Timer {
+        interval: 1ms;
+        running: root.menu-remount;
+        triggered => {
+            root.menu-remount = false;
         }
     }
 
@@ -236,8 +316,10 @@ export component AppWindow inherits Window {
             }
         }
 
-        if FileExplorer.menu-open && root.sidebar-shown: Rectangle {
+        if root.menu-shown: Rectangle {
+            // Gone from input as soon as the menu closes; only the card fades.
             TouchArea {
+                enabled: root.menu-live;
                 pointer-event(event) => {
                     if (event.kind == PointerEventKind.down) {
                         FileExplorer.menu-open = false;
@@ -250,17 +332,22 @@ export component AppWindow inherits Window {
 
             ExplorerContextMenu {
                 entrance: 2;
+                closing: !root.menu-live;
                 x: clamp(FileExplorer.menu-x, 8px, max(8px, parent.width - self.width - 8px));
                 y: clamp(FileExplorer.menu-y, 8px, max(8px, parent.height - self.height - 8px)) + self.entrance-offset;
             }
         }
 
-        if Shell.overlay != 0: Rectangle {
+        if root.shown-overlay != 0: Rectangle {
             Scrim {
-                clear: Shell.overlay == 4;
+                clear: root.shown-overlay == 4;
+                closing: root.overlay-closing;
             }
 
+            // Gone from input as soon as the overlay closes, so clicks reach the app behind
+            // during the fade-out.
             TouchArea {
+                enabled: !root.overlay-closing;
                 clicked => {
                     root.dismiss-overlay();
                 }
@@ -269,53 +356,62 @@ export component AppWindow inherits Window {
                 }
             }
 
-            if Shell.overlay == 1: CommandPalette {
+            if root.shown-overlay == 1: CommandPalette {
                 entrance: 1;
+                closing: root.overlay-closing;
                 y: max(16px, min(96px, parent.height * 0.12)) + self.entrance-offset;
                 width: min(600px, parent.width - 32px);
             }
-            if Shell.overlay == 2: QuickConnectModal {
+            if root.shown-overlay == 2: QuickConnectModal {
                 entrance: 1;
+                closing: root.overlay-closing;
                 y: (parent.height - self.height) / 2 + self.entrance-offset;
                 width: min(520px, parent.width - 32px);
                 available-height: parent.height - 64px;
             }
-            if Shell.overlay == 3: SettingsModal {
+            if root.shown-overlay == 3: SettingsModal {
                 entrance: 1;
+                closing: root.overlay-closing;
                 y: (parent.height - self.height) / 2 + self.entrance-offset;
                 width: min(880px, parent.width - 48px);
                 height: min(740px, parent.height - 48px);
             }
-            if Shell.overlay == 4: WorkspacePopover {
+            if root.shown-overlay == 4: WorkspacePopover {
                 entrance: 2;
+                closing: root.overlay-closing;
                 x: top-bar.pill-x;
                 y: top-bar.height - 2px + self.entrance-offset;
             }
-            if Shell.overlay == 5: WorkspaceSettingsModal {
+            if root.shown-overlay == 5: WorkspaceSettingsModal {
                 entrance: 1;
+                closing: root.overlay-closing;
                 y: (parent.height - self.height) / 2 + self.entrance-offset;
                 width: min(480px, parent.width - 32px);
             }
-            if Shell.overlay == 6: ToolModal {
+            if root.shown-overlay == 6: ToolModal {
                 entrance: 1;
+                closing: root.overlay-closing;
                 y: (parent.height - self.height) / 2 + self.entrance-offset;
                 width: min(parent.width - 64px, 1020px);
                 height: min(parent.height - 64px, 680px);
             }
-            if Shell.overlay == 7: VaultModal {
+            if root.shown-overlay == 7: VaultModal {
                 entrance: 1;
+                closing: root.overlay-closing;
                 y: (parent.height - self.height) / 2 + self.entrance-offset;
                 width: min(580px, parent.width - 32px);
                 available-height: parent.height - 64px;
             }
-            if Shell.overlay == 8: SnippetVarModal {
+            if root.shown-overlay == 8: SnippetVarModal {
                 entrance: 1;
+                closing: root.overlay-closing;
                 y: (parent.height - self.height) / 2 + self.entrance-offset;
                 width: min(460px, parent.width - 32px);
                 available-height: parent.height - 64px;
             }
-            if Shell.overlay == 9: BroadcastProdModal {
+            if root.shown-overlay == 9: BroadcastProdModal {
                 entrance: 1;
+                closing: root.overlay-closing;
                 y: (parent.height - self.height) / 2 + self.entrance-offset;
                 width: min(460px, parent.width - 32px);
             }

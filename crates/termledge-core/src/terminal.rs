@@ -890,15 +890,40 @@ impl ProgressScraper {
             self.updated_at = Some(Instant::now());
             return;
         }
-        if looks_like_terminal_error(&line) {
+        // Only match errors on completed output lines (never while typing on a prompt line)
+        // and never on echoed prompt command lines like `user@host ~ % echo "error: hi"`.
+        if terminated && !has_shell_prompt_prefix(&line) && looks_like_terminal_error(&line) {
             self.pending_attention = Some(TerminalAttention::Error);
         } else if !terminated && looks_like_terminal_question(&line) {
-            // An interactive prompt on the current cursor line takes precedence unless an error
-            // was already raised in this chunk (wait: if a command printed an error and then asked
-            // `[Y/n]`, the user needs to answer the question right now!).
             self.pending_attention = Some(TerminalAttention::Question);
         }
     }
+}
+
+fn has_shell_prompt_prefix(raw_line: &str) -> bool {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    for delim in ["$ ", "# ", "% ", "❯ ", "➜ ", "› ", "» ", "λ "] {
+        if let Some(pos) = trimmed.find(delim) {
+            let prefix = trimmed[..pos].trim();
+            // Prompt prefixes are short and typically contain user@host, path, or bracketed info
+            // (unlike `zsh: command not found:` or `E: Unable to locate`).
+            if !prefix.is_empty()
+                && prefix.len() <= 80
+                && !prefix.contains("error")
+                && !prefix.contains("ERROR")
+                && (prefix.contains('@')
+                    || prefix.contains('~')
+                    || prefix.contains('/')
+                    || prefix.starts_with('['))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Detects interactive terminal questions / prompts waiting for user input
@@ -2077,8 +2102,12 @@ mod tests {
         engine.advance(b"\x1b]133;D;0\x07");
         assert_eq!(engine.take_attention_event(), None);
 
-        // Normal output & URLs with `?` must NOT trigger Question or Error
-        engine.advance(b"Fetched https://example.com/pkg?version=1\r\n");
+        // Normal output, echoed prompt commands, and URLs with `?` must NOT trigger Question or Error
+        engine.advance(b"nexia@Ajis-MacBook-Pro ~ % echo \"error: hello\"\r\n");
+        assert_eq!(engine.take_attention_event(), None);
+        engine.advance(b"nexia@Ajis-MacBook-Pro ~ % error: typing");
+        assert_eq!(engine.take_attention_event(), None);
+        engine.advance(b"\r\nFetched https://example.com/pkg?version=1\r\n");
         assert_eq!(engine.take_attention_event(), None);
         engine.advance(b"All 42 packages are up to date.\r\n");
         assert_eq!(engine.take_attention_event(), None);

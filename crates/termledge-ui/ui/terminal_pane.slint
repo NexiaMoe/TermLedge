@@ -1,7 +1,7 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { PaneItem } from "types.slint";
-import { Button, Card, Icon, IconButton, Label, ProgressStrip } from "controls.slint";
+import { Button, Card, Icon, IconButton, Label, Motion, ProgressStrip } from "controls.slint";
 import { Shell } from "chrome.slint";
 import { Workspace } from "workspace.slint";
 import { Settings } from "settings.slint";
@@ -592,6 +592,28 @@ export component PaneHost inherits Rectangle {
     property <length> inset: Theme.islands ? 4px : 0px;
     property <length> header-height: root.pane.show-header ? 26px : 0px;
     property <length> banner-height: root.pane.reconnecting ? 32px : 0px;
+    // The host-key sheet stays mounted for its fade-out after `host-key-active` drops;
+    // `host-key-seen` covers the frames before the change handler runs.
+    property <bool> host-key-live: root.pane.host-key-active;
+    property <bool> host-key-seen;
+    property <bool> host-key-fading;
+    property <bool> host-key-closing: !root.host-key-live;
+
+    init => {
+        root.host-key-seen = root.host-key-live;
+    }
+    changed host-key-live => {
+        root.host-key-fading = !root.host-key-live;
+        root.host-key-seen = root.host-key-live;
+    }
+
+    Timer {
+        interval: Motion.exit-hold;
+        running: root.host-key-fading && !root.host-key-live;
+        triggered => {
+            root.host-key-fading = false;
+        }
+    }
 
     x: root.pane.x + root.inset;
     y: root.pane.y + root.inset;
@@ -649,16 +671,21 @@ export component PaneHost inherits Rectangle {
         width: min(320px, parent.width - 16px);
         pane: root.pane;
     }
-    if root.pane.host-key-active: Rectangle {
+    if root.host-key-live || root.host-key-seen || root.host-key-fading: Rectangle {
         x: 0;
         y: root.header-height;
         width: parent.width;
         height: parent.height - self.y;
-        background: Theme.canvas-solid.with-alpha(0.6);
-        TouchArea { }
+        background: Theme.canvas-solid.with-alpha(root.host-key-closing ? 0 : 0.6);
+        animate background { duration: Motion.exit; easing: ease-out; }
+        // Lets clicks through to the terminal while the sheet fades out.
+        TouchArea {
+            enabled: !root.host-key-closing;
+        }
 
         HostKeySheet {
             entrance: 1;
+            closing: root.host-key-closing;
             y: min(48px, max(8px, (parent.height - self.height) / 2)) + self.entrance-offset;
             width: min(460px, parent.width - 24px);
             pane: root.pane;

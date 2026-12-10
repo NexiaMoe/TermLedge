@@ -39,7 +39,7 @@ export component Spinner inherits Rectangle {
 
 // Thin progress line for command progress (OSC 9;4 or a busy command) and terminal alerts.
 // state: 0=hidden, 1=normal, 2=error (determinate), 3=busy (bounce), 4=paused,
-// 5=question (yellow pulse), 6=error-attention (red slow wave).
+// 5=question (yellow pulse), 6=error-attention (slow red breathing).
 // value: 0.0 to 1.0 for 1, 2 and 4. speed paces the alerts: 0=Slow, 1=Normal, 2=Fast.
 // Size it from outside; it never affects layout. animation-tick() is read only inside the
 // branches for states 3, 5 and 6, so every other state costs nothing while idle.
@@ -57,10 +57,10 @@ export component ProgressStrip inherits Rectangle {
         : root.fraction <= 0 ? 0px
         : max(root.height, root.width * root.fraction);
     property <duration> question-period: root.speed == 0 ? 1800ms : root.speed == 2 ? 650ms : 1100ms;
-    property <duration> error-period: root.speed == 0 ? 3400ms : root.speed == 2 ? 1300ms : 2200ms;
+    property <duration> error-period: root.speed == 0 ? 3800ms : root.speed == 2 ? 1500ms : 2600ms;
 
     visible: root.state != 0;
-    background: root.state == 6 ? Theme.danger.with-alpha(0.28) : root.track;
+    background: root.track;
     clip: true;
     accessible-role: progress-indicator;
     accessible-label: root.state == 2 ? "Command failed"
@@ -104,15 +104,17 @@ export component ProgressStrip inherits Rectangle {
         opacity: 0.22 + 0.78 * (1 + cos(self.phase * 360deg)) / 2;
     }
 
-    // Error needing attention: a luminous crest glides across the soft red base,
-    // starting and ending fully off the track so each pass enters and leaves cleanly.
+    // Error needing attention: the whole strip breathes in red on a slow cosine,
+    // resting on a soft glow and swelling to rich red. Slower than the Question pulse
+    // so the two alerts differ in rhythm as well as color.
     if root.state == 6: Rectangle {
         property <float> phase: mod(animation-tick(), root.error-period) / root.error-period;
-        property <float> glide: (1 - cos(self.phase * 180deg)) / 2;
-        width: clamp(parent.width * 0.35, min(parent.width, 32px), 260px);
+        x: 0;
+        width: parent.width;
         height: parent.height;
-        x: -self.width + (parent.width + self.width) * self.glide;
-        background: @linear-gradient(90deg, Theme.danger.with-alpha(0) 0%, Theme.danger.with-alpha(0.85) 35%, Theme.danger 50%, Theme.danger.with-alpha(0.85) 65%, Theme.danger.with-alpha(0) 100%);
+        border-radius: parent.border-radius;
+        background: Theme.danger;
+        opacity: 0.16 + 0.79 * (1 - cos(self.phase * 360deg)) / 2;
     }
 }
 
@@ -708,19 +710,30 @@ export component Select inherits Rectangle {
     }
 }
 
+// Shared timings for overlay exits.
+export global Motion {
+    // Fade-out of a closing card or scrim.
+    out property <duration> exit: 120ms;
+    // How long a closed overlay stays mounted: the fade plus a frame of slack.
+    out property <duration> exit-hold: 125ms;
+}
+
 // Opaque floating surface shared by modals, popovers and sheets.
 // entrance: 0=none, 1=modal (fades in while settling 6px upward), 2=popover (fades in while
 // dropping 4px). The placement site adds `entrance-offset` to the card's y. Only opacity and
 // position animate, so focus taken in a child's `init` and clicks work from the first frame.
+// `closing` plays the entrance in reverse, a little quicker, while the placement site keeps
+// the card mounted for its fade-out (see `Motion.exit-hold`).
 export component Card inherits Rectangle {
     in property <int> entrance;
-    out property <length> entrance-offset: root.entrance == 0 || root.entered ? 0px : root.entrance == 2 ? -4px : 6px;
+    in property <bool> closing;
+    out property <length> entrance-offset: root.entrance == 0 || (root.entered && !root.closing) ? 0px : root.entrance == 2 ? -4px : 6px;
     // Flipped one tick after creation: a value changed before the first frame would snap
     // to its end state instead of animating.
     property <bool> entered;
-    property <duration> entrance-duration: root.entrance == 2 ? 130ms : 150ms;
+    property <duration> entrance-duration: root.closing ? Motion.exit : root.entrance == 2 ? 130ms : 150ms;
 
-    opacity: root.entrance == 0 || root.entered ? 1 : 0;
+    opacity: root.entrance == 0 || (root.entered && !root.closing) ? 1 : 0;
     animate opacity { duration: root.entrance-duration; easing: ease-out; }
     animate entrance-offset { duration: root.entrance-duration; easing: ease-out; }
 
@@ -743,6 +756,9 @@ export component Card inherits Rectangle {
     TouchArea { }
 
     @children
+
+    // A card fading out swallows clicks on itself, so its buttons cannot fire a second time.
+    if root.closing: TouchArea { }
 }
 
 // One labelled line of a settings page: the name on the left, its controls after it.
