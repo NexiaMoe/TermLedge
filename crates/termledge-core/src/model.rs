@@ -272,6 +272,8 @@ pub struct AppSettings {
     pub vault_use_keychain: bool,
     pub sftp_open_in_tab: bool,
     pub hosts_grid_view: bool,
+    pub explorer_follow_cwd: bool,
+    pub show_terminal_progress: bool,
 }
 
 impl Default for AppSettings {
@@ -309,6 +311,8 @@ impl Default for AppSettings {
             vault_use_keychain: false,
             sftp_open_in_tab: false,
             hosts_grid_view: false,
+            explorer_follow_cwd: true,
+            show_terminal_progress: true,
         }
     }
 }

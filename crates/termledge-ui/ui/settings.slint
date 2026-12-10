@@ -42,6 +42,8 @@ export global Settings {
     in-out property <string> default-shell;
     in-out property <int> scrollback-lines: 10000;
     in-out property <bool> copy-on-select: false;
+    // Thin progress bar at the top of a pane (and tab) while a command runs or reports OSC 9;4 progress.
+    in-out property <bool> show-terminal-progress: true;
 
     // Hosts
     in-out property <int> keepalive-seconds: 30;
@@ -55,6 +57,8 @@ export global Settings {
     in-out property <int> transfer-concurrency: 2;
     // false: File Transfer opens as a modal or sidebar panel. true: it opens as a tab in the main window.
     in-out property <bool> sftp-open-in-tab: false;
+    // The left file explorer follows the focused terminal's working directory.
+    in-out property <bool> explorer-follow-cwd: true;
 
     // Tunnels
     in-out property <string> default-bind-addr: "127.0.0.1";
@@ -84,12 +88,14 @@ export global Settings {
     callback set-default-shell(string);
     callback set-scrollback-lines(int);
     callback set-copy-on-select(bool);
+    callback set-show-terminal-progress(bool);
     callback set-keepalive-seconds(int);
     callback set-auto-reconnect(bool);
     callback import-ssh-config();
     callback set-default-local-dir(string);
     callback set-transfer-concurrency(int);
     callback set-sftp-open-in-tab(bool);
+    callback set-explorer-follow-cwd(bool);
     callback set-default-bind-addr(string);
     callback set-vault-auto-lock-mins(int);
     callback set-vault-use-keychain(bool);
@@ -483,6 +489,23 @@ component TerminalPage inherits VerticalLayout {
             }
         }
     }
+
+    SettingRow {
+        label: "Progress bar";
+        Switch {
+            label: "Show command progress bar";
+            checked: Settings.show-terminal-progress;
+            toggled(on) => {
+                Settings.show-terminal-progress = on;
+                Settings.set-show-terminal-progress(on);
+            }
+        }
+
+        Label {
+            text: "Show a progress bar at the top when a command is running or reports progress";
+            color: Theme.text-2;
+        }
+    }
 }
 
 component HostsPage inherits VerticalLayout {
@@ -556,6 +579,23 @@ component FileTransferSettingsPage inherits VerticalLayout {
 
         Label {
             text: Settings.sftp-open-in-tab ? "File Transfer opens as a tab in the main window" : "File Transfer opens over the terminal";
+            color: Theme.text-2;
+        }
+    }
+
+    SettingRow {
+        label: "Follow terminal";
+        Switch {
+            label: "Follow terminal folder";
+            checked: Settings.explorer-follow-cwd;
+            toggled(on) => {
+                Settings.explorer-follow-cwd = on;
+                Settings.set-explorer-follow-cwd(on);
+            }
+        }
+
+        Label {
+            text: "Sync the left file explorer when you cd in the terminal";
             color: Theme.text-2;
         }
     }

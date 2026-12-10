@@ -14,6 +14,9 @@ export struct TabItem {
     connecting: bool,
     disconnected: bool,
     attention: bool,
+    // 0=hidden, 1=normal, 2=error, 3=indeterminate, 4=paused
+    progress-state: int,
+    progress-value: float,
 }
 
 // Geometry is in workspace-area coordinates, as reported by Workspace.workspace-resized.
@@ -46,6 +49,10 @@ export struct PaneItem {
     host-key-saved-on: string,
     // Output of this pane is being written to a log file.
     logging: bool,
+    // Command progress (OSC 9;4 or busy command). 0=hidden, 1=normal, 2=error, 3=indeterminate, 4=paused
+    progress-state: int,
+    // 0.0 to 1.0 for determinate states (1, 2, 4).
+    progress-value: float,
 }
 
 // vertical: the divider line runs top to bottom and is dragged horizontally.

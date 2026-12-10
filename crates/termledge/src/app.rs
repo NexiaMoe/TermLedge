@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use termledge_core::model::{
     AppSettings, BackgroundFit, CursorStyle, EnvTag, Host, LayoutMode, Protocol, ProxyConfig,
     SerialConfig, SerialFlowControl, SerialParity, Snippet, ThemeMode, ToolPanelPlacement,
@@ -15,7 +15,10 @@ use termledge_core::model::{
 use termledge_core::snippets::{extract_variables, render_snippet, snippet_preview};
 use termledge_core::ssh_config::{export_ssh_config, import_ssh_config};
 use termledge_core::store::Store;
-use termledge_core::terminal::{CellPoint, TerminalEngine, TextSelection};
+use termledge_core::terminal::{
+    CellPoint, ProgressKind, SmartCdTarget, TerminalEngine, TextSelection,
+    extract_command_from_prompt_line, parse_smart_cd_command, resolve_smart_cd_path,
+};
 use termledge_core::theme::{TerminalTheme, builtin_themes, theme_by_id};
 use termledge_core::transport::{
     LocalPtySession, SerialSession, SessionEvent, SessionTransport, list_serial_ports,
@@ -151,6 +154,11 @@ pub struct PaneState {
     pub grid_h: f32,
     pub last_resize_sent: Option<(u16, u16)>,
     pub resize_pending_since: Option<Instant>,
+    pub last_cmd_enter_at: Option<Instant>,
+    pub last_output_at: Option<Instant>,
+    pub output_chunks_since_enter: u32,
+    pub pending_cd_sync: Option<(SmartCdTarget, Instant)>,
+    pub last_progress_ui: (i32, f32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +223,8 @@ pub struct AppController {
     pub explorer_local_entries: HashMap<PaneId, Vec<FileEntryInfo>>,
     pub explorer_remote_dirs: HashMap<PaneId, String>,
     pub explorer_remote_entries: HashMap<PaneId, Vec<FileEntryInfo>>,
+    pub explorer_home_dirs: HashMap<PaneId, String>,
+    pub explorer_prev_dirs: HashMap<PaneId, String>,
     pub explorer_error: HashMap<PaneId, String>,
     pub explorer_last_pane: Option<PaneId>,
     pub workspace_area: (f32, f32),
@@ -357,6 +367,8 @@ impl AppController {
             explorer_local_entries: HashMap::new(),
             explorer_remote_dirs: HashMap::new(),
             explorer_remote_entries: HashMap::new(),
+            explorer_home_dirs: HashMap::new(),
+            explorer_prev_dirs: HashMap::new(),
             explorer_error: HashMap::new(),
             explorer_last_pane: None,
             workspace_area: (1024.0, 720.0),
@@ -545,6 +557,11 @@ impl AppController {
             grid_h: 0.0,
             last_resize_sent: None,
             resize_pending_since: None,
+            last_cmd_enter_at: None,
+            last_output_at: None,
+            output_chunks_since_enter: 0,
+            pending_cd_sync: None,
+            last_progress_ui: (0, 0.0),
         };
         self.panes.insert(pane_id, pane);
         self.attach_pane(pane_id, split_vertical);
@@ -617,6 +634,11 @@ impl AppController {
             grid_h: 0.0,
             last_resize_sent: None,
             resize_pending_since: None,
+            last_cmd_enter_at: None,
+            last_output_at: None,
+            output_chunks_since_enter: 0,
+            pending_cd_sync: None,
+            last_progress_ui: (0, 0.0),
         };
         self.panes.insert(pane_id, pane);
         self.attach_pane(pane_id, split_vertical);
@@ -677,6 +699,11 @@ impl AppController {
             grid_h: 0.0,
             last_resize_sent: None,
             resize_pending_since: None,
+            last_cmd_enter_at: None,
+            last_output_at: None,
+            output_chunks_since_enter: 0,
+            pending_cd_sync: None,
+            last_progress_ui: (0, 0.0),
         };
         self.panes.insert(pane_id, pane);
         self.attach_pane(pane_id, split_vertical);
@@ -805,6 +832,8 @@ impl AppController {
         self.explorer_local_entries.remove(&pane_id);
         self.explorer_remote_dirs.remove(&pane_id);
         self.explorer_remote_entries.remove(&pane_id);
+        self.explorer_home_dirs.remove(&pane_id);
+        self.explorer_prev_dirs.remove(&pane_id);
         self.explorer_error.remove(&pane_id);
         if self.explorer_last_pane == Some(pane_id) {
             self.explorer_last_pane = None;
@@ -977,8 +1006,14 @@ impl AppController {
                     }
                     match event {
                         SessionEvent::Output(bytes) => {
+                            let mut cwd_update: Option<String> = None;
                             if let Some(pane) = self.panes.get_mut(&pane_id) {
                                 let reply = pane.engine.advance(&bytes);
+                                pane.last_output_at = Some(Instant::now());
+                                if pane.last_cmd_enter_at.is_some() {
+                                    pane.output_chunks_since_enter =
+                                        pane.output_chunks_since_enter.saturating_add(1);
+                                }
                                 if !reply.is_empty()
                                     && let Some(ref t) = pane.transport
                                 {
@@ -991,6 +1026,20 @@ impl AppController {
                                     pane.title = new_title;
                                     self.ui_dirty = true;
                                 }
+                                if let Some(cwd) = pane.engine.take_cwd_update() {
+                                    // OSC 7 / 9;9 / 1337 is authoritative; cancel heuristic cd sync
+                                    // and clear fallback busy timer when the shell returns to prompt.
+                                    pane.pending_cd_sync = None;
+                                    if !pane.engine.shell_command_running() {
+                                        pane.last_cmd_enter_at = None;
+                                    }
+                                    cwd_update = Some(cwd);
+                                }
+                            }
+                            if let Some(cwd) = cwd_update
+                                && self.settings.explorer_follow_cwd
+                            {
+                                self.apply_terminal_cwd_sync(pane_id, &cwd);
                             }
                         }
                         SessionEvent::Connected => {
@@ -1136,6 +1185,9 @@ impl AppController {
                     }
                     self.sftp_clients.insert(pane_id, client);
                     self.sftp_last_dirs.insert(pane_id, path.clone());
+                    self.explorer_home_dirs
+                        .entry(pane_id)
+                        .or_insert_with(|| path.clone());
                     self.explorer_remote_dirs.insert(pane_id, path.clone());
                     self.explorer_remote_entries
                         .insert(pane_id, entries.clone());
@@ -1157,6 +1209,11 @@ impl AppController {
                     path,
                     entries,
                 } => {
+                    if let Some(prev) = self.explorer_remote_dirs.get(&pane_id)
+                        && prev != &path
+                    {
+                        self.explorer_prev_dirs.insert(pane_id, prev.clone());
+                    }
                     self.sftp_last_dirs.insert(pane_id, path.clone());
                     self.explorer_remote_dirs.insert(pane_id, path.clone());
                     self.explorer_remote_entries
@@ -1392,8 +1449,11 @@ impl AppController {
         let now = Instant::now();
         let scale = app.window().scale_factor().max(1.0);
 
-        // Trigger scheduled auto-reconnects and flush debounced PTY resizes (50ms).
+        // Trigger scheduled auto-reconnects, flush debounced PTY resizes (50ms),
+        // settle heuristic `cd` syncs, and update pane command progress state.
         let mut to_reconnect: Vec<(PaneId, SshConnectConfig)> = Vec::new();
+        let mut ready_cd_syncs: Vec<(PaneId, SmartCdTarget)> = Vec::new();
+        let show_progress = self.settings.show_terminal_progress;
         for pane in self.panes.values_mut() {
             if pane.conn_state == PaneConnState::Reconnecting
                 && let Some(due) = pane.reconnect_at
@@ -1428,6 +1488,44 @@ impl AppController {
                     pane.last_resize_sent = Some(next);
                 }
             }
+
+            if let Some((_, queued_at)) = pane.pending_cd_sync.as_ref()
+                && now.duration_since(*queued_at) >= Duration::from_millis(180)
+                && let Some((target, _)) = pane.pending_cd_sync.take()
+            {
+                ready_cd_syncs.push((pane.id, target));
+            }
+
+            // Expire fallback busy timer once output has been quiet for > 1.4s.
+            if let Some(enter_at) = pane.last_cmd_enter_at {
+                let quiet_since = pane.last_output_at.unwrap_or(enter_at).max(enter_at);
+                if now.duration_since(quiet_since) > Duration::from_millis(1400) {
+                    pane.last_cmd_enter_at = None;
+                    pane.output_chunks_since_enter = 0;
+                }
+            }
+
+            // Auto-clear a 100% normal OSC 9;4 progress bar after 4s of idle if the tool forgot 9;4;0.
+            let osc_prog = pane.engine.osc_progress();
+            if osc_prog.kind == ProgressKind::Normal
+                && osc_prog.percent >= 100
+                && !pane.engine.shell_command_running()
+                && pane
+                    .engine
+                    .osc_progress_updated_at()
+                    .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(4))
+            {
+                pane.engine.clear_osc_progress();
+            }
+
+            let next_prog = compute_pane_progress(pane, show_progress, now);
+            if pane.last_progress_ui != next_prog {
+                pane.last_progress_ui = next_prog;
+                self.ui_dirty = true;
+            }
+        }
+        for (pid, target) in ready_cd_syncs {
+            self.apply_smart_cd_target(pid, &target);
         }
         for (pid, cfg) in to_reconnect {
             self.spawn_ssh_connect(pid, cfg);
@@ -1587,18 +1685,21 @@ impl AppController {
         shell.set_workspaces(ModelRc::new(VecModel::from(ws_items)));
 
         // 2. Tabs & Active Tab Panes/Dividers
+        let now_ui = Instant::now();
         let tab_items: Vec<TabItem> = self
             .tabs
             .iter()
             .filter(|t| t.workspace_id == self.settings.active_workspace_id)
             .map(|t| {
-                let (title, icon, connecting, disconnected, attention) = match t.kind {
+                let (title, icon, connecting, disconnected, attention, progress_state, progress_value) = match t.kind {
                     TabKind::Hosts => (
                         "New Tab".to_string(),
                         icons.get_ssh_host(),
                         false,
                         false,
                         false,
+                        0,
+                        0.0f32,
                     ),
                     TabKind::FileTransfer => {
                         let title = self
@@ -1612,6 +1713,8 @@ impl AppController {
                             self.ft_connecting,
                             false,
                             false,
+                            0,
+                            0.0f32,
                         )
                     }
                     TabKind::Terminal => {
@@ -1637,7 +1740,8 @@ impl AppController {
                                 .and_then(|p| p.pending_host_key.as_ref())
                                 .is_some()
                         });
-                        (title, icon, connecting, disconnected, attention)
+                        let (ps, pv) = self.aggregate_tab_progress(t, now_ui);
+                        (title, icon, connecting, disconnected, attention, ps, pv)
                     }
                 };
                 TabItem {
@@ -1648,6 +1752,8 @@ impl AppController {
                     connecting,
                     disconnected,
                     attention,
+                    progress_state,
+                    progress_value,
                 }
             })
             .collect();
@@ -1749,6 +1855,8 @@ impl AppController {
                                 String::new(),
                             ),
                         };
+                    let (progress_state, progress_value) =
+                        compute_pane_progress(p, self.settings.show_terminal_progress, now);
                     Some(PaneItem {
                         id: p.id as i32,
                         title: p.title.clone().into(),
@@ -1777,6 +1885,8 @@ impl AppController {
                         host_key_saved_fp: hk_saved_fp.into(),
                         host_key_saved_on: hk_saved_on.into(),
                         logging,
+                        progress_state,
+                        progress_value,
                     })
                 })
                 .collect();
@@ -2236,6 +2346,12 @@ impl AppController {
         match list_local_dir(&next) {
             Ok(entries) => {
                 let canon = std::fs::canonicalize(&next).unwrap_or(next);
+                if let Some(prev) = self.explorer_local_dirs.get(&pid)
+                    && prev != &canon
+                {
+                    self.explorer_prev_dirs
+                        .insert(pid, prev.to_string_lossy().into_owned());
+                }
                 self.explorer_local_dirs.insert(pid, canon);
                 self.explorer_local_entries.insert(pid, entries);
                 self.explorer_error.remove(&pid);
@@ -2702,11 +2818,13 @@ impl AppController {
         s.set_default_shell(self.settings.default_shell.clone().into());
         s.set_scrollback_lines(self.settings.scrollback_lines as i32);
         s.set_copy_on_select(self.settings.copy_on_select);
+        s.set_show_terminal_progress(self.settings.show_terminal_progress);
         s.set_keepalive_seconds(i32::from(self.settings.default_keepalive_secs));
         s.set_auto_reconnect(self.settings.auto_reconnect);
         s.set_default_local_dir(self.settings.default_local_dir.clone().into());
         s.set_transfer_concurrency(i32::from(self.settings.transfer_concurrency));
         s.set_sftp_open_in_tab(self.settings.sftp_open_in_tab);
+        s.set_explorer_follow_cwd(self.settings.explorer_follow_cwd);
         app.global::<HostsHome>()
             .set_grid_view(self.settings.hosts_grid_view);
         s.set_default_bind_addr(self.settings.default_bind_addr.clone().into());
@@ -2851,6 +2969,40 @@ impl AppController {
                     )
                     .unwrap_or_else(|| primary_bytes.clone())
                 };
+                if bytes == b"\r" || bytes == b"\n" {
+                    if !p.engine.is_alt_screen() {
+                        let grid_line = p.engine.cursor_line_text();
+                        let cmd = extract_command_from_prompt_line(&grid_line);
+                        if let Some(cd_target) = parse_smart_cd_command(cmd) {
+                            if self.settings.explorer_follow_cwd
+                                && !p.engine.osc7_seen()
+                                && !p.engine.shell_command_running()
+                            {
+                                p.pending_cd_sync = Some((cd_target, Instant::now()));
+                            }
+                            p.last_cmd_enter_at = None;
+                            p.output_chunks_since_enter = 0;
+                        } else if !cmd.trim().is_empty() {
+                            let osc_prog = p.engine.osc_progress();
+                            if matches!(
+                                osc_prog.kind,
+                                ProgressKind::Error | ProgressKind::Paused
+                            ) || (osc_prog.kind == ProgressKind::Normal && osc_prog.percent >= 100)
+                            {
+                                p.engine.clear_osc_progress();
+                            }
+                            p.last_cmd_enter_at = Some(Instant::now());
+                            p.output_chunks_since_enter = 0;
+                        } else {
+                            p.last_cmd_enter_at = None;
+                            p.output_chunks_since_enter = 0;
+                        }
+                    }
+                } else if bytes == b"\x03" || bytes == b"\x04" {
+                    p.pending_cd_sync = None;
+                    p.last_cmd_enter_at = None;
+                    p.output_chunks_since_enter = 0;
+                }
                 if let Some(ref transport) = p.transport {
                     let _ = transport.write(&bytes);
                 }
@@ -3832,10 +3984,14 @@ impl AppController {
     }
 
     fn spawn_remote_list(&mut self, pane_id: PaneId, path: String) {
+        self.spawn_remote_list_inner(pane_id, path, false);
+    }
+
+    fn spawn_remote_list_inner(&mut self, pane_id: PaneId, path: String, silent: bool) {
         let Some(client) = self.sftp_clients.get(&pane_id).cloned() else {
             return;
         };
-        if self.ft_active_pane == Some(pane_id) {
+        if !silent && self.ft_active_pane == Some(pane_id) {
             self.ft_connecting = true;
         }
         let msg_tx = self.msg_tx.clone();
@@ -3855,14 +4011,150 @@ impl AppController {
                     });
                 }
                 Err(e) => {
-                    let _ = msg_tx.send(RuntimeMessage::SftpError {
-                        pane_id,
-                        error: format!("Remote list failed: {e}"),
-                    });
+                    if !silent {
+                        let _ = msg_tx.send(RuntimeMessage::SftpError {
+                            pane_id,
+                            error: format!("Remote list failed: {e}"),
+                        });
+                    }
                 }
             }
             trigger_wake(&wake_cb, &wake_pending);
         });
+    }
+
+    /// Resolves a standalone `cd` target captured by the smart filter and silently syncs the
+    /// pane's File Explorer directory (never flashes an error if the directory does not exist).
+    pub fn apply_smart_cd_target(&mut self, pane_id: PaneId, target: &SmartCdTarget) {
+        if !self.settings.explorer_follow_cwd {
+            return;
+        }
+        let Some(pane) = self.panes.get(&pane_id) else {
+            return;
+        };
+        if pane.engine.osc7_seen() || pane.engine.is_alt_screen() {
+            return;
+        }
+        let is_remote = pane.ssh_config.is_some();
+        let current_dir = if is_remote {
+            self.explorer_remote_dirs
+                .get(&pane_id)
+                .or_else(|| self.sftp_last_dirs.get(&pane_id))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            self.explorer_local_dirs
+                .get(&pane_id)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| {
+                    resolve_default_local_dir(&self.settings.default_local_dir)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+        };
+        let home_dir = if is_remote {
+            self.explorer_home_dirs.get(&pane_id).cloned()
+        } else {
+            dirs::home_dir().map(|p| p.to_string_lossy().into_owned())
+        };
+        let prev_dir = self.explorer_prev_dirs.get(&pane_id).cloned();
+
+        if let Some(resolved) = resolve_smart_cd_path(
+            target,
+            &current_dir,
+            home_dir.as_deref(),
+            prev_dir.as_deref(),
+        ) {
+            self.apply_terminal_cwd_sync(pane_id, &resolved);
+        }
+    }
+
+    /// Silently syncs a pane's File Explorer directory to `raw_path` reported by the terminal
+    /// (via OSC 7 / 9;9 / 1337 or the smart standalone-`cd` filter).
+    pub fn apply_terminal_cwd_sync(&mut self, pane_id: PaneId, raw_path: &str) {
+        if !self.settings.explorer_follow_cwd {
+            return;
+        }
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(is_remote) = self.panes.get(&pane_id).map(|p| p.ssh_config.is_some()) else {
+            return;
+        };
+        if is_remote {
+            let next = normalize_remote_path(trimmed);
+            if self.explorer_remote_dirs.get(&pane_id).map(String::as_str) == Some(next.as_str()) {
+                return;
+            }
+            if self.sftp_clients.contains_key(&pane_id) {
+                self.spawn_remote_list_inner(pane_id, next, true);
+            }
+            return;
+        }
+
+        let expanded = expand_local_tilde(trimmed);
+        let candidate = if expanded.is_absolute() {
+            normalize_local_path(&expanded)
+        } else {
+            let base = self
+                .explorer_local_dirs
+                .get(&pane_id)
+                .cloned()
+                .unwrap_or_else(|| resolve_default_local_dir(&self.settings.default_local_dir));
+            normalize_local_path(&base.join(expanded))
+        };
+        if !candidate.is_dir() {
+            return;
+        }
+        let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        if self.explorer_local_dirs.get(&pane_id) == Some(&canon) {
+            return;
+        }
+        if let Ok(entries) = list_local_dir(&canon) {
+            if let Some(prev) = self.explorer_local_dirs.get(&pane_id) {
+                self.explorer_prev_dirs
+                    .insert(pane_id, prev.to_string_lossy().into_owned());
+            }
+            self.explorer_local_dirs.insert(pane_id, canon);
+            self.explorer_local_entries.insert(pane_id, entries);
+            self.explorer_error.remove(&pane_id);
+            self.ui_dirty = true;
+        }
+    }
+
+    pub fn effective_pane_progress(&self, pane_id: PaneId, now: Instant) -> (i32, f32) {
+        let Some(pane) = self.panes.get(&pane_id) else {
+            return (0, 0.0);
+        };
+        compute_pane_progress(pane, self.settings.show_terminal_progress, now)
+    }
+
+    fn aggregate_tab_progress(&self, tab: &TabState, now: Instant) -> (i32, f32) {
+        if !self.settings.show_terminal_progress {
+            return (0, 0.0);
+        }
+        let focused = self.effective_pane_progress(tab.focused_pane, now);
+        if focused.0 != 0 {
+            return focused;
+        }
+        let rank = |state: i32| -> u8 {
+            match state {
+                2 => 4, // error
+                1 => 3, // normal determinate
+                4 => 2, // paused
+                3 => 1, // indeterminate
+                _ => 0,
+            }
+        };
+        let mut best = (0, 0.0f32);
+        for pid in tab.tree.pane_ids() {
+            let p = self.effective_pane_progress(pid, now);
+            if rank(p.0) > rank(best.0) {
+                best = p;
+            }
+        }
+        best
     }
 
     pub fn ft_navigate_local(&mut self, target: &str) {
@@ -6178,6 +6470,40 @@ pub fn parse_hex_color(hex: &str) -> Color {
 
 pub fn color_to_hex(c: Color) -> String {
     format!("#{:02X}{:02X}{:02X}", c.red(), c.green(), c.blue())
+}
+
+fn compute_pane_progress(pane: &PaneState, enabled: bool, now: Instant) -> (i32, f32) {
+    if !enabled || pane.conn_state != PaneConnState::Connected {
+        return (0, 0.0);
+    }
+    let osc = pane.engine.osc_progress();
+    if osc.kind != ProgressKind::Hidden {
+        return osc.to_ui();
+    }
+    if pane.engine.is_alt_screen() {
+        return (0, 0.0);
+    }
+    if pane.engine.shell_command_running() {
+        if pane
+            .engine
+            .command_started_at()
+            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(450))
+        {
+            return (3, 0.0);
+        }
+        return (0, 0.0);
+    }
+    if !pane.engine.osc133_seen()
+        && let Some(enter_at) = pane.last_cmd_enter_at
+        && let Some(out_at) = pane.last_output_at
+        && out_at >= enter_at
+        && now.saturating_duration_since(enter_at) >= Duration::from_millis(450)
+        && now.saturating_duration_since(out_at) <= Duration::from_millis(1400)
+        && pane.output_chunks_since_enter >= 2
+    {
+        return (3, 0.0);
+    }
+    (0, 0.0)
 }
 
 fn trigger_wake(wake_cb: &WakeCallback, wake_pending: &Arc<AtomicBool>) {

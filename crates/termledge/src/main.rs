@@ -1103,6 +1103,17 @@ fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
         st.save_settings();
     });
 
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    s.on_set_show_terminal_progress(move |on| {
+        let mut st = c.borrow_mut();
+        st.settings.show_terminal_progress = on;
+        st.save_settings();
+        if let Some(a) = w.upgrade() {
+            st.sync_ui(&a);
+        }
+    });
+
     let c = ctrl.clone();
     s.on_set_keepalive_seconds(move |secs| {
         let mut st = c.borrow_mut();
@@ -1146,6 +1157,13 @@ fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     s.on_set_sftp_open_in_tab(move |open_in_tab| {
         let mut st = c.borrow_mut();
         st.settings.sftp_open_in_tab = open_in_tab;
+        st.save_settings();
+    });
+
+    let c = ctrl.clone();
+    s.on_set_explorer_follow_cwd(move |follow| {
+        let mut st = c.borrow_mut();
+        st.settings.explorer_follow_cwd = follow;
         st.save_settings();
     });
 

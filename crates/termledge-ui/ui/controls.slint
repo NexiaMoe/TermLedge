@@ -37,6 +37,51 @@ export component Spinner inherits Rectangle {
     }
 }
 
+// Thin progress line for command progress (OSC 9;4 or a busy command).
+// state: 0=hidden, 1=normal, 2=error, 3=indeterminate, 4=paused. value: 0.0 to 1.0 for 1, 2 and 4.
+// Size it from outside; it never affects layout. The indeterminate glide is the only animation,
+// and it exists (and ticks) only while state == 3.
+export component ProgressStrip inherits Rectangle {
+    in property <int> state;
+    in property <float> value;
+    in property <color> track: Theme.hairline;
+    property <float> fraction: clamp(root.value, 0, 1);
+    property <color> fill-color: root.state == 2 ? Theme.danger : root.state == 4 ? Theme.warning : Theme.accent;
+    // Error and paused without a reported value fill the whole track so the state still reads.
+    // Any non-zero value shows at least a sliver.
+    property <length> fill-width: root.state == 3 ? 0px
+        : (root.state == 2 || root.state == 4) && root.fraction <= 0 ? root.width
+        : root.fraction <= 0 ? 0px
+        : max(root.height, root.width * root.fraction);
+
+    visible: root.state != 0;
+    background: root.track;
+    clip: true;
+    accessible-role: progress-indicator;
+    accessible-label: root.state == 2 ? "Command failed" : root.state == 4 ? "Command paused" : "Command progress";
+    accessible-value: root.state == 3 ? "" : round(root.fraction * 100) + "%";
+
+    if root.state != 3: Rectangle {
+        x: 0;
+        width: root.fill-width;
+        height: parent.height;
+        border-radius: parent.border-radius;
+        background: root.fill-color;
+        animate width { duration: 160ms; easing: ease-out; }
+        animate background { duration: 160ms; }
+    }
+
+    if root.state == 3: Rectangle {
+        property <float> t: mod(animation-tick(), 1400ms) / 1400ms;
+        property <float> eased: self.t * self.t * (3 - 2 * self.t);
+        width: max(32px, parent.width * 0.3);
+        height: parent.height;
+        x: -self.width + (parent.width + self.width) * self.eased;
+        border-radius: parent.border-radius;
+        background: @linear-gradient(90deg, Theme.accent.with-alpha(0) 0%, Theme.accent 35%, Theme.accent 65%, Theme.accent.with-alpha(0) 100%);
+    }
+}
+
 export component Keycap inherits Rectangle {
     in property <string> text;
     height: 18px;

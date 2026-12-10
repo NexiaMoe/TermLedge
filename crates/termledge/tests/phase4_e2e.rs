@@ -564,6 +564,8 @@ fn e2e_all_four_phases_slint_callback_and_a11y_audit() {
         "Shell.start_window_drag",
         "Overlays.ws_set_theme",
         "Settings.set_sftp_open_in_tab",
+        "Settings.set_explorer_follow_cwd",
+        "Settings.set_show_terminal_progress",
         "FileTransfer.toggle_display_mode",
         "HostsHome.filter_changed",
         "HostsHome.connect_host",
@@ -952,4 +954,107 @@ fn regression_explorer_go_to_dir_sends_quoted_cd() {
 
     ctrl.close_pane(remote_pid);
     ctrl.close_pane(local_pid);
+}
+
+/// Regression 7: Explorer auto-sync follows OSC 7 and standalone `cd` commands while rejecting
+/// compound commands (`cd /tmp && make`), and respects `explorer_follow_cwd`. Also verifies
+/// terminal progress sync (OSC 9;4, OSC 133;C busy, and `show_terminal_progress` toggle).
+#[test]
+fn regression_explorer_cwd_sync_smart_filter_and_terminal_progress() {
+    let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut ctrl = AppController::new(store, rt);
+
+    let root = std::env::temp_dir().join(format!("termledge-cwd-sync-{}", uuid::Uuid::new_v4()));
+    let dir_a = root.join("alpha");
+    let dir_b = root.join("beta");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let canon_a = std::fs::canonicalize(&dir_a).unwrap();
+    let canon_b = std::fs::canonicalize(&dir_b).unwrap();
+
+    let pid = ctrl.open_local_tab(Some("/bin/sh"), None);
+    {
+        let pane = ctrl.panes.get_mut(&pid).expect("pane exists");
+        if let Some(old) = pane.transport.take() {
+            old.close();
+        }
+        pane.transport = Some(Arc::new(RecordingTransport {
+            written: Arc::new(Mutex::new(Vec::new())),
+        }));
+        pane.conn_state = PaneConnState::Connected;
+    }
+
+    // 1. Standalone `cd` syncs local explorer directory via smart filter
+    ctrl.explorer_local_dirs.insert(pid, canon_a.clone());
+    let target = termledge_core::terminal::parse_smart_cd_command("cd ../beta")
+        .expect("standalone cd accepted");
+    ctrl.apply_smart_cd_target(pid, &target);
+    assert_eq!(ctrl.explorer_local_dirs.get(&pid), Some(&canon_b));
+
+    // 2. `cd -` jumps back to previous directory
+    let back = termledge_core::terminal::parse_smart_cd_command("cd -").expect("cd - accepted");
+    ctrl.apply_smart_cd_target(pid, &back);
+    assert_eq!(ctrl.explorer_local_dirs.get(&pid), Some(&canon_a));
+
+    // 3. Compound command with `cd` inside is rejected by smart filter
+    assert!(termledge_core::terminal::parse_smart_cd_command("cd ../beta && make build").is_none());
+
+    // 4. Disabling `explorer_follow_cwd` suppresses OSC 7 & cd sync
+    ctrl.settings.explorer_follow_cwd = false;
+    ctrl.apply_terminal_cwd_sync(pid, &canon_b.to_string_lossy());
+    assert_eq!(ctrl.explorer_local_dirs.get(&pid), Some(&canon_a));
+
+    // Re-enabling allows OSC 7 sync through
+    ctrl.settings.explorer_follow_cwd = true;
+    ctrl.apply_terminal_cwd_sync(pid, &canon_b.to_string_lossy());
+    assert_eq!(ctrl.explorer_local_dirs.get(&pid), Some(&canon_b));
+
+    // 5. OSC 9;4 determinate, error, paused, and indeterminate progress sync
+    let now = std::time::Instant::now();
+    ctrl.panes
+        .get(&pid)
+        .unwrap()
+        .engine
+        .advance(b"\x1b]9;4;1;60\x07");
+    let (st, val) = ctrl.effective_pane_progress(pid, now);
+    assert_eq!(st, 1);
+    assert!((val - 0.60).abs() < 0.001);
+
+    ctrl.panes
+        .get(&pid)
+        .unwrap()
+        .engine
+        .advance(b"\x1b]9;4;2;80\x07");
+    let (st, val) = ctrl.effective_pane_progress(pid, now);
+    assert_eq!(st, 2);
+    assert!((val - 0.80).abs() < 0.001);
+
+    // 6. Disabling `show_terminal_progress` hides progress immediately
+    ctrl.settings.show_terminal_progress = false;
+    assert_eq!(ctrl.effective_pane_progress(pid, now), (0, 0.0));
+    ctrl.settings.show_terminal_progress = true;
+
+    // 7. Clearing OSC 9;4 and emitting OSC 133;C shows indeterminate after 450ms threshold
+    ctrl.panes
+        .get(&pid)
+        .unwrap()
+        .engine
+        .advance(b"\x1b]9;4;0\x07\x1b]133;C\x07");
+    let later = std::time::Instant::now() + std::time::Duration::from_millis(600);
+    assert_eq!(ctrl.effective_pane_progress(pid, later), (3, 0.0));
+
+    // OSC 133;D clears busy state
+    ctrl.panes
+        .get(&pid)
+        .unwrap()
+        .engine
+        .advance(b"\x1b]133;D;0\x07");
+    assert_eq!(ctrl.effective_pane_progress(pid, later), (0, 0.0));
+
+    ctrl.close_pane(pid);
+    let _ = std::fs::remove_dir_all(&root);
 }

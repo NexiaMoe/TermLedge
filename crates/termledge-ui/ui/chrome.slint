@@ -1,7 +1,7 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { WorkspaceItem, TabItem } from "types.slint";
-import { Icon, IconButton, Keycap, Label, Spinner } from "controls.slint";
+import { Icon, IconButton, Keycap, Label, ProgressStrip, Spinner } from "controls.slint";
 import { Workspace } from "workspace.slint";
 
 export global Shell {
@@ -138,6 +138,18 @@ component Tab inherits Rectangle {
                 }
             }
         }
+    }
+
+    // Bottom-edge progress line, inset past the 6px corners so it sits on the straight edge
+    // of the pill. Absolutely positioned, so the title and close button never move.
+    if root.tab.progress-state != 0: ProgressStrip {
+        x: 6px;
+        y: parent.height - self.height;
+        width: max(0px, parent.width - 12px);
+        height: 2px;
+        border-radius: 1px;
+        state: root.tab.progress-state;
+        value: root.tab.progress-value;
     }
 
     // Inactive tabs show their close button over the title on hover so the tab strip does not reflow.

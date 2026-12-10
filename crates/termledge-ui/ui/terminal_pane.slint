@@ -1,7 +1,7 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { PaneItem } from "types.slint";
-import { Button, Card, Icon, IconButton, Label } from "controls.slint";
+import { Button, Card, Icon, IconButton, Label, ProgressStrip } from "controls.slint";
 import { Shell } from "chrome.slint";
 import { Workspace } from "workspace.slint";
 import { Settings } from "settings.slint";
@@ -629,6 +629,16 @@ export component PaneHost inherits Rectangle {
         y: root.header-height;
         width: parent.width;
         pane: root.pane;
+    }
+    // Overlays the top edge of the terminal; the terminal's own geometry never changes with it,
+    // so showing or hiding progress cannot resize the PTY.
+    if Settings.show-terminal-progress && root.pane.progress-state != 0: ProgressStrip {
+        x: 0;
+        y: root.header-height + root.banner-height;
+        width: parent.width;
+        height: 3px;
+        state: root.pane.progress-state;
+        value: root.pane.progress-value;
     }
     if root.pane.find-open && !root.pane.host-key-active: FindBar {
         x: max(8px, parent.width - self.width - 12px);

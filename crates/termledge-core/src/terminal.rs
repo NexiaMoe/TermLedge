@@ -11,6 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Clone)]
 struct TermSize {
@@ -226,6 +227,513 @@ fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '@')
 }
 
+/// Standard terminal progress state (OSC 9;4 / ConEmu / Ghostty / Windows Terminal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProgressKind {
+    #[default]
+    Hidden,
+    Normal,
+    Error,
+    Indeterminate,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TerminalProgress {
+    pub kind: ProgressKind,
+    /// 0..=100 for determinate states (`Normal`, `Error`, `Paused`).
+    pub percent: u8,
+}
+
+impl TerminalProgress {
+    pub fn to_ui(self) -> (i32, f32) {
+        match self.kind {
+            ProgressKind::Hidden => (0, 0.0),
+            ProgressKind::Normal => (1, f32::from(self.percent.min(100)) / 100.0),
+            ProgressKind::Error => (2, f32::from(self.percent.min(100)) / 100.0),
+            ProgressKind::Indeterminate => (3, 0.0),
+            ProgressKind::Paused => (4, f32::from(self.percent.min(100)) / 100.0),
+        }
+    }
+}
+
+/// Target parsed from a standalone shell `cd` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmartCdTarget {
+    Home,
+    Previous,
+    Path(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OscState {
+    Ground,
+    Esc,
+    OscPayload,
+    OscEsc,
+}
+
+const MAX_OSC_PAYLOAD: usize = 4096;
+
+/// Lightweight incremental OSC scanner for sequences not surfaced by `alacritty_terminal::Event`:
+/// - OSC 7 (`file://host/path`) and OSC 9;9 (`path`) and OSC 1337 (`CurrentDir=...`) for CWD
+/// - OSC 9;4 (`state;progress`) for terminal progress bar
+/// - OSC 133 (`A`/`B`/`C`/`D`) for shell command lifecycle
+struct OscScanner {
+    state: OscState,
+    buf: Vec<u8>,
+    overflowed: bool,
+    pending_cwd: Option<String>,
+    osc7_seen: bool,
+    osc133_seen: bool,
+    shell_command_running: bool,
+    command_started_at: Option<Instant>,
+    osc_progress: TerminalProgress,
+    osc_progress_updated_at: Option<Instant>,
+}
+
+impl Default for OscScanner {
+    fn default() -> Self {
+        Self {
+            state: OscState::Ground,
+            buf: Vec::with_capacity(256),
+            overflowed: false,
+            pending_cwd: None,
+            osc7_seen: false,
+            osc133_seen: false,
+            shell_command_running: false,
+            command_started_at: None,
+            osc_progress: TerminalProgress::default(),
+            osc_progress_updated_at: None,
+        }
+    }
+}
+
+impl OscScanner {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            match self.state {
+                OscState::Ground => {
+                    if b == 0x1b {
+                        self.state = OscState::Esc;
+                    }
+                }
+                OscState::Esc => {
+                    if b == b']' {
+                        self.buf.clear();
+                        self.overflowed = false;
+                        self.state = OscState::OscPayload;
+                    } else if b == 0x1b {
+                        self.state = OscState::Esc;
+                    } else {
+                        self.state = OscState::Ground;
+                    }
+                }
+                OscState::OscPayload => {
+                    if b == 0x07 {
+                        if !self.overflowed {
+                            self.dispatch_osc();
+                        }
+                        self.buf.clear();
+                        self.state = OscState::Ground;
+                    } else if b == 0x1b {
+                        self.state = OscState::OscEsc;
+                    } else if self.buf.len() < MAX_OSC_PAYLOAD {
+                        self.buf.push(b);
+                    } else {
+                        self.overflowed = true;
+                    }
+                }
+                OscState::OscEsc => {
+                    if b == b'\\' {
+                        if !self.overflowed {
+                            self.dispatch_osc();
+                        }
+                        self.buf.clear();
+                        self.state = OscState::Ground;
+                    } else if b == b']' {
+                        // Abandoned previous OSC; start a new one.
+                        self.buf.clear();
+                        self.overflowed = false;
+                        self.state = OscState::OscPayload;
+                    } else {
+                        self.buf.clear();
+                        self.state = OscState::Ground;
+                    }
+                }
+            }
+        }
+    }
+
+    fn dispatch_osc(&mut self) {
+        let Ok(payload) = std::str::from_utf8(&self.buf) else {
+            return;
+        };
+        let Some((code, rest)) = payload.split_once(';') else {
+            return;
+        };
+        match code {
+            "7" => {
+                if let Some(path) = parse_osc7_uri(rest) {
+                    self.osc7_seen = true;
+                    self.pending_cwd = Some(path);
+                }
+            }
+            "9" => {
+                if let Some(sub) = rest.strip_prefix("4;") {
+                    if let Some(prog) = parse_osc9_4_progress(sub) {
+                        self.osc_progress = prog;
+                        self.osc_progress_updated_at = Some(Instant::now());
+                    }
+                } else if let Some(path_raw) = rest.strip_prefix("9;") {
+                    let trimmed = path_raw.trim().trim_matches('"');
+                    if !trimmed.is_empty() {
+                        self.osc7_seen = true;
+                        self.pending_cwd = Some(trimmed.to_string());
+                    }
+                }
+            }
+            "133" => {
+                self.osc133_seen = true;
+                let tag = rest.split(';').next().unwrap_or("");
+                match tag {
+                    "A" | "D" => {
+                        self.shell_command_running = false;
+                        self.command_started_at = None;
+                    }
+                    "C" => {
+                        self.shell_command_running = true;
+                        self.command_started_at = Some(Instant::now());
+                        // Starting a new command clears any stale completed/error progress bar.
+                        if matches!(
+                            self.osc_progress.kind,
+                            ProgressKind::Error | ProgressKind::Paused
+                        ) || (self.osc_progress.kind == ProgressKind::Normal
+                            && self.osc_progress.percent >= 100)
+                        {
+                            self.osc_progress = TerminalProgress::default();
+                            self.osc_progress_updated_at = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "1337" => {
+                if let Some(dir) = rest.strip_prefix("CurrentDir=") {
+                    let trimmed = dir.trim();
+                    if !trimmed.is_empty() {
+                        self.osc7_seen = true;
+                        self.pending_cwd = Some(trimmed.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_osc7_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let after_scheme = trimmed
+        .strip_prefix("file://")
+        .or_else(|| trimmed.strip_prefix("FILE://"))?;
+    let path_start = after_scheme.find('/')?;
+    let encoded_path = &after_scheme[path_start..];
+    let decoded = percent_decode_utf8(encoded_path)?;
+    if decoded.is_empty() {
+        return None;
+    }
+    // Strip leading slash on Windows drive paths like `/C:/Users/...`
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        return Some(decoded[1..].to_string());
+    }
+    Some(decoded)
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_osc9_4_progress(sub: &str) -> Option<TerminalProgress> {
+    let mut parts = sub.split(';');
+    let state_str = parts.next()?.trim();
+    let pct_str = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    let parsed_pct = pct_str.and_then(|s| s.parse::<u16>().ok()).map(|v| v.min(100) as u8);
+    match state_str {
+        "0" => Some(TerminalProgress {
+            kind: ProgressKind::Hidden,
+            percent: 0,
+        }),
+        "1" => Some(TerminalProgress {
+            kind: ProgressKind::Normal,
+            percent: parsed_pct.unwrap_or(0),
+        }),
+        "2" => Some(TerminalProgress {
+            kind: ProgressKind::Error,
+            percent: parsed_pct.unwrap_or(100),
+        }),
+        "3" => Some(TerminalProgress {
+            kind: ProgressKind::Indeterminate,
+            percent: 0,
+        }),
+        "4" => Some(TerminalProgress {
+            kind: ProgressKind::Paused,
+            percent: parsed_pct.unwrap_or(0),
+        }),
+        _ => None,
+    }
+}
+
+/// Extracts the typed command portion from a terminal cursor line containing a shell prompt.
+/// Recognizes common prompt endings (`$ `, `# `, `% `, `❯ `, `➜ `, `› `, `» `, `λ `) while
+/// avoiding false splits inside quoted arguments.
+pub fn extract_command_from_prompt_line(line: &str) -> &str {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    if trimmed == "cd"
+        || trimmed.starts_with("cd ")
+        || trimmed.starts_with("cd\t")
+    {
+        return trimmed;
+    }
+    for delim in ["$ ", "# ", "% ", "❯ ", "➜ ", "› ", "» ", "λ "] {
+        if let Some(pos) = trimmed.find(delim) {
+            let candidate = trimmed[pos + delim.len()..].trim();
+            if !candidate.is_empty() {
+                return candidate;
+            }
+        }
+    }
+    ""
+}
+
+/// Smart filter for standalone `cd` commands.
+///
+/// Accepts ONLY a simple, standalone `cd` invocation (with optional `-L`, `-P`, `--` flags and
+/// at most one directory argument, respecting single/double quotes and backslash escapes).
+/// Rejects compound/long/scripted commands (`&&`, `||`, `;`, `|`, `&`, redirections, subshells,
+/// command substitution, globs, unexpanded `$VARS`, multi-line input, or lines > 256 chars) so
+/// commands like `cd /tmp && make && cd -` or `echo "cd /etc"` never trigger false directory syncs.
+pub fn parse_smart_cd_command(raw: &str) -> Option<SmartCdTarget> {
+    let line = raw.trim();
+    if line.is_empty() || line.len() > 256 || line.contains('\n') || line.contains('\r') {
+        return None;
+    }
+
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            cur.push(ch);
+            in_token = true;
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            in_token = true;
+            i += 1;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => {
+                    in_double = false;
+                }
+                '\\' => {
+                    if i + 1 < chars.len()
+                        && matches!(chars[i + 1], '"' | '\\' | '$' | '`')
+                    {
+                        escaped = true;
+                    } else {
+                        cur.push('\\');
+                    }
+                }
+                // Reject command substitution or variable expansion inside double quotes.
+                '`' | '$' => return None,
+                _ => cur.push(ch),
+            }
+            in_token = true;
+            i += 1;
+            continue;
+        }
+
+        // Unquoted context
+        match ch {
+            '\\' => {
+                if i + 1 >= chars.len() {
+                    return None;
+                }
+                escaped = true;
+                in_token = true;
+            }
+            '\'' => {
+                in_single = true;
+                in_token = true;
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+            }
+            ' ' | '\t' => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            // Reject any shell control operator, pipe, redirection, subshell, substitution,
+            // glob wildcard, or variable expansion.
+            ';' | '&' | '|' | '>' | '<' | '`' | '$' | '(' | ')' | '{' | '}' | '*' | '?' | '#' => {
+                return None;
+            }
+            _ => {
+                cur.push(ch);
+                in_token = true;
+            }
+        }
+        i += 1;
+    }
+
+    if in_single || in_double || escaped {
+        return None;
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+
+    let first = tokens.first()?;
+    if first != "cd" {
+        return None;
+    }
+
+    let mut idx = 1;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if tok == "--" {
+            idx += 1;
+            break;
+        }
+        if matches!(tok, "-L" | "-P" | "-e" | "-@") {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+
+    let rest = &tokens[idx..];
+    match rest.len() {
+        0 => Some(SmartCdTarget::Home),
+        1 => {
+            let arg = rest[0].as_str();
+            if arg.is_empty() || arg == "~" {
+                Some(SmartCdTarget::Home)
+            } else if arg == "-" {
+                Some(SmartCdTarget::Previous)
+            } else if arg.starts_with('-') && !tokens[..idx].iter().any(|t| t == "--") {
+                // Unknown flag like `cd -foo`
+                None
+            } else {
+                Some(SmartCdTarget::Path(arg.to_string()))
+            }
+        }
+        // Multiple positional arguments (e.g. zsh `cd old new` or garbage) — ignore safely.
+        _ => None,
+    }
+}
+
+/// Resolves a [`SmartCdTarget`] into a normalized POSIX path against `current_dir`, `home_dir`,
+/// and `prev_dir`.
+pub fn resolve_smart_cd_path(
+    target: &SmartCdTarget,
+    current_dir: &str,
+    home_dir: Option<&str>,
+    prev_dir: Option<&str>,
+) -> Option<String> {
+    match target {
+        SmartCdTarget::Home => home_dir.filter(|h| !h.is_empty()).map(normalize_posix_path),
+        SmartCdTarget::Previous => prev_dir.filter(|p| !p.is_empty()).map(normalize_posix_path),
+        SmartCdTarget::Path(raw) => {
+            let expanded = if raw == "~" {
+                home_dir?.to_string()
+            } else if let Some(suffix) = raw.strip_prefix("~/") {
+                let home = home_dir?.trim_end_matches('/');
+                format!("{home}/{suffix}")
+            } else if raw.starts_with('~') {
+                // `~otheruser` — we don't know another user's home directory reliably.
+                return None;
+            } else if raw.starts_with('/') {
+                raw.clone()
+            } else {
+                let base = if current_dir.is_empty() {
+                    home_dir.unwrap_or("/")
+                } else {
+                    current_dir
+                };
+                format!("{}/{}", base.trim_end_matches('/'), raw)
+            };
+            Some(normalize_posix_path(&expanded))
+        }
+    }
+}
+
+fn normalize_posix_path(path: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", stack.join("/"))
+    }
+}
+
 /// Thread-safe terminal emulator wrapping `alacritty_terminal::Term`.
 /// All VT parsing runs off the UI thread; UI renderers pull immutable `TerminalSnapshot`s.
 pub struct TerminalEngine {
@@ -238,6 +746,7 @@ pub struct TerminalEngine {
 struct EngineState {
     term: Term<EventProxy>,
     parser: Processor,
+    osc: OscScanner,
     cols: usize,
     rows: usize,
     log_file: Option<File>,
@@ -263,6 +772,7 @@ impl TerminalEngine {
             inner: Mutex::new(EngineState {
                 term,
                 parser: Processor::new(),
+                osc: OscScanner::default(),
                 cols,
                 rows,
                 log_file: None,
@@ -325,7 +835,10 @@ impl TerminalEngine {
             if let Some(ref mut f) = state.log_file {
                 let _ = f.write_all(bytes);
             }
-            let EngineState { term, parser, .. } = &mut *state;
+            let EngineState {
+                term, parser, osc, ..
+            } = &mut *state;
+            osc.feed(bytes);
             parser.advance(term, bytes);
             self.dirty.store(true, Ordering::Release);
         }
@@ -391,6 +904,87 @@ impl TerminalEngine {
             .lock()
             .map(|s| s.term.mode().contains(TermMode::BRACKETED_PASTE))
             .unwrap_or(false)
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|s| s.term.mode().contains(TermMode::ALT_SCREEN))
+            .unwrap_or(false)
+    }
+
+    pub fn take_cwd_update(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|mut s| s.osc.pending_cwd.take())
+    }
+
+    pub fn osc7_seen(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|s| s.osc.osc7_seen)
+            .unwrap_or(false)
+    }
+
+    pub fn osc133_seen(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|s| s.osc.osc133_seen)
+            .unwrap_or(false)
+    }
+
+    pub fn shell_command_running(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|s| s.osc.shell_command_running)
+            .unwrap_or(false)
+    }
+
+    pub fn command_started_at(&self) -> Option<Instant> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|s| s.osc.command_started_at)
+    }
+
+    pub fn osc_progress(&self) -> TerminalProgress {
+        self.inner
+            .lock()
+            .map(|s| s.osc.osc_progress)
+            .unwrap_or_default()
+    }
+
+    pub fn osc_progress_updated_at(&self) -> Option<Instant> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|s| s.osc.osc_progress_updated_at)
+    }
+
+    pub fn clear_osc_progress(&self) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.osc.osc_progress = TerminalProgress::default();
+            state.osc.osc_progress_updated_at = None;
+        }
+    }
+
+    /// Reads the full visible text of the row where the terminal cursor currently sits.
+    pub fn cursor_line_text(&self) -> String {
+        let Ok(state) = self.inner.lock() else {
+            return String::new();
+        };
+        let content = state.term.renderable_content();
+        let line = content.cursor.point.line;
+        let grid = state.term.grid();
+        let mut s = String::with_capacity(state.cols);
+        for c in 0..state.cols {
+            let cell = &grid[line][Column(c)];
+            if !cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                s.push(cell.c);
+            }
+        }
+        s.trim_end().to_string()
     }
 
     /// Searches visible rows for `query` and returns `(row, start_col, end_col)` match spans.
@@ -717,5 +1311,140 @@ mod tests {
         let contents = std::fs::read(&log_file).expect("read session log");
         assert_eq!(contents, b"first chunk\r\nsecond chunk\r\n");
         let _ = std::fs::remove_file(&log_file);
+    }
+
+    #[test]
+    fn osc_scanner_parses_cwd_progress_and_shell_integration_across_chunks() {
+        let engine = TerminalEngine::new(80, 24, 100);
+
+        // Split OSC 7 across two byte chunks with percent-encoding and ST terminator.
+        engine.advance(b"\x1b]7;file://myhost/Users/nexia/My%20");
+        assert_eq!(engine.take_cwd_update(), None);
+        engine.advance(b"Docs/project\x1b\\");
+        assert!(engine.osc7_seen());
+        assert_eq!(
+            engine.take_cwd_update().as_deref(),
+            Some("/Users/nexia/My Docs/project")
+        );
+        assert_eq!(engine.take_cwd_update(), None);
+
+        // OSC 9;4 progress states (normal, indeterminate, paused, error, hidden)
+        engine.advance(b"\x1b]9;4;1;42\x07");
+        assert_eq!(
+            engine.osc_progress(),
+            TerminalProgress {
+                kind: ProgressKind::Normal,
+                percent: 42
+            }
+        );
+        engine.advance(b"\x1b]9;4;3\x07");
+        assert_eq!(engine.osc_progress().kind, ProgressKind::Indeterminate);
+        engine.advance(b"\x1b]9;4;4;75\x1b\\");
+        assert_eq!(
+            engine.osc_progress(),
+            TerminalProgress {
+                kind: ProgressKind::Paused,
+                percent: 75
+            }
+        );
+        engine.advance(b"\x1b]9;4;2\x07");
+        assert_eq!(
+            engine.osc_progress(),
+            TerminalProgress {
+                kind: ProgressKind::Error,
+                percent: 100
+            }
+        );
+
+        // OSC 133;C marks command running and clears stale Error progress
+        engine.advance(b"\x1b]133;C\x07");
+        assert!(engine.osc133_seen());
+        assert!(engine.shell_command_running());
+        assert_eq!(engine.osc_progress().kind, ProgressKind::Hidden);
+
+        // OSC 133;D;0 marks command finished
+        engine.advance(b"\x1b]133;D;0\x07");
+        assert!(!engine.shell_command_running());
+    }
+
+    #[test]
+    fn smart_cd_filter_accepts_simple_cd_and_rejects_compound_commands() {
+        // Accepted standalone forms
+        assert_eq!(parse_smart_cd_command("cd"), Some(SmartCdTarget::Home));
+        assert_eq!(parse_smart_cd_command("  cd ~  "), Some(SmartCdTarget::Home));
+        assert_eq!(parse_smart_cd_command("cd -"), Some(SmartCdTarget::Previous));
+        assert_eq!(
+            parse_smart_cd_command("cd /var/log"),
+            Some(SmartCdTarget::Path("/var/log".into()))
+        );
+        assert_eq!(
+            parse_smart_cd_command("cd \"My Folder/sub dir\""),
+            Some(SmartCdTarget::Path("My Folder/sub dir".into()))
+        );
+        assert_eq!(
+            parse_smart_cd_command("cd My\\ Folder"),
+            Some(SmartCdTarget::Path("My Folder".into()))
+        );
+        assert_eq!(
+            parse_smart_cd_command("cd -P ../build"),
+            Some(SmartCdTarget::Path("../build".into()))
+        );
+        assert_eq!(
+            parse_smart_cd_command("cd -- -weird"),
+            Some(SmartCdTarget::Path("-weird".into()))
+        );
+
+        // Rejected compound / long / scripted commands
+        assert_eq!(parse_smart_cd_command("cd /tmp && make && cd -"), None);
+        assert_eq!(parse_smart_cd_command("cd /var/log; tail -f syslog"), None);
+        assert_eq!(parse_smart_cd_command("cd /tmp || echo fail"), None);
+        assert_eq!(parse_smart_cd_command("(cd build && cmake ..)"), None);
+        assert_eq!(parse_smart_cd_command("cd /tmp &"), None);
+        assert_eq!(parse_smart_cd_command("cd $(mktemp -d)"), None);
+        assert_eq!(parse_smart_cd_command("cd \"$HOME/work\""), None);
+        assert_eq!(parse_smart_cd_command("cd foo*"), None);
+        assert_eq!(parse_smart_cd_command("echo 'cd /etc'"), None);
+        assert_eq!(parse_smart_cd_command("cd a b"), None);
+        assert_eq!(parse_smart_cd_command("cd /tmp | cat"), None);
+
+        // Prompt extraction + resolution
+        assert_eq!(
+            extract_command_from_prompt_line("nexia@arch:~/code$ cd ../docs"),
+            "cd ../docs"
+        );
+        assert_eq!(
+            extract_command_from_prompt_line("~/code ❯ cd /opt/app"),
+            "cd /opt/app"
+        );
+        assert_eq!(
+            resolve_smart_cd_path(
+                &SmartCdTarget::Path("../docs".into()),
+                "/home/nexia/code",
+                Some("/home/nexia"),
+                Some("/tmp")
+            )
+            .as_deref(),
+            Some("/home/nexia/docs")
+        );
+        assert_eq!(
+            resolve_smart_cd_path(
+                &SmartCdTarget::Path("~/src".into()),
+                "/var/log",
+                Some("/home/nexia"),
+                None
+            )
+            .as_deref(),
+            Some("/home/nexia/src")
+        );
+        assert_eq!(
+            resolve_smart_cd_path(
+                &SmartCdTarget::Previous,
+                "/var/log",
+                Some("/home/nexia"),
+                Some("/opt/app")
+            )
+            .as_deref(),
+            Some("/opt/app")
+        );
     }
 }
