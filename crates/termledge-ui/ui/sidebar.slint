@@ -16,6 +16,8 @@ export global SidebarState {
     // 0=host, 1=file transfer, 2=tunnel, 3=snippet. Section rows use the ids
     // "hosts", "file-transfer", "tunnels" and "snippets".
     callback add-clicked(int);
+    // Open the connection editor for a saved host row.
+    callback edit-row(string);
 }
 
 component SectionRow inherits Rectangle {
@@ -52,6 +54,7 @@ component SectionRow inherits Rectangle {
 component ItemRow inherits Rectangle {
     in property <SidebarRow> entry;
     property <bool> modifier-held;
+    property <bool> edit-shown: root.entry.kind == 2 && (touch.has-hover || edit.has-hover);
     height: 26px;
 
     Rectangle {
@@ -77,7 +80,7 @@ component ItemRow inherits Rectangle {
 
     HorizontalLayout {
         padding-left: 14px + root.entry.depth * 16px;
-        padding-right: 14px;
+        padding-right: root.edit-shown ? 36px : 14px;
         spacing: 8px;
         if root.entry.expandable: VerticalLayout {
             alignment: center;
@@ -105,6 +108,7 @@ component ItemRow inherits Rectangle {
             color: Theme.text-3;
             font-size: 11px;
             horizontal-alignment: right;
+            visible: !root.edit-shown;
             horizontal-stretch: root.entry.kind == 3 ? 1 : 0;
         }
         if root.entry.has-switch: VerticalLayout {
@@ -116,6 +120,20 @@ component ItemRow inherits Rectangle {
                     SidebarState.toggle-switch(root.entry.id, on);
                 }
             }
+        }
+    }
+
+    edit := IconButton {
+        x: parent.width - 34px;
+        width: 22px;
+        height: 22px;
+        visible: root.edit-shown;
+        icon: Icons.edit;
+        icon-size: 14px;
+        rest-color: Theme.text-3;
+        label: "Edit host";
+        clicked => {
+            SidebarState.edit-row(root.entry.id);
         }
     }
 }

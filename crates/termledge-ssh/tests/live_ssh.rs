@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use termledge_core::model::ProxyConfig;
+use termledge_core::model::{KnownHostEntry, ProxyConfig};
 use termledge_core::store::Store;
 use termledge_core::transport::{SessionEvent, SessionTransport};
 use termledge_ssh::client::{SshConnectConfig, SshSession};
@@ -80,7 +80,7 @@ async fn live_ssh_tofu_pty_and_os_detect() {
     // Second connection using the same Store: must trust without prompting.
     let (prompt_tx2, mut prompt_rx2) = mpsc::unbounded_channel();
     let (event_tx2, _event_rx2) = mpsc::unbounded_channel();
-    let session2 = SshSession::connect(cfg, store, prompt_tx2, event_tx2)
+    let session2 = SshSession::connect(cfg.clone(), store.clone(), prompt_tx2, event_tx2)
         .await
         .expect("second SSH connect should trust cached host key");
     assert!(
@@ -88,4 +88,39 @@ async fn live_ssh_tofu_pty_and_os_detect() {
         "second connect must not re-prompt for trusted host key"
     );
     session2.close();
+
+    // Third connection after tampering stored fingerprint: must flag changed=true (MITM warning)
+    // and abort connection when rejected.
+    let bogus_fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    {
+        let s = store.lock().unwrap();
+        s.upsert_known_host(&KnownHostEntry {
+            host_port: format!("{host}:{port}"),
+            key_type: "ssh-ed25519".into(),
+            fingerprint: bogus_fp.into(),
+            first_seen_at: 1_700_000_000,
+        })
+        .unwrap();
+    }
+    let (prompt_tx3, mut prompt_rx3) = mpsc::unbounded_channel::<PendingHostKeyPrompt>();
+    let (event_tx3, _event_rx3) = mpsc::unbounded_channel();
+    let mitm_task = tokio::spawn(async move {
+        let p = prompt_rx3
+            .recv()
+            .await
+            .expect("expected MITM changed-key prompt");
+        assert!(p.request.changed, "mismatched host key must set changed=true");
+        assert_eq!(p.request.saved_fingerprint.as_deref(), Some(bogus_fp));
+        p.responder.send(false).unwrap();
+    });
+
+    let rejected = SshSession::connect(cfg, store, prompt_tx3, event_tx3).await;
+    assert!(
+        rejected.is_err(),
+        "rejecting a changed host key must abort the SSH connection"
+    );
+    tokio::time::timeout(Duration::from_secs(5), mitm_task)
+        .await
+        .unwrap()
+        .unwrap();
 }

@@ -8,6 +8,7 @@ anyhow.workspace = true
 chrono.workspace = true
 cosmic-text.workspace = true
 dirs.workspace = true
+rfd.workspace = true
 slint.workspace = true
 termledge-core = { path = "../termledge-core" }
 termledge-ssh = { path = "../termledge-ssh" }

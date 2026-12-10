@@ -243,6 +243,7 @@ pub enum BackgroundFit {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub active_workspace_id: String,
     pub theme_mode: ThemeMode,
@@ -260,7 +261,13 @@ pub struct AppSettings {
     pub bg_image_path: Option<String>,
     pub bg_image_opacity: f32,
     pub bg_image_fit: BackgroundFit,
+    pub restore_tabs: bool,
+    pub confirm_close: bool,
+    pub default_shell: String,
     pub scrollback_lines: u32,
+    pub copy_on_select: bool,
+    pub default_keepalive_secs: u16,
+    pub auto_reconnect: bool,
     pub confirm_multiline_paste: bool,
     pub use_system_titlebar: bool,
 }
@@ -284,7 +291,13 @@ impl Default for AppSettings {
             bg_image_path: None,
             bg_image_opacity: 0.30,
             bg_image_fit: BackgroundFit::Cover,
+            restore_tabs: true,
+            confirm_close: true,
+            default_shell: String::new(),
             scrollback_lines: 10_000,
+            copy_on_select: false,
+            default_keepalive_secs: 30,
+            auto_reconnect: true,
             confirm_multiline_paste: true,
             use_system_titlebar: false,
         }

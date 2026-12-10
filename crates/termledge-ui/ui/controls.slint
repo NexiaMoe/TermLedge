@@ -426,6 +426,7 @@ export component TextField inherits Rectangle {
     in property <image> icon;
     in property <bool> has-icon;
     in property <bool> password;
+    in property <bool> numeric;
     in property <string> font-family;
     in property <bool> enabled: true;
     out property <bool> has-focus: input.has-focus;
@@ -480,7 +481,7 @@ export component TextField inherits Rectangle {
                 vertical-alignment: center;
                 selection-background-color: Theme.accent;
                 selection-foreground-color: Theme.accent-text;
-                input-type: root.password && !root.revealed ? InputType.password : InputType.text;
+                input-type: root.password && !root.revealed ? InputType.password : root.numeric ? InputType.number : InputType.text;
                 accessible-label: root.label;
                 accessible-placeholder-text: root.placeholder;
                 edited => {

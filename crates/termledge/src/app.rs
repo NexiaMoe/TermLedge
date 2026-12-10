@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use termledge_core::model::{
     AppSettings, BackgroundFit, CursorStyle, EnvTag, Host, LayoutMode, Protocol, ProxyConfig,
-    SerialConfig, ThemeMode, ToolPanelPlacement, WindowTint, WorkspaceProfile,
+    SerialConfig, SerialFlowControl, SerialParity, ThemeMode, ToolPanelPlacement, WindowTint,
+    WorkspaceProfile,
 };
-use termledge_core::ssh_config::import_ssh_config;
+use termledge_core::ssh_config::{export_ssh_config, import_ssh_config};
 use termledge_core::store::Store;
 use termledge_core::terminal::TerminalEngine;
 use termledge_core::theme::{TerminalTheme, builtin_themes, theme_by_id};
@@ -20,7 +21,6 @@ use termledge_core::transport::{
 };
 use termledge_core::workspace::{DividerId, DividerRect, PaneId, SplitTree};
 use termledge_ssh::client::{SshConnectConfig, SshSession};
-use termledge_ssh::dialer::parse_user_host_port;
 use termledge_ssh::known_hosts::{HostKeyVerificationRequest, PendingHostKeyPrompt};
 use termledge_ssh::reconnect::ReconnectBackoff;
 use termledge_ui::{
@@ -244,11 +244,13 @@ impl AppController {
             }
         });
 
+        let default_shell = self.settings.default_shell.trim();
+        let effective_shell = shell.or((!default_shell.is_empty()).then_some(default_shell));
         let (transport, conn_state, last_error): (
             Option<Arc<dyn SessionTransport>>,
             PaneConnState,
             Option<String>,
-        ) = match LocalPtySession::spawn(100, 30, shell, tx) {
+        ) = match LocalPtySession::spawn(100, 30, effective_shell, tx) {
             Ok(pty) => (Some(Arc::new(pty)), PaneConnState::Connected, None),
             Err(e) => {
                 engine.advance(format!("Failed to start local shell: {e}\r\n").as_bytes());
@@ -588,6 +590,7 @@ impl AppController {
             }
             Protocol::Ssh => {
                 let icon = host.effective_icon_id().to_string();
+                let resolved_proxy = self.resolve_proxy(&host.proxy);
                 let cfg = SshConnectConfig {
                     host_label: host.name.clone(),
                     hostname: host.hostname.clone(),
@@ -596,7 +599,7 @@ impl AppController {
                     password: None,
                     identity_file: host.identity_file.clone(),
                     key_passphrase: None,
-                    proxy: host.proxy.clone(),
+                    proxy: resolved_proxy,
                     keepalive_secs: host.keepalive_secs,
                     cols: 100,
                     rows: 30,
@@ -641,7 +644,7 @@ impl AppController {
                     SessionEvent::Disconnected(err) => {
                         if let Some(pane) = self.panes.get_mut(&pane_id) {
                             pane.transport = None;
-                            if pane.ssh_config.is_some() {
+                            if pane.ssh_config.is_some() && self.settings.auto_reconnect {
                                 let (attempt, delay) = pane.reconnect_backoff.next_delay();
                                 pane.conn_state = PaneConnState::Reconnecting;
                                 pane.reconnect_attempt = attempt;
@@ -1223,7 +1226,14 @@ impl AppController {
             BackgroundFit::Contain => 1,
             BackgroundFit::Center => 2,
         });
+        s.set_restore_tabs(self.settings.restore_tabs);
+        s.set_confirm_close(self.settings.confirm_close);
+        s.set_default_shell(self.settings.default_shell.clone().into());
         s.set_scrollback_lines(self.settings.scrollback_lines as i32);
+        s.set_copy_on_select(self.settings.copy_on_select);
+        s.set_keepalive_seconds(i32::from(self.settings.default_keepalive_secs));
+        s.set_auto_reconnect(self.settings.auto_reconnect);
+        self.apply_bg_image_to_ui(app);
 
         let is_dark = self.effective_is_dark();
         let active_id = if is_dark {
@@ -1279,10 +1289,11 @@ impl AppController {
 
         let actions = [
             ("act:new-local", "New local terminal", "Open local shell tab", "Action", "⌘T", icons.get_local_terminal()),
-            ("act:quick-connect", "Quick connect", "Connect via SSH, Serial, or Local", "Action", "", icons.get_plus()),
+            ("act:quick-connect", "New connection", "Connect via SSH, Serial, or Local", "Action", "", icons.get_plus()),
             ("act:split-right", "Split right", "Split active pane vertically", "Action", "⌘D", icons.get_split_right()),
             ("act:split-down", "Split down", "Split active pane horizontally", "Action", "⇧⌘D", icons.get_split_down()),
             ("act:toggle-layout", "Toggle Flush / Islands layout", "Switch workspace layout style", "Action", "", icons.get_layout_mode()),
+            ("act:export-ssh", "Export hosts to OpenSSH config", "Save active workspace SSH hosts", "Action", "", icons.get_external_link()),
             ("act:settings", "Open Settings", "Appearance, Terminal, Hosts", "Settings", "⌘,", icons.get_settings()),
         ];
 
@@ -1420,95 +1431,402 @@ impl AppController {
         self.ui_dirty = true;
     }
 
-    pub fn submit_quick_connect(&mut self, app: &AppWindow) {
-        let ov = app.global::<Overlays>();
-        let proto = ov.get_qc_protocol();
-        match proto {
-            2 => {
-                let shell_str = ov.get_qc_shell().to_string();
-                let shell_opt = (!shell_str.trim().is_empty()).then_some(shell_str.as_str());
-                self.open_local_tab(shell_opt, None);
-                app.global::<Shell>().set_overlay(0);
-            }
-            1 => {
-                let port = ov.get_qc_serial_port().to_string();
-                if port.trim().is_empty() {
-                    ov.set_qc_error("Enter a serial port device path".into());
-                    return;
+    pub fn resolve_proxy(&self, proxy: &ProxyConfig) -> ProxyConfig {
+        match proxy {
+            ProxyConfig::JumpHost { target } => {
+                if let Some(jump) = self
+                    .hosts
+                    .iter()
+                    .find(|h| h.protocol == Protocol::Ssh && h.name == *target)
+                {
+                    ProxyConfig::JumpHost {
+                        target: format!("{}@{}:{}", jump.username, jump.hostname, jump.port),
+                    }
+                } else {
+                    proxy.clone()
                 }
-                let cfg = SerialConfig {
-                    port_name: port.trim().to_string(),
-                    baud_rate: ov.get_qc_baud().max(300) as u32,
-                    ..Default::default()
-                };
-                self.open_serial_tab(cfg, None);
-                ov.set_qc_error(String::new().into());
-                app.global::<Shell>().set_overlay(0);
             }
-            _ => {
-                let raw = ov.get_qc_target().to_string();
-                if raw.trim().is_empty() {
-                    ov.set_qc_error("Enter host as user@hostname:port".into());
-                    return;
-                }
-                let default_user = std::env::var("USER").unwrap_or_else(|_| "root".into());
-                let (user, host, port) = parse_user_host_port(&raw, &default_user);
-                let pw = ov.get_qc_password().to_string();
-                let ident = ov.get_qc_identity().to_string();
-                let save = ov.get_qc_save();
+            _ => proxy.clone(),
+        }
+    }
 
-                let mut saved_host_id = None;
-                if save {
-                    let now = chrono::Utc::now().timestamp();
-                    let new_host = Host {
-                        id: uuid::Uuid::new_v4().to_string(),
+    pub fn apply_bg_image_to_ui(&self, app: &AppWindow) {
+        let ws = app.global::<Workspace>();
+        let s = app.global::<Settings>();
+        ws.set_bg_image_opacity(self.settings.bg_image_opacity);
+        ws.set_bg_image_fit(match self.settings.bg_image_fit {
+            BackgroundFit::Cover => 0,
+            BackgroundFit::Contain => 1,
+            BackgroundFit::Center => 2,
+        });
+        if let Some(ref p) = self.settings.bg_image_path {
+            let path = PathBuf::from(p);
+            if let Ok(img) = Image::load_from_path(&path) {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.clone());
+                ws.set_bg_image(img);
+                ws.set_has_bg_image(true);
+                s.set_bg_image_name(name.into());
+                return;
+            }
+        }
+        ws.set_bg_image(Image::default());
+        ws.set_has_bg_image(false);
+        s.set_bg_image_name(String::new().into());
+    }
+
+    pub fn choose_bg_image(&mut self, app: &AppWindow) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+            .pick_file();
+        if let Some(path) = picked {
+            self.settings.bg_image_path = Some(path.to_string_lossy().into_owned());
+            self.save_settings();
+            self.apply_bg_image_to_ui(app);
+            for p in self.panes.values_mut() {
+                p.surface.invalidate();
+                p.engine.mark_dirty();
+            }
+            self.ui_dirty = true;
+        }
+    }
+
+    pub fn remove_bg_image(&mut self, app: &AppWindow) {
+        self.settings.bg_image_path = None;
+        self.save_settings();
+        self.apply_bg_image_to_ui(app);
+        for p in self.panes.values_mut() {
+            p.surface.invalidate();
+            p.engine.mark_dirty();
+        }
+        self.ui_dirty = true;
+    }
+
+    pub fn choose_identity_file(&self, app: &AppWindow) {
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(home) = dirs::home_dir() {
+            let ssh_dir = home.join(".ssh");
+            if ssh_dir.exists() {
+                dialog = dialog.set_directory(ssh_dir);
+            }
+        }
+        if let Some(path) = dialog.pick_file() {
+            app.global::<Overlays>()
+                .set_qc_identity(path.to_string_lossy().into_owned().into());
+        }
+    }
+
+    pub fn export_hosts_ssh_config(&self) {
+        let content = export_ssh_config(&self.hosts);
+        let mut dialog = rfd::FileDialog::new().set_file_name("ssh_config");
+        if let Some(home) = dirs::home_dir() {
+            dialog = dialog.set_directory(home);
+        }
+        if let Some(path) = dialog.save_file() {
+            let _ = std::fs::write(path, content);
+        }
+    }
+
+    fn build_host_from_modal(&self, app: &AppWindow) -> Result<(Host, Option<String>), String> {
+        let ov = app.global::<Overlays>();
+        let proto_i = ov.get_qc_protocol();
+        let editing_id = ov.get_qc_editing_host_id().to_string();
+        let existing = if !editing_id.is_empty() {
+            self.hosts.iter().find(|h| h.id == editing_id)
+        } else {
+            None
+        };
+
+        let now = chrono::Utc::now().timestamp();
+        let id = if !editing_id.is_empty() {
+            editing_id
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
+        let raw_name = ov.get_qc_name().trim().to_string();
+        let raw_folder = ov.get_qc_folder().trim().to_string();
+        let folder = (!raw_folder.is_empty()).then_some(raw_folder);
+        let env_tag = match ov.get_qc_env_tag() {
+            1 => EnvTag::Prod,
+            2 => EnvTag::Staging,
+            3 => EnvTag::Dev,
+            _ => EnvTag::None,
+        };
+
+        match proto_i {
+            1 => {
+                let port_name = ov.get_qc_serial_port().trim().to_string();
+                if port_name.is_empty() {
+                    return Err("Enter a serial port device path".to_string());
+                }
+                let data_bits = ov.get_qc_serial_data_bits().clamp(5, 8) as u8;
+                let stop_bits = if ov.get_qc_serial_stop_bits() == 2 { 2 } else { 1 };
+                let parity = match ov.get_qc_serial_parity() {
+                    1 => SerialParity::Odd,
+                    2 => SerialParity::Even,
+                    _ => SerialParity::None,
+                };
+                let flow_control = match ov.get_qc_serial_flow() {
+                    1 => SerialFlowControl::Software,
+                    2 => SerialFlowControl::Hardware,
+                    _ => SerialFlowControl::None,
+                };
+                let serial = SerialConfig {
+                    port_name: port_name.clone(),
+                    baud_rate: ov.get_qc_baud().max(300) as u32,
+                    data_bits,
+                    stop_bits,
+                    parity,
+                    flow_control,
+                };
+                let name = if raw_name.is_empty() {
+                    port_name
+                } else {
+                    raw_name
+                };
+                Ok((
+                    Host {
+                        id,
                         workspace_id: self.settings.active_workspace_id.clone(),
-                        folder: None,
-                        name: host.clone(),
-                        protocol: Protocol::Ssh,
-                        hostname: host.clone(),
-                        port,
-                        username: user.clone(),
-                        identity_file: (!ident.trim().is_empty()).then_some(ident.clone()),
+                        folder,
+                        name,
+                        protocol: Protocol::Serial,
+                        hostname: String::new(),
+                        port: 0,
+                        username: String::new(),
+                        identity_file: None,
                         proxy: ProxyConfig::None,
-                        keepalive_secs: 30,
-                        serial: None,
-                        env_tag: EnvTag::None,
+                        keepalive_secs: 0,
+                        serial: Some(serial),
+                        env_tag,
                         os_id: None,
                         os_pretty_name: None,
-                        icon_override: None,
+                        icon_override: existing.and_then(|h| h.icon_override.clone()),
                         last_remote_dir: None,
                         last_local_dir: None,
-                        created_at: now,
+                        created_at: existing.map(|h| h.created_at).unwrap_or(now),
                         updated_at: now,
-                    };
-                    if let Ok(store) = self.store.lock()
-                        && store.upsert_host(&new_host).is_ok()
-                    {
-                        saved_host_id = Some(new_host.id.clone());
-                        self.hosts.push(new_host);
-                    }
+                    },
+                    None,
+                ))
+            }
+            _ => {
+                let hostname = ov.get_qc_host().trim().to_string();
+                if hostname.is_empty() {
+                    return Err("Host is required".to_string());
                 }
-
-                let cfg = SshConnectConfig {
-                    host_label: host.clone(),
-                    hostname: host,
-                    port,
-                    username: user,
-                    password: (!pw.is_empty()).then_some(pw),
-                    identity_file: (!ident.trim().is_empty()).then_some(ident),
-                    key_passphrase: None,
-                    proxy: ProxyConfig::None,
-                    keepalive_secs: 30,
-                    cols: 100,
-                    rows: 30,
+                let port_s = ov.get_qc_port().trim().to_string();
+                let port = if port_s.is_empty() {
+                    22
+                } else {
+                    port_s
+                        .parse::<u16>()
+                        .map_err(|_| "Port must be a number between 1 and 65535".to_string())?
                 };
-                self.open_ssh_pane(saved_host_id, cfg, "server".into(), EnvTag::None, None);
+                if port == 0 {
+                    return Err("Port must be between 1 and 65535".to_string());
+                }
+                let raw_user = ov.get_qc_user().trim().to_string();
+                let username = if raw_user.is_empty() {
+                    std::env::var("USER").unwrap_or_else(|_| "root".to_string())
+                } else {
+                    raw_user
+                };
+                let ka_s = ov.get_qc_keepalive().trim().to_string();
+                let keepalive_secs = if ka_s.is_empty() {
+                    self.settings.default_keepalive_secs
+                } else {
+                    ka_s.parse::<u16>()
+                        .map_err(|_| "Keep-alive must be a whole number of seconds".to_string())?
+                };
+                let ident_s = ov.get_qc_identity().trim().to_string();
+                let identity_file = (!ident_s.is_empty()).then_some(ident_s);
+                let pw_s = ov.get_qc_password().to_string();
+                let password = (!pw_s.is_empty()).then_some(pw_s);
+
+                let proxy = match ov.get_qc_proxy_mode() {
+                    1 => {
+                        let target = ov.get_qc_jump_host().trim().to_string();
+                        if target.is_empty() {
+                            return Err("Jump host is required when Jump Host is selected".into());
+                        }
+                        ProxyConfig::JumpHost { target }
+                    }
+                    2 | 3 => {
+                        let phost = ov.get_qc_proxy_host().trim().to_string();
+                        if phost.is_empty() {
+                            return Err("Proxy host is required".into());
+                        }
+                        let pport_s = ov.get_qc_proxy_port().trim().to_string();
+                        let default_pport = if ov.get_qc_proxy_mode() == 2 { 8080 } else { 1080 };
+                        let pport = if pport_s.is_empty() {
+                            default_pport
+                        } else {
+                            pport_s
+                                .parse::<u16>()
+                                .map_err(|_| "Proxy port must be a valid port number".to_string())?
+                        };
+                        let puser = {
+                            let s = ov.get_qc_proxy_user().trim().to_string();
+                            (!s.is_empty()).then_some(s)
+                        };
+                        let ppass = {
+                            let s = ov.get_qc_proxy_pass().to_string();
+                            (!s.is_empty()).then_some(s)
+                        };
+                        if ov.get_qc_proxy_mode() == 2 {
+                            ProxyConfig::Http {
+                                host: phost,
+                                port: pport,
+                                username: puser,
+                                password: ppass,
+                            }
+                        } else {
+                            ProxyConfig::Socks5 {
+                                host: phost,
+                                port: pport,
+                                username: puser,
+                                password: ppass,
+                            }
+                        }
+                    }
+                    _ => ProxyConfig::None,
+                };
+
+                let name = if raw_name.is_empty() {
+                    hostname.clone()
+                } else {
+                    raw_name
+                };
+
+                Ok((
+                    Host {
+                        id,
+                        workspace_id: self.settings.active_workspace_id.clone(),
+                        folder,
+                        name,
+                        protocol: Protocol::Ssh,
+                        hostname,
+                        port,
+                        username,
+                        identity_file,
+                        proxy,
+                        keepalive_secs,
+                        serial: None,
+                        env_tag,
+                        os_id: existing.and_then(|h| h.os_id.clone()),
+                        os_pretty_name: existing.and_then(|h| h.os_pretty_name.clone()),
+                        icon_override: existing.and_then(|h| h.icon_override.clone()),
+                        last_remote_dir: existing.and_then(|h| h.last_remote_dir.clone()),
+                        last_local_dir: existing.and_then(|h| h.last_local_dir.clone()),
+                        created_at: existing.map(|h| h.created_at).unwrap_or(now),
+                        updated_at: now,
+                    },
+                    password,
+                ))
+            }
+        }
+    }
+
+    fn persist_host(&mut self, host: Host) {
+        if let Ok(store) = self.store.lock() {
+            let _ = store.upsert_host(&host);
+        }
+        if let Some(existing) = self.hosts.iter_mut().find(|h| h.id == host.id) {
+            *existing = host;
+        } else {
+            self.hosts.push(host);
+        }
+    }
+
+    pub fn save_host_from_modal(&mut self, app: &AppWindow) {
+        let ov = app.global::<Overlays>();
+        if ov.get_qc_protocol() == 2 {
+            app.global::<Shell>().set_overlay(0);
+            return;
+        }
+        match self.build_host_from_modal(app) {
+            Ok((host, _)) => {
+                self.persist_host(host);
                 ov.set_qc_error(String::new().into());
                 ov.set_qc_password(String::new().into());
                 app.global::<Shell>().set_overlay(0);
+                self.ui_dirty = true;
+            }
+            Err(err) => ov.set_qc_error(err.into()),
+        }
+    }
+
+    pub fn delete_host_from_modal(&mut self, app: &AppWindow, host_id: &str) {
+        if let Ok(store) = self.store.lock() {
+            let _ = store.delete_host(host_id);
+        }
+        self.hosts.retain(|h| h.id != host_id);
+        app.global::<Shell>().set_overlay(0);
+        self.ui_dirty = true;
+    }
+
+    pub fn submit_quick_connect(&mut self, app: &AppWindow) {
+        let ov = app.global::<Overlays>();
+        if ov.get_qc_protocol() == 2 {
+            let shell_str = ov.get_qc_shell().to_string();
+            let shell_opt = (!shell_str.trim().is_empty()).then_some(shell_str.as_str());
+            self.open_local_tab(shell_opt, None);
+            app.global::<Shell>().set_overlay(0);
+            self.ui_dirty = true;
+            return;
+        }
+
+        let (host, password) = match self.build_host_from_modal(app) {
+            Ok(pair) => pair,
+            Err(err) => {
+                ov.set_qc_error(err.into());
+                return;
+            }
+        };
+
+        let is_editing = !ov.get_qc_editing_host_id().is_empty();
+        let should_save = ov.get_qc_save() || is_editing;
+        let saved_id = if should_save {
+            let id = host.id.clone();
+            self.persist_host(host.clone());
+            Some(id)
+        } else {
+            None
+        };
+
+        match host.protocol {
+            Protocol::Serial => {
+                self.open_serial_tab(host.serial.unwrap_or_default(), None);
+            }
+            Protocol::Ssh => {
+                let icon = host.effective_icon_id().to_string();
+                let resolved_proxy = self.resolve_proxy(&host.proxy);
+                let cfg = SshConnectConfig {
+                    host_label: host.name.clone(),
+                    hostname: host.hostname.clone(),
+                    port: host.port,
+                    username: host.username.clone(),
+                    password,
+                    identity_file: host.identity_file.clone(),
+                    key_passphrase: None,
+                    proxy: resolved_proxy,
+                    keepalive_secs: host.keepalive_secs,
+                    cols: 100,
+                    rows: 30,
+                };
+                self.open_ssh_pane(saved_id, cfg, icon, host.env_tag, None);
+            }
+            Protocol::Local => {
+                self.open_local_tab(None, None);
             }
         }
+
+        ov.set_qc_error(String::new().into());
+        ov.set_qc_password(String::new().into());
+        app.global::<Shell>().set_overlay(0);
         self.ui_dirty = true;
     }
 
@@ -1516,7 +1834,129 @@ impl AppController {
         let ov = app.global::<Overlays>();
         let ports: Vec<SharedString> = list_serial_ports().into_iter().map(Into::into).collect();
         ov.set_qc_serial_ports(ModelRc::new(VecModel::from(ports)));
+        ov.set_qc_editing_host_id(String::new().into());
+        ov.set_qc_protocol(0);
+        ov.set_qc_name(String::new().into());
+        ov.set_qc_folder(String::new().into());
+        ov.set_qc_env_tag(0);
+        ov.set_qc_host(String::new().into());
+        ov.set_qc_port("22".into());
+        ov.set_qc_user(std::env::var("USER").unwrap_or_default().into());
+        ov.set_qc_keepalive(self.settings.default_keepalive_secs.to_string().into());
+        ov.set_qc_password(String::new().into());
+        ov.set_qc_identity(String::new().into());
+        ov.set_qc_proxy_mode(0);
+        ov.set_qc_jump_host(String::new().into());
+        ov.set_qc_proxy_host(String::new().into());
+        ov.set_qc_proxy_port("1080".into());
+        ov.set_qc_proxy_user(String::new().into());
+        ov.set_qc_proxy_pass(String::new().into());
+        ov.set_qc_serial_port(String::new().into());
+        ov.set_qc_baud(115200);
+        ov.set_qc_serial_data_bits(8);
+        ov.set_qc_serial_stop_bits(1);
+        ov.set_qc_serial_parity(0);
+        ov.set_qc_serial_flow(0);
+        ov.set_qc_save(true);
         ov.set_qc_error(String::new().into());
+    }
+
+    pub fn prepare_edit_host(&self, app: &AppWindow, host_id: &str) -> bool {
+        let Some(host) = self.hosts.iter().find(|h| h.id == host_id) else {
+            return false;
+        };
+        let ov = app.global::<Overlays>();
+        let ports: Vec<SharedString> = list_serial_ports().into_iter().map(Into::into).collect();
+        ov.set_qc_serial_ports(ModelRc::new(VecModel::from(ports)));
+        ov.set_qc_editing_host_id(host.id.clone().into());
+        ov.set_qc_protocol(match host.protocol {
+            Protocol::Ssh => 0,
+            Protocol::Serial => 1,
+            Protocol::Local => 2,
+        });
+        ov.set_qc_name(host.name.clone().into());
+        ov.set_qc_folder(host.folder.clone().unwrap_or_default().into());
+        ov.set_qc_env_tag(match host.env_tag {
+            EnvTag::Prod => 1,
+            EnvTag::Staging => 2,
+            EnvTag::Dev => 3,
+            _ => 0,
+        });
+        ov.set_qc_host(host.hostname.clone().into());
+        ov.set_qc_port(if host.port == 0 {
+            "22".into()
+        } else {
+            host.port.to_string().into()
+        });
+        ov.set_qc_user(host.username.clone().into());
+        ov.set_qc_keepalive(host.keepalive_secs.to_string().into());
+        ov.set_qc_password(String::new().into());
+        ov.set_qc_identity(host.identity_file.clone().unwrap_or_default().into());
+
+        match &host.proxy {
+            ProxyConfig::None => {
+                ov.set_qc_proxy_mode(0);
+                ov.set_qc_jump_host(String::new().into());
+                ov.set_qc_proxy_host(String::new().into());
+                ov.set_qc_proxy_port("1080".into());
+                ov.set_qc_proxy_user(String::new().into());
+                ov.set_qc_proxy_pass(String::new().into());
+            }
+            ProxyConfig::JumpHost { target } => {
+                ov.set_qc_proxy_mode(1);
+                ov.set_qc_jump_host(target.clone().into());
+                ov.set_qc_proxy_host(String::new().into());
+                ov.set_qc_proxy_port("1080".into());
+                ov.set_qc_proxy_user(String::new().into());
+                ov.set_qc_proxy_pass(String::new().into());
+            }
+            ProxyConfig::Http {
+                host: ph,
+                port: pp,
+                username: pu,
+                password: pw,
+            } => {
+                ov.set_qc_proxy_mode(2);
+                ov.set_qc_jump_host(String::new().into());
+                ov.set_qc_proxy_host(ph.clone().into());
+                ov.set_qc_proxy_port(pp.to_string().into());
+                ov.set_qc_proxy_user(pu.clone().unwrap_or_default().into());
+                ov.set_qc_proxy_pass(pw.clone().unwrap_or_default().into());
+            }
+            ProxyConfig::Socks5 {
+                host: ph,
+                port: pp,
+                username: pu,
+                password: pw,
+            } => {
+                ov.set_qc_proxy_mode(3);
+                ov.set_qc_jump_host(String::new().into());
+                ov.set_qc_proxy_host(ph.clone().into());
+                ov.set_qc_proxy_port(pp.to_string().into());
+                ov.set_qc_proxy_user(pu.clone().unwrap_or_default().into());
+                ov.set_qc_proxy_pass(pw.clone().unwrap_or_default().into());
+            }
+        }
+
+        if let Some(ref sc) = host.serial {
+            ov.set_qc_serial_port(sc.port_name.clone().into());
+            ov.set_qc_baud(sc.baud_rate as i32);
+            ov.set_qc_serial_data_bits(i32::from(sc.data_bits));
+            ov.set_qc_serial_stop_bits(i32::from(sc.stop_bits));
+            ov.set_qc_serial_parity(match sc.parity {
+                SerialParity::None => 0,
+                SerialParity::Odd => 1,
+                SerialParity::Even => 2,
+            });
+            ov.set_qc_serial_flow(match sc.flow_control {
+                SerialFlowControl::None => 0,
+                SerialFlowControl::Software => 1,
+                SerialFlowControl::Hardware => 2,
+            });
+        }
+        ov.set_qc_save(true);
+        ov.set_qc_error(String::new().into());
+        true
     }
 }
 

@@ -1,13 +1,11 @@
-mod app;
-mod keymap;
-mod renderer;
-
-use app::{AppController, color_to_hex, int_to_tint, parse_hex_color, tint_to_int};
 use slint::{ComponentHandle, ModelRc, Timer, TimerMode};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use termledge::app::{
+    self, AppController, color_to_hex, int_to_tint, parse_hex_color, tint_to_int,
+};
 use termledge_core::model::{
     BackgroundFit, CursorStyle, LayoutMode, ThemeMode, ToolPanelPlacement, WindowTint,
     WorkspaceProfile,
@@ -558,6 +556,17 @@ fn wire_sidebar(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
             a.global::<Shell>().set_overlay(2);
         }
     });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    sb.on_edit_row(move |id| {
+        if let Some(a) = w.upgrade()
+            && let Some(host_id) = id.as_str().strip_prefix("host:")
+            && c.borrow().prepare_edit_host(&a, host_id)
+        {
+            a.global::<Shell>().set_overlay(2);
+        }
+    });
 }
 
 fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
@@ -699,16 +708,42 @@ fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
         st.save_settings();
     });
 
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    s.on_choose_bg_image(move || {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.choose_bg_image(&a);
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    s.on_remove_bg_image(move || {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.remove_bg_image(&a);
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
     let c = ctrl.clone();
     s.on_set_bg_image_opacity(move |pct| {
         let mut st = c.borrow_mut();
         st.settings.bg_image_opacity = (pct.clamp(0, 100) as f32) / 100.0;
         st.save_settings();
+        if let Some(a) = w.upgrade() {
+            a.global::<Workspace>()
+                .set_bg_image_opacity(st.settings.bg_image_opacity);
+        }
         for p in st.panes.values() {
             p.engine.mark_dirty();
         }
     });
 
+    let w = app.as_weak();
     let c = ctrl.clone();
     s.on_set_bg_image_fit(move |fit| {
         let mut st = c.borrow_mut();
@@ -717,6 +752,58 @@ fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
             2 => BackgroundFit::Center,
             _ => BackgroundFit::Cover,
         };
+        st.save_settings();
+        if let Some(a) = w.upgrade() {
+            a.global::<Workspace>().set_bg_image_fit(fit);
+        }
+    });
+
+    let c = ctrl.clone();
+    s.on_set_restore_tabs(move |on| {
+        let mut st = c.borrow_mut();
+        st.settings.restore_tabs = on;
+        st.save_settings();
+    });
+
+    let c = ctrl.clone();
+    s.on_set_confirm_close(move |on| {
+        let mut st = c.borrow_mut();
+        st.settings.confirm_close = on;
+        st.save_settings();
+    });
+
+    let c = ctrl.clone();
+    s.on_set_default_shell(move |shell| {
+        let mut st = c.borrow_mut();
+        st.settings.default_shell = shell.to_string();
+        st.save_settings();
+    });
+
+    let c = ctrl.clone();
+    s.on_set_scrollback_lines(move |lines| {
+        let mut st = c.borrow_mut();
+        st.settings.scrollback_lines = lines.clamp(1_000, 100_000) as u32;
+        st.save_settings();
+    });
+
+    let c = ctrl.clone();
+    s.on_set_copy_on_select(move |on| {
+        let mut st = c.borrow_mut();
+        st.settings.copy_on_select = on;
+        st.save_settings();
+    });
+
+    let c = ctrl.clone();
+    s.on_set_keepalive_seconds(move |secs| {
+        let mut st = c.borrow_mut();
+        st.settings.default_keepalive_secs = secs.clamp(0, 300) as u16;
+        st.save_settings();
+    });
+
+    let c = ctrl.clone();
+    s.on_set_auto_reconnect(move |on| {
+        let mut st = c.borrow_mut();
+        st.settings.auto_reconnect = on;
         st.save_settings();
     });
 
@@ -800,6 +887,9 @@ fn wire_overlays(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                         st.sync_settings_ui(&a);
                         a.global::<Shell>().set_overlay(3);
                     }
+                    "act:export-ssh" => {
+                        st.export_hosts_ssh_config();
+                    }
                     _ => {}
                 }
             }
@@ -814,6 +904,34 @@ fn wire_overlays(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
             let mut st = c.borrow_mut();
             st.submit_quick_connect(&a);
             st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ov.on_qc_save_host(move || {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.save_host_from_modal(&a);
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ov.on_qc_delete_host(move |host_id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.delete_host_from_modal(&a, host_id.as_str());
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ov.on_qc_choose_identity(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow().choose_identity_file(&a);
         }
     });
 

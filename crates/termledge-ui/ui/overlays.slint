@@ -1,4 +1,4 @@
-import { ListView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { PaletteItem } from "types.slint";
@@ -14,20 +14,50 @@ export global Overlays {
     callback palette-query-changed(string);
     callback palette-activated(string);
 
-    // Quick connect. The host reads these fields when `quick-connect` fires.
+    // Connection editor. The host reads these fields when `quick-connect` or
+    // `qc-save-host` fires, and fills them before showing overlay 2 for an edit.
+    // Empty id: new connection. Otherwise the saved host being edited.
+    in-out property <string> qc-editing-host-id;
     // 0=SSH, 1=Serial, 2=Local
     in-out property <int> qc-protocol;
-    in-out property <string> qc-target;
+    in-out property <string> qc-name;
+    in-out property <string> qc-folder;
+    // 0=None, 1=Prod, 2=Staging, 3=Dev
+    in-out property <int> qc-env-tag: 0;
+    in-out property <string> qc-host;
+    in-out property <string> qc-port: "22";
+    in-out property <string> qc-user;
+    // Seconds between keep-alive packets.
+    in-out property <string> qc-keepalive: "30";
     in-out property <string> qc-password;
     in-out property <string> qc-identity;
+    // 0=None, 1=Jump host, 2=HTTP, 3=SOCKS5
+    in-out property <int> qc-proxy-mode: 0;
+    in-out property <string> qc-jump-host;
+    in-out property <string> qc-proxy-host;
+    in-out property <string> qc-proxy-port: "1080";
+    in-out property <string> qc-proxy-user;
+    in-out property <string> qc-proxy-pass;
     in-out property <string> qc-serial-port;
     in property <[string]> qc-serial-ports;
     in-out property <int> qc-baud: 115200;
+    // 5, 6, 7 or 8
+    in-out property <int> qc-serial-data-bits: 8;
+    // 1 or 2
+    in-out property <int> qc-serial-stop-bits: 1;
+    // 0=None, 1=Odd, 2=Even
+    in-out property <int> qc-serial-parity: 0;
+    // 0=None, 1=Software, 2=Hardware
+    in-out property <int> qc-serial-flow: 0;
     in-out property <string> qc-shell;
     in-out property <bool> qc-save;
     in property <bool> qc-connecting;
     in property <string> qc-error;
+    // Saves first when `qc-save` is set or a host is being edited, then connects.
     callback quick-connect();
+    // Saves without opening a tab, then closes the modal.
+    callback qc-save-host();
+    callback qc-delete-host(string);
     callback qc-choose-identity();
 
     // Workspace settings. The host fills these before showing overlay 5.
@@ -250,25 +280,426 @@ component ModalHeader inherits Rectangle {
     }
 }
 
-export component QuickConnectModal inherits Card {
-    property <[int]> baud-rates: [9600, 19200, 38400, 57600, 115200];
-
-    width: 460px;
-    height: content.preferred-height;
-
-    init => {
-        target.focus-input();
+component LabeledField inherits VerticalLayout {
+    in property <string> label;
+    spacing: 4px;
+    FieldLabel {
+        text: root.label;
     }
 
-    content := VerticalLayout {
-        ModalHeader {
-            title: "Quick connect";
-            close-label: "Close quick connect";
+    @children
+}
+
+// Two of these in a row share the width equally, whatever their content.
+component HalfField inherits LabeledField {
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+}
+
+component SectionDivider inherits Rectangle {
+    height: 9px;
+    Rectangle {
+        height: 1px;
+        background: Theme.hairline;
+    }
+}
+
+component SshFields inherits VerticalLayout {
+    spacing: 12px;
+
+    init => {
+        host.focus-input();
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        LabeledField {
+            horizontal-stretch: 1;
+            label: "Host";
+            host := TextField {
+                text <=> Overlays.qc-host;
+                label: "Host";
+                placeholder: "10.0.4.12 or server.example.com";
+                font-family: Settings.font-family;
+                accepted => {
+                    Overlays.quick-connect();
+                }
+            }
         }
 
-        VerticalLayout {
+        LabeledField {
+            width: 84px;
+            label: "Port";
+            TextField {
+                text <=> Overlays.qc-port;
+                label: "Port";
+                placeholder: "22";
+                numeric: true;
+                font-family: Settings.font-family;
+                accepted => {
+                    Overlays.quick-connect();
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        LabeledField {
+            horizontal-stretch: 1;
+            label: "Username";
+            TextField {
+                text <=> Overlays.qc-user;
+                label: "Username";
+                placeholder: "root";
+                font-family: Settings.font-family;
+                accepted => {
+                    Overlays.quick-connect();
+                }
+            }
+        }
+
+        LabeledField {
+            width: 92px;
+            label: "Keep-alive (s)";
+            TextField {
+                text <=> Overlays.qc-keepalive;
+                label: "Keep-alive interval in seconds";
+                placeholder: "30";
+                numeric: true;
+                font-family: Settings.font-family;
+                accepted => {
+                    Overlays.quick-connect();
+                }
+            }
+        }
+    }
+
+    LabeledField {
+        label: "Password";
+        TextField {
+            text <=> Overlays.qc-password;
+            label: "Password";
+            placeholder: "Leave empty to use a key or agent";
+            password: true;
+            accepted => {
+                Overlays.quick-connect();
+            }
+        }
+    }
+
+    LabeledField {
+        label: "Identity file";
+        HorizontalLayout {
+            spacing: 8px;
+            TextField {
+                horizontal-stretch: 1;
+                text <=> Overlays.qc-identity;
+                label: "Identity file";
+                placeholder: "~/.ssh/id_ed25519";
+                icon: Icons.ssh-key;
+                has-icon: true;
+                font-family: Settings.font-family;
+                accepted => {
+                    Overlays.quick-connect();
+                }
+            }
+
+            Button {
+                text: "Choose...";
+                clicked => {
+                    Overlays.qc-choose-identity();
+                }
+            }
+        }
+    }
+
+    SectionDivider { }
+
+    LabeledField {
+        label: "Proxy or jump host";
+        HorizontalLayout {
+            alignment: start;
+            SegmentedControl {
+                options: ["None", "Jump Host", "HTTP", "SOCKS5"];
+                current: Overlays.qc-proxy-mode;
+                selected(index) => {
+                    Overlays.qc-proxy-mode = index;
+                }
+            }
+        }
+    }
+
+    if Overlays.qc-proxy-mode == 1: LabeledField {
+        label: "Jump host";
+        TextField {
+            text <=> Overlays.qc-jump-host;
+            label: "Jump host";
+            placeholder: "user@bastion:22 or saved host";
+            font-family: Settings.font-family;
+            accepted => {
+                Overlays.quick-connect();
+            }
+        }
+    }
+    if Overlays.qc-proxy-mode >= 2: HorizontalLayout {
+        spacing: 8px;
+        LabeledField {
+            horizontal-stretch: 1;
+            label: "Proxy host";
+            TextField {
+                text <=> Overlays.qc-proxy-host;
+                label: "Proxy host";
+                placeholder: "proxy.internal";
+                font-family: Settings.font-family;
+                accepted => {
+                    Overlays.quick-connect();
+                }
+            }
+        }
+
+        LabeledField {
+            width: 84px;
+            label: "Port";
+            TextField {
+                text <=> Overlays.qc-proxy-port;
+                label: "Proxy port";
+                placeholder: Overlays.qc-proxy-mode == 2 ? "8080" : "1080";
+                numeric: true;
+                font-family: Settings.font-family;
+                accepted => {
+                    Overlays.quick-connect();
+                }
+            }
+        }
+    }
+    if Overlays.qc-proxy-mode >= 2: HorizontalLayout {
+        spacing: 8px;
+        HalfField {
+            label: "Proxy username";
+            TextField {
+                text <=> Overlays.qc-proxy-user;
+                label: "Proxy username";
+                placeholder: "Optional";
+                font-family: Settings.font-family;
+                accepted => {
+                    Overlays.quick-connect();
+                }
+            }
+        }
+
+        HalfField {
+            label: "Proxy password";
+            TextField {
+                text <=> Overlays.qc-proxy-pass;
+                label: "Proxy password";
+                placeholder: "Optional";
+                password: true;
+                accepted => {
+                    Overlays.quick-connect();
+                }
+            }
+        }
+    }
+}
+
+component SerialFields inherits VerticalLayout {
+    property <[int]> baud-rates: [9600, 19200, 38400, 57600, 115200];
+
+    spacing: 12px;
+
+    init => {
+        port.focus-input();
+    }
+
+    LabeledField {
+        label: "Port";
+        port := TextField {
+            text <=> Overlays.qc-serial-port;
+            label: "Serial port";
+            placeholder: Shell.platform == 1 ? "COM3" : "/dev/ttyUSB0";
+            icon: Icons.serial-port;
+            has-icon: true;
+            font-family: Settings.font-family;
+            accepted => {
+                Overlays.quick-connect();
+            }
+        }
+
+        for name in Overlays.qc-serial-ports: Rectangle {
+            height: 26px;
+            border-radius: 5px;
+            background: name == Overlays.qc-serial-port ? Theme.selected : port-touch.has-hover ? Theme.hover : transparent;
+            accessible-role: button;
+            accessible-label: name;
+            accessible-action-default => {
+                port-touch.clicked();
+            }
+            port-touch := TouchArea {
+                clicked => {
+                    Overlays.qc-serial-port = name;
+                }
+            }
+
+            Label {
+                x: 8px;
+                width: parent.width - 16px;
+                text: name;
+                font-family: Settings.font-family;
+                font-size: 12px;
+            }
+        }
+    }
+
+    LabeledField {
+        label: "Baud rate";
+        HorizontalLayout {
+            alignment: start;
+            SegmentedControl {
+                options: ["9600", "19200", "38400", "57600", "115200"];
+                current: Overlays.qc-baud == 9600 ? 0 : Overlays.qc-baud == 19200 ? 1 : Overlays.qc-baud == 38400 ? 2 : Overlays.qc-baud == 57600 ? 3 : Overlays.qc-baud == 115200 ? 4 : -1;
+                selected(index) => {
+                    Overlays.qc-baud = root.baud-rates[index];
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        HalfField {
+            label: "Data bits";
+            HorizontalLayout {
+                alignment: start;
+                SegmentedControl {
+                    options: ["5", "6", "7", "8"];
+                    current: Overlays.qc-serial-data-bits - 5;
+                    selected(index) => {
+                        Overlays.qc-serial-data-bits = index + 5;
+                    }
+                }
+            }
+        }
+
+        HalfField {
+            label: "Stop bits";
+            HorizontalLayout {
+                alignment: start;
+                SegmentedControl {
+                    options: ["1", "2"];
+                    current: Overlays.qc-serial-stop-bits - 1;
+                    selected(index) => {
+                        Overlays.qc-serial-stop-bits = index + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        HalfField {
+            label: "Parity";
+            HorizontalLayout {
+                alignment: start;
+                SegmentedControl {
+                    options: ["None", "Odd", "Even"];
+                    current: Overlays.qc-serial-parity;
+                    selected(index) => {
+                        Overlays.qc-serial-parity = index;
+                    }
+                }
+            }
+        }
+
+        HalfField {
+            label: "Flow control";
+            HorizontalLayout {
+                alignment: start;
+                SegmentedControl {
+                    options: ["None", "Soft", "Hard"];
+                    current: Overlays.qc-serial-flow;
+                    selected(index) => {
+                        Overlays.qc-serial-flow = index;
+                    }
+                }
+            }
+        }
+    }
+}
+
+component OrganizationFields inherits VerticalLayout {
+    in property <bool> show-environment;
+    spacing: 12px;
+
+    HorizontalLayout {
+        spacing: 8px;
+        HalfField {
+            label: "Name";
+            TextField {
+                text <=> Overlays.qc-name;
+                label: "Name";
+                placeholder: "e.g. prod-db-1";
+            }
+        }
+
+        HalfField {
+            label: "Folder";
+            TextField {
+                text <=> Overlays.qc-folder;
+                label: "Folder";
+                placeholder: "e.g. Production";
+                icon: Icons.folder;
+                has-icon: true;
+            }
+        }
+    }
+
+    if root.show-environment: LabeledField {
+        label: "Environment";
+        HorizontalLayout {
+            alignment: start;
+            SegmentedControl {
+                options: ["None", "Prod", "Staging", "Dev"];
+                current: Overlays.qc-env-tag;
+                selected(index) => {
+                    Overlays.qc-env-tag = index;
+                }
+            }
+        }
+    }
+}
+
+export component QuickConnectModal inherits Card {
+    // The host window passes its height less the margins; the body scrolls past it.
+    in property <length> available-height: 720px;
+
+    property <bool> editing: Overlays.qc-editing-host-id != "";
+    property <bool> confirming-delete;
+    property <length> header-height: 52px;
+    property <length> footer-height: 55px;
+
+    width: 520px;
+    height: min(root.available-height, root.header-height + body.preferred-height + root.footer-height);
+
+    ModalHeader {
+        y: 0;
+        title: root.editing ? "Edit host" : "New connection";
+        close-label: "Close";
+    }
+
+    scroll := ScrollView {
+        x: 0;
+        y: root.header-height;
+        width: parent.width;
+        height: parent.height - root.header-height - root.footer-height;
+        content-width: self.visible-width;
+        content-height: body.preferred-height;
+        body := VerticalLayout {
+            width: scroll.visible-width;
             padding: 20px;
-            spacing: 6px;
+            spacing: 12px;
+            alignment: start;
 
             HorizontalLayout {
                 alignment: start;
@@ -281,135 +712,25 @@ export component QuickConnectModal inherits Card {
                 }
             }
 
-            Rectangle {
-                height: 6px;
-            }
-
-            if Overlays.qc-protocol == 0: FieldLabel {
-                text: "Host";
-            }
-            target := TextField {
-                visible: Overlays.qc-protocol == 0;
-                height: Overlays.qc-protocol == 0 ? 30px : 0px;
-                text <=> Overlays.qc-target;
-                label: "Host";
-                placeholder: "user@host:22";
-                font-family: Settings.font-family;
-                accepted => {
-                    Overlays.quick-connect();
-                }
-            }
-
-            if Overlays.qc-protocol == 2: FieldLabel {
-                text: "Shell";
-            }
-            if Overlays.qc-protocol == 2: TextField {
-                text <=> Overlays.qc-shell;
+            if Overlays.qc-protocol == 0: SshFields { }
+            if Overlays.qc-protocol == 1: SerialFields { }
+            if Overlays.qc-protocol == 2: LabeledField {
                 label: "Shell";
-                placeholder: "Login shell";
-                font-family: Settings.font-family;
-                accepted => {
-                    Overlays.quick-connect();
-                }
-            }
-            if Overlays.qc-protocol == 0: FieldLabel {
-                text: "Password";
-            }
-            if Overlays.qc-protocol == 0: TextField {
-                text <=> Overlays.qc-password;
-                label: "Password";
-                placeholder: "Leave empty to use a key or agent";
-                password: true;
-                accepted => {
-                    Overlays.quick-connect();
-                }
-            }
-            if Overlays.qc-protocol == 0: FieldLabel {
-                text: "Identity file";
-            }
-            if Overlays.qc-protocol == 0: HorizontalLayout {
-                spacing: 8px;
                 TextField {
-                    horizontal-stretch: 1;
-                    text <=> Overlays.qc-identity;
-                    label: "Identity file";
-                    placeholder: "~/.ssh/id_ed25519";
-                    icon: Icons.ssh-key;
-                    has-icon: true;
+                    text <=> Overlays.qc-shell;
+                    label: "Shell";
+                    placeholder: "Login shell";
                     font-family: Settings.font-family;
                     accepted => {
                         Overlays.quick-connect();
                     }
                 }
-
-                Button {
-                    text: "Choose...";
-                    clicked => {
-                        Overlays.qc-choose-identity();
-                    }
-                }
             }
-
-            if Overlays.qc-protocol == 1: FieldLabel {
-                text: "Port";
-            }
-            if Overlays.qc-protocol == 1: TextField {
-                text <=> Overlays.qc-serial-port;
-                label: "Serial port";
-                placeholder: Shell.platform == 1 ? "COM3" : "/dev/ttyUSB0";
-                icon: Icons.serial-port;
-                has-icon: true;
-                font-family: Settings.font-family;
-                accepted => {
-                    Overlays.quick-connect();
-                }
-            }
-            if Overlays.qc-protocol == 1: VerticalLayout {
-                for port in Overlays.qc-serial-ports: Rectangle {
-                    height: 26px;
-                    border-radius: 5px;
-                    background: port == Overlays.qc-serial-port ? Theme.selected : port-touch.has-hover ? Theme.hover : transparent;
-                    port-touch := TouchArea {
-                        clicked => {
-                            Overlays.qc-serial-port = port;
-                        }
-                    }
-
-                    Label {
-                        x: 8px;
-                        width: parent.width - 16px;
-                        text: port;
-                        font-family: Settings.font-family;
-                        font-size: 12px;
-                    }
-                }
-            }
-            if Overlays.qc-protocol == 1: FieldLabel {
-                text: "Baud rate";
-            }
-            if Overlays.qc-protocol == 1: HorizontalLayout {
-                alignment: start;
-                SegmentedControl {
-                    options: ["9600", "19200", "38400", "57600", "115200"];
-                    current: Overlays.qc-baud == 9600 ? 0 : Overlays.qc-baud == 19200 ? 1 : Overlays.qc-baud == 38400 ? 2 : Overlays.qc-baud == 57600 ? 3 : Overlays.qc-baud == 115200 ? 4 : -1;
-                    selected(index) => {
-                        Overlays.qc-baud = root.baud-rates[index];
-                    }
-                }
-            }
-
-            if Overlays.qc-protocol != 2: Rectangle {
-                height: 6px;
-            }
-            if Overlays.qc-protocol != 2: Checkbox {
-                text: "Save to Hosts";
-                checked: Overlays.qc-save;
-                toggled(on) => {
-                    Overlays.qc-save = on;
-                }
+            if Overlays.qc-protocol != 2 && (Overlays.qc-save || root.editing): SectionDivider { }
+            if Overlays.qc-protocol != 2 && (Overlays.qc-save || root.editing): OrganizationFields {
+                show-environment: Overlays.qc-protocol == 0;
             }
             if Overlays.qc-error != "": HorizontalLayout {
-                padding-top: 6px;
                 spacing: 8px;
                 Icon {
                     source: Icons.error;
@@ -425,31 +746,74 @@ export component QuickConnectModal inherits Card {
                 }
             }
         }
+    }
 
-        Rectangle {
-            height: 1px;
-            background: Theme.hairline;
+    Rectangle {
+        y: parent.height - root.footer-height;
+        height: 1px;
+        background: Theme.hairline;
+    }
+
+    HorizontalLayout {
+        y: parent.height - root.footer-height + 1px;
+        height: root.footer-height - 1px;
+        padding: 12px;
+        padding-left: root.editing ? 8px : 20px;
+        padding-right: 20px;
+        spacing: 8px;
+        if root.editing && !root.confirming-delete: Button {
+            text: "Delete";
+            kind: 2;
+            clicked => {
+                root.confirming-delete = true;
+            }
         }
-
-        HorizontalLayout {
-            padding: 12px;
-            padding-right: 20px;
-            spacing: 8px;
-            alignment: end;
-            Button {
-                text: "Cancel";
-                clicked => {
-                    Shell.hide-overlay();
+        if root.editing && root.confirming-delete: Button {
+            text: "Delete host";
+            kind: 2;
+            clicked => {
+                Overlays.qc-delete-host(Overlays.qc-editing-host-id);
+            }
+        }
+        if root.editing && root.confirming-delete: Button {
+            text: "Keep";
+            clicked => {
+                root.confirming-delete = false;
+            }
+        }
+        if !root.editing && Overlays.qc-protocol != 2: VerticalLayout {
+            alignment: center;
+            Checkbox {
+                text: "Save to Hosts";
+                checked: Overlays.qc-save;
+                toggled(on) => {
+                    Overlays.qc-save = on;
                 }
             }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+        }
 
-            Button {
-                text: "Connect";
-                kind: 1;
-                busy: Overlays.qc-connecting;
-                clicked => {
-                    Overlays.quick-connect();
-                }
+        Button {
+            text: "Cancel";
+            clicked => {
+                Shell.hide-overlay();
+            }
+        }
+
+        if root.editing || (Overlays.qc-save && Overlays.qc-protocol != 2): Button {
+            text: "Save";
+            clicked => {
+                Overlays.qc-save-host();
+            }
+        }
+        Button {
+            text: "Connect";
+            kind: 1;
+            busy: Overlays.qc-connecting;
+            clicked => {
+                Overlays.quick-connect();
             }
         }
     }

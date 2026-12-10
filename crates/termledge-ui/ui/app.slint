@@ -146,7 +146,8 @@ export component AppWindow inherits Window {
                 width: min(600px, parent.width - 32px);
             }
             if Shell.overlay == 2: QuickConnectModal {
-                width: min(460px, parent.width - 32px);
+                width: min(520px, parent.width - 32px);
+                available-height: parent.height - 64px;
             }
             if Shell.overlay == 3: SettingsModal {
                 width: min(880px, parent.width - 48px);
