@@ -468,6 +468,9 @@ export component TerminalPane inherits Rectangle {
     property <int> epoch: Workspace.focus-epoch;
     property <bool> wants-focus: root.pane.focused;
 
+    accessible-role: text-input;
+    accessible-label: root.pane.title + " terminal";
+
     function grab-focus() {
         if (root.pane.focused && Shell.overlay == 0 && !root.pane.host-key-active) {
             scope.focus();
@@ -548,6 +551,32 @@ export component TerminalPane inherits Rectangle {
                 scroll-event(event) => {
                     Workspace.term-scroll(root.pane.id, event.delta-y / 1px);
                     return accept;
+                }
+            }
+        }
+
+        if root.pane.focused && Workspace.ime-preedit != "": Rectangle {
+            x: grid.x;
+            y: grid.y + grid.height - self.height - 6px;
+            width: min(preedit.preferred-width, grid.width);
+            height: 24px;
+            background: Theme.raised;
+            border-width: 1px;
+            border-color: Theme.accent;
+            border-radius: 4px;
+            clip: true;
+            accessible-role: text;
+            accessible-label: "Composing: " + Workspace.ime-preedit;
+            preedit := HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                Text {
+                    text: Workspace.ime-preedit;
+                    color: Theme.text;
+                    font-family: Settings.font-family;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    accessible-role: none;
                 }
             }
         }

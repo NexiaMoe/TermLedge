@@ -31,16 +31,21 @@ use termledge_ssh::client::{SshConnectConfig, SshSession, open_sftp_stream};
 use termledge_ssh::known_hosts::{HostKeyVerificationRequest, PendingHostKeyPrompt};
 use termledge_ssh::reconnect::ReconnectBackoff;
 use termledge_ssh::tunnels::TunnelManager;
+use termledge_sync::{
+    OAuthTokens, SYNC_BUNDLE_VERSION, SyncBundle, SyncKeyMaterial, SyncOutcome, SyncTargetConfig,
+    providers::run_loopback_pkce_flow, sync_workspace,
+};
 use termledge_ui::{
     AppWindow, DividerItem, FileEntry, FileTransfer, HostOption, Icons, Overlays, PaletteItem,
     PaneItem, Settings, Shell, SidebarRow, SidebarState, SnippetItem, SnippetVarItem, Snippets,
-    TabItem, Theme, ThemeSwatch, TransferItem, TunnelItem, Tunnels, Vault as VaultUi,
+    SyncState, TabItem, Theme, ThemeSwatch, TransferItem, TunnelItem, Tunnels, Vault as VaultUi,
     VaultSecretItem, Workspace, WorkspaceItem,
 };
 use termledge_vault::{KeypairAlgo, Vault, VaultSecretKind, keychain, keygen};
 use tokio::sync::{mpsc, oneshot};
 
 pub type TabId = u64;
+pub type WakeCallback = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
 
 pub enum RuntimeMessage {
     Session {
@@ -87,6 +92,22 @@ pub enum RuntimeMessage {
         error: Option<String>,
     },
     TransferQueueUpdated,
+    SyncCompleted {
+        workspace_id: String,
+        outcome: Box<SyncOutcome>,
+    },
+    SyncFailed {
+        workspace_id: String,
+        error: String,
+    },
+    GoogleOAuthCompleted {
+        workspace_id: String,
+        tokens: OAuthTokens,
+    },
+    GoogleOAuthFailed {
+        workspace_id: String,
+        error: String,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -151,6 +172,15 @@ pub struct AppController {
     pub pending_snippet_id: Option<String>,
     pub pending_snippet_vars: Vec<(String, String)>,
     pub pending_broadcast_confirm: bool,
+    pub sync_in_progress: bool,
+    pub sync_last_synced: HashMap<String, i64>,
+    pub sync_status_msg: Option<String>,
+    pub sync_error: Option<String>,
+    pub sync_passphrases: HashMap<String, String>,
+    pub deleted_host_ids: HashMap<String, HashMap<String, i64>>,
+    pub deleted_tunnel_ids: HashMap<String, HashMap<String, i64>>,
+    pub deleted_snippet_ids: HashMap<String, HashMap<String, i64>>,
+    pub sync_ui_dirty: bool,
     pub tunnel_manager: TunnelManager,
     pub tunnel_errors: HashMap<String, String>,
     pub sftp_clients: HashMap<PaneId, SftpClient>,
@@ -179,7 +209,7 @@ pub struct AppController {
     pub rasterizer: TerminalRasterizer,
     pub msg_tx: mpsc::UnboundedSender<RuntimeMessage>,
     pub msg_rx: mpsc::UnboundedReceiver<RuntimeMessage>,
-    pub wake_cb: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>,
+    pub wake_cb: WakeCallback,
     pub wake_pending: Arc<AtomicBool>,
     next_tab_id: TabId,
     next_pane_id: PaneId,
@@ -232,7 +262,7 @@ impl AppController {
             2.0,
         );
         let (msg_tx, msg_rx) = mpsc::unbounded_channel();
-        let wake_cb: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>> = Arc::new(Mutex::new(None));
+        let wake_cb: WakeCallback = Arc::new(Mutex::new(None));
         let wake_pending = Arc::new(AtomicBool::new(false));
 
         let transfer_queue = TransferQueue::with_handle(
@@ -275,6 +305,15 @@ impl AppController {
             pending_snippet_id: None,
             pending_snippet_vars: Vec::new(),
             pending_broadcast_confirm: false,
+            sync_in_progress: false,
+            sync_last_synced: HashMap::new(),
+            sync_status_msg: None,
+            sync_error: None,
+            sync_passphrases: HashMap::new(),
+            deleted_host_ids: HashMap::new(),
+            deleted_tunnel_ids: HashMap::new(),
+            deleted_snippet_ids: HashMap::new(),
+            sync_ui_dirty: true,
             tunnel_manager: TunnelManager::new(),
             tunnel_errors: HashMap::new(),
             sftp_clients: HashMap::new(),
@@ -311,7 +350,7 @@ impl AppController {
         }
     }
 
-    fn wake_handle(&self) -> (Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>, Arc<AtomicBool>) {
+    fn wake_handle(&self) -> (WakeCallback, Arc<AtomicBool>) {
         (self.wake_cb.clone(), self.wake_pending.clone())
     }
 
@@ -621,12 +660,11 @@ impl AppController {
         if let Some(vertical) = split_vertical
             && let Some(tab_id) = self.active_tab_id()
             && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+            && tab.tree.split_pane(tab.focused_pane, pane_id, vertical)
         {
-            if tab.tree.split_pane(tab.focused_pane, pane_id, vertical) {
-                tab.focused_pane = pane_id;
-                self.ui_dirty = true;
-                return;
-            }
+            tab.focused_pane = pane_id;
+            self.ui_dirty = true;
+            return;
         }
 
         let tab_id = self.next_tab_id;
@@ -753,6 +791,9 @@ impl AppController {
         self.hosts = hosts;
         self.tunnels = tunnels;
         self.snippets = snippets;
+        self.sync_status_msg = None;
+        self.sync_error = None;
+        self.sync_ui_dirty = true;
         if self.active_tab_id().is_none() {
             self.open_local_tab(None, None);
         }
@@ -1067,6 +1108,73 @@ impl AppController {
                     {
                         self.spawn_remote_list(pid, self.ft_remote_dir.clone());
                     }
+                    self.ui_dirty = true;
+                }
+                RuntimeMessage::SyncCompleted {
+                    workspace_id,
+                    outcome,
+                } => {
+                    self.apply_sync_outcome(&workspace_id, *outcome);
+                }
+                RuntimeMessage::SyncFailed {
+                    workspace_id: _,
+                    error,
+                } => {
+                    self.sync_in_progress = false;
+                    self.sync_error = Some(error);
+                    self.sync_status_msg = None;
+                    self.sync_ui_dirty = true;
+                    self.ui_dirty = true;
+                }
+                RuntimeMessage::GoogleOAuthCompleted {
+                    workspace_id,
+                    tokens,
+                } => {
+                    if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == workspace_id) {
+                        let existing = SyncTargetConfig::from_json_opt(ws.sync_target.as_deref());
+                        let updated = match existing {
+                            SyncTargetConfig::GoogleDrive {
+                                client_id,
+                                refresh_token,
+                                file_id,
+                                api_base_url,
+                                token_endpoint,
+                                ..
+                            } => SyncTargetConfig::GoogleDrive {
+                                client_id,
+                                access_token: Some(tokens.access_token),
+                                refresh_token: tokens.refresh_token.or(refresh_token),
+                                file_id,
+                                api_base_url,
+                                token_endpoint,
+                            },
+                            _ => SyncTargetConfig::GoogleDrive {
+                                client_id: String::new(),
+                                access_token: Some(tokens.access_token),
+                                refresh_token: tokens.refresh_token,
+                                file_id: None,
+                                api_base_url: None,
+                                token_endpoint: None,
+                            },
+                        };
+                        ws.sync_target = updated.to_json_opt();
+                        let clone = ws.clone();
+                        if let Ok(store) = self.store.lock() {
+                            let _ = store.upsert_workspace(&clone);
+                        }
+                    }
+                    self.sync_error = None;
+                    self.sync_status_msg = Some("Connected to Google Drive".into());
+                    self.sync_ui_dirty = true;
+                    self.ui_dirty = true;
+                }
+                RuntimeMessage::GoogleOAuthFailed {
+                    workspace_id: _,
+                    error,
+                } => {
+                    self.sync_error = Some(error);
+                    self.sync_status_msg = None;
+                    self.sync_ui_dirty = true;
                     self.ui_dirty = true;
                 }
             }
@@ -1429,13 +1537,17 @@ impl AppController {
             ws_g.set_dividers(ModelRc::new(VecModel::from(Vec::<DividerItem>::new())));
         }
 
-        // 3. Flattened Sidebar rows & Phase 2/3 tool panels
+        // 3. Flattened Sidebar rows & Phase 2/3/4 tool panels
         self.sync_sidebar(app);
         self.sync_file_transfer_ui(app);
         self.sync_tunnels_ui(app);
         self.sync_snippets_ui(app);
         if app.global::<Shell>().get_overlay() == 7 {
             self.sync_vault_ui(app);
+        }
+        if self.sync_ui_dirty {
+            self.sync_ui_dirty = false;
+            self.sync_state_to_ui(app);
         }
     }
 
@@ -1740,6 +1852,7 @@ impl AppController {
             })
             .collect();
         s.set_theme_swatches(ModelRc::new(VecModel::from(swatches)));
+        self.sync_state_to_ui(app);
     }
 
     pub fn update_palette(&self, app: &AppWindow, query: &str) {
@@ -1780,6 +1893,7 @@ impl AppController {
             ("act:split-down", "Split down", "Split active pane horizontally", "Action", "⇧⌘D", icons.get_split_down()),
             ("act:toggle-layout", "Toggle Flush / Islands layout", "Switch workspace layout style", "Action", "", icons.get_layout_mode()),
             ("act:export-ssh", "Export hosts to OpenSSH config", "Save active workspace SSH hosts", "Action", "", icons.get_external_link()),
+            ("act:sync", "Sync Settings", "Configure per-workspace E2EE sync", "Settings", "", icons.get_sync()),
             ("act:settings", "Open Settings", "Appearance, Terminal, Hosts", "Settings", "⌘,", icons.get_settings()),
         ];
 
@@ -1931,11 +2045,11 @@ impl AppController {
         let mut added = 0usize;
         if let Ok(store) = self.store.lock() {
             for host in imported {
-                if !self.hosts.iter().any(|h| h.name == host.name) {
-                    if store.upsert_host(&host).is_ok() {
-                        self.hosts.push(host);
-                        added += 1;
-                    }
+                if !self.hosts.iter().any(|h| h.name == host.name)
+                    && store.upsert_host(&host).is_ok()
+                {
+                    self.hosts.push(host);
+                    added += 1;
                 }
             }
         }
@@ -2244,6 +2358,9 @@ impl AppController {
     }
 
     fn persist_host(&mut self, host: Host) {
+        if let Some(tombstones) = self.deleted_host_ids.get_mut(&host.workspace_id) {
+            tombstones.remove(&host.id);
+        }
         if let Ok(store) = self.store.lock() {
             let _ = store.upsert_host(&host);
         }
@@ -2272,7 +2389,30 @@ impl AppController {
         }
     }
 
-    pub fn delete_host_from_modal(&mut self, app: &AppWindow, host_id: &str) {
+    pub fn delete_host(&mut self, host_id: &str) {
+        let (ws_id, existing_updated) = self
+            .hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .map(|h| (h.workspace_id.clone(), h.updated_at))
+            .unwrap_or_else(|| (self.settings.active_workspace_id.clone(), 0));
+        let del_ts = chrono::Utc::now().timestamp().max(existing_updated);
+        self.deleted_host_ids
+            .entry(ws_id.clone())
+            .or_default()
+            .insert(host_id.to_string(), del_ts);
+        let cascade_tunnels: Vec<String> = self
+            .tunnels
+            .iter()
+            .filter(|t| t.host_id == host_id)
+            .map(|t| t.id.clone())
+            .collect();
+        if !cascade_tunnels.is_empty() {
+            let t_entry = self.deleted_tunnel_ids.entry(ws_id).or_default();
+            for tid in cascade_tunnels {
+                t_entry.insert(tid, del_ts);
+            }
+        }
         self.spawn_stop_host_tunnels(host_id.to_string());
         if let Ok(store) = self.store.lock() {
             let _ = store.delete_host(host_id);
@@ -2281,8 +2421,12 @@ impl AppController {
         self.tunnels.retain(|t| t.host_id != host_id);
         self.tunnel_errors
             .retain(|tid, _| self.tunnels.iter().any(|t| &t.id == tid));
-        app.global::<Shell>().set_overlay(0);
         self.ui_dirty = true;
+    }
+
+    pub fn delete_host_from_modal(&mut self, app: &AppWindow, host_id: &str) {
+        self.delete_host(host_id);
+        app.global::<Shell>().set_overlay(0);
     }
 
     pub fn submit_quick_connect(&mut self, app: &AppWindow) {
@@ -3511,6 +3655,12 @@ impl AppController {
             return;
         }
 
+        if let Some(tombstones) = self
+            .deleted_tunnel_ids
+            .get_mut(&self.settings.active_workspace_id)
+        {
+            tombstones.remove(&id);
+        }
         if let Some(slot) = self.tunnels.iter_mut().find(|t| t.id == id) {
             *slot = cfg.clone();
         } else {
@@ -3533,6 +3683,17 @@ impl AppController {
     }
 
     pub fn delete_tunnel(&mut self, tunnel_id: &str) {
+        let ws_id = self
+            .tunnels
+            .iter()
+            .find(|t| t.id == tunnel_id)
+            .and_then(|t| self.hosts.iter().find(|h| h.id == t.host_id))
+            .map(|h| h.workspace_id.clone())
+            .unwrap_or_else(|| self.settings.active_workspace_id.clone());
+        self.deleted_tunnel_ids
+            .entry(ws_id)
+            .or_default()
+            .insert(tunnel_id.to_string(), chrono::Utc::now().timestamp());
         self.spawn_stop_tunnel(tunnel_id.to_string());
         if let Ok(store) = self.store.lock() {
             let _ = store.delete_tunnel(tunnel_id);
@@ -3990,6 +4151,12 @@ impl AppController {
             body,
         };
 
+        if let Some(tombstones) = self
+            .deleted_snippet_ids
+            .get_mut(&self.settings.active_workspace_id)
+        {
+            tombstones.remove(&snippet.id);
+        }
         if let Ok(store) = self.store.lock() {
             if let Err(e) = store.upsert_snippet(&snippet) {
                 sg.set_form_error(format!("Failed to save snippet: {e}").into());
@@ -4009,6 +4176,23 @@ impl AppController {
     }
 
     pub fn delete_snippet(&mut self, snippet_id: &str) {
+        let ws_id = self
+            .snippets
+            .iter()
+            .find(|s| s.id == snippet_id)
+            .and_then(|s| s.workspace_id.clone())
+            .unwrap_or_else(|| self.settings.active_workspace_id.clone());
+        let now = chrono::Utc::now().timestamp();
+        self.deleted_snippet_ids
+            .entry(ws_id)
+            .or_default()
+            .insert(snippet_id.to_string(), now);
+        if !self.settings.active_workspace_id.is_empty() {
+            self.deleted_snippet_ids
+                .entry(self.settings.active_workspace_id.clone())
+                .or_default()
+                .insert(snippet_id.to_string(), now);
+        }
         if let Ok(store) = self.store.lock() {
             let _ = store.delete_snippet(snippet_id);
         }
@@ -4306,6 +4490,547 @@ impl AppController {
             }
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Phase 4: Per-Workspace Client-Side E2EE Sync
+    // -----------------------------------------------------------------------
+
+    pub fn sync_state_to_ui(&self, app: &AppWindow) {
+        let sg = app.global::<SyncState>();
+        let Some(ws) = self.active_workspace() else {
+            return;
+        };
+        let ws_id = ws.id.clone();
+        sg.set_workspace_name(ws.name.clone().into());
+
+        let cfg = SyncTargetConfig::from_json_opt(ws.sync_target.as_deref());
+        match cfg {
+            SyncTargetConfig::Off => {
+                sg.set_provider_kind(0);
+                sg.set_endpoint(String::new().into());
+                sg.set_bucket(String::new().into());
+                sg.set_region("us-east-1".into());
+                sg.set_username(String::new().into());
+                sg.set_secret(String::new().into());
+                sg.set_google_client_id(String::new().into());
+                sg.set_google_connected(false);
+            }
+            SyncTargetConfig::GoogleDrive {
+                client_id,
+                access_token,
+                refresh_token,
+                ..
+            } => {
+                sg.set_provider_kind(1);
+                sg.set_endpoint(String::new().into());
+                sg.set_bucket(String::new().into());
+                sg.set_region("us-east-1".into());
+                sg.set_username(String::new().into());
+                sg.set_secret(String::new().into());
+                sg.set_google_client_id(client_id.into());
+                let connected = access_token.as_deref().is_some_and(|s| !s.is_empty())
+                    || refresh_token.as_deref().is_some_and(|s| !s.is_empty());
+                sg.set_google_connected(connected);
+            }
+            SyncTargetConfig::WebDav {
+                url,
+                username,
+                password,
+            } => {
+                sg.set_provider_kind(2);
+                sg.set_endpoint(url.into());
+                sg.set_bucket(String::new().into());
+                sg.set_region("us-east-1".into());
+                sg.set_username(username.into());
+                sg.set_secret(password.into());
+                sg.set_google_client_id(String::new().into());
+                sg.set_google_connected(false);
+            }
+            SyncTargetConfig::S3 {
+                endpoint,
+                bucket,
+                region,
+                access_key,
+                secret_key,
+                ..
+            } => {
+                sg.set_provider_kind(3);
+                sg.set_endpoint(endpoint.into());
+                sg.set_bucket(bucket.into());
+                sg.set_region(
+                    if region.trim().is_empty() {
+                        "us-east-1".to_string()
+                    } else {
+                        region
+                    }
+                    .into(),
+                );
+                sg.set_username(access_key.into());
+                sg.set_secret(secret_key.into());
+                sg.set_google_client_id(String::new().into());
+                sg.set_google_connected(false);
+            }
+            SyncTargetConfig::Rest { url, bearer_token } => {
+                sg.set_provider_kind(4);
+                sg.set_endpoint(url.into());
+                sg.set_bucket(String::new().into());
+                sg.set_region("us-east-1".into());
+                sg.set_username(String::new().into());
+                sg.set_secret(bearer_token.into());
+                sg.set_google_client_id(String::new().into());
+                sg.set_google_connected(false);
+            }
+        }
+
+        let passphrase = self
+            .sync_passphrases
+            .get(&ws_id)
+            .cloned()
+            .unwrap_or_default();
+        sg.set_passphrase(passphrase.into());
+        sg.set_syncing(self.sync_in_progress);
+
+        let last_synced = match self.sync_last_synced.get(&ws_id).copied() {
+            Some(ts) => chrono::DateTime::from_timestamp(ts, 0)
+                .map(|dt| {
+                    dt.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M:%S")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "Just now".to_string()),
+            None => "Never".to_string(),
+        };
+        sg.set_last_synced(last_synced.into());
+        sg.set_status_message(self.sync_status_msg.clone().unwrap_or_default().into());
+        sg.set_error(self.sync_error.clone().unwrap_or_default().into());
+    }
+
+    pub fn save_sync_config_from_ui(&mut self, app: &AppWindow) -> Result<SyncTargetConfig, String> {
+        let sg = app.global::<SyncState>();
+        let ws_id = self
+            .active_workspace()
+            .map(|w| w.id.clone())
+            .ok_or_else(|| "No active workspace".to_string())?;
+        let existing = self
+            .active_workspace()
+            .map(|w| SyncTargetConfig::from_json_opt(w.sync_target.as_deref()))
+            .unwrap_or(SyncTargetConfig::Off);
+
+        let cfg = match sg.get_provider_kind() {
+            1 => {
+                let (access_token, refresh_token, file_id, api_base_url, token_endpoint) =
+                    match existing {
+                        SyncTargetConfig::GoogleDrive {
+                            access_token,
+                            refresh_token,
+                            file_id,
+                            api_base_url,
+                            token_endpoint,
+                            ..
+                        } => (
+                            access_token,
+                            refresh_token,
+                            file_id,
+                            api_base_url,
+                            token_endpoint,
+                        ),
+                        _ => (None, None, None, None, None),
+                    };
+                SyncTargetConfig::GoogleDrive {
+                    client_id: sg.get_google_client_id().trim().to_string(),
+                    access_token,
+                    refresh_token,
+                    file_id,
+                    api_base_url,
+                    token_endpoint,
+                }
+            }
+            2 => SyncTargetConfig::WebDav {
+                url: sg.get_endpoint().trim().to_string(),
+                username: sg.get_username().trim().to_string(),
+                password: sg.get_secret().to_string(),
+            },
+            3 => {
+                let region_raw = sg.get_region().trim().to_string();
+                let region = if region_raw.is_empty() {
+                    "us-east-1".to_string()
+                } else {
+                    region_raw
+                };
+                let object_key = match existing {
+                    SyncTargetConfig::S3 { object_key, .. } if !object_key.trim().is_empty() => {
+                        object_key
+                    }
+                    _ => format!("termledge-{ws_id}.enc.json"),
+                };
+                SyncTargetConfig::S3 {
+                    endpoint: sg.get_endpoint().trim().to_string(),
+                    bucket: sg.get_bucket().trim().to_string(),
+                    region,
+                    access_key: sg.get_username().trim().to_string(),
+                    secret_key: sg.get_secret().to_string(),
+                    object_key,
+                }
+            }
+            4 => SyncTargetConfig::Rest {
+                url: sg.get_endpoint().trim().to_string(),
+                bearer_token: sg.get_secret().to_string(),
+            },
+            _ => SyncTargetConfig::Off,
+        };
+
+        let passphrase = sg.get_passphrase().to_string();
+        if passphrase.is_empty() {
+            self.sync_passphrases.remove(&ws_id);
+        } else {
+            self.sync_passphrases.insert(ws_id.clone(), passphrase);
+        }
+
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
+            ws.sync_target = cfg.to_json_opt();
+            let clone = ws.clone();
+            if let Ok(store) = self.store.lock() {
+                store
+                    .upsert_workspace(&clone)
+                    .map_err(|e| format!("Failed to save sync settings: {e}"))?;
+            }
+        }
+        Ok(cfg)
+    }
+
+    pub fn save_sync_config_ui(&mut self, app: &AppWindow) {
+        match self.save_sync_config_from_ui(app) {
+            Ok(_) => {
+                self.sync_error = None;
+                self.sync_status_msg = Some("Sync configuration saved".to_string());
+            }
+            Err(e) => {
+                self.sync_error = Some(e);
+                self.sync_status_msg = None;
+            }
+        }
+        self.sync_state_to_ui(app);
+    }
+
+    pub fn build_workspace_sync_bundle(&self, workspace_id: &str) -> SyncBundle {
+        let (hosts, tunnels, snippets) = self
+            .store
+            .lock()
+            .ok()
+            .map(|s| {
+                (
+                    s.list_hosts(workspace_id).unwrap_or_default(),
+                    s.list_tunnels_for_workspace(workspace_id)
+                        .unwrap_or_default(),
+                    s.list_snippets(workspace_id).unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default();
+
+        SyncBundle {
+            version: SYNC_BUNDLE_VERSION,
+            workspace_id: workspace_id.to_string(),
+            updated_at: chrono::Utc::now().timestamp(),
+            hosts,
+            tunnels,
+            snippets,
+            deleted_host_ids: self
+                .deleted_host_ids
+                .get(workspace_id)
+                .cloned()
+                .unwrap_or_default(),
+            deleted_tunnel_ids: self
+                .deleted_tunnel_ids
+                .get(workspace_id)
+                .cloned()
+                .unwrap_or_default(),
+            deleted_snippet_ids: self
+                .deleted_snippet_ids
+                .get(workspace_id)
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn apply_sync_outcome(&mut self, workspace_id: &str, outcome: SyncOutcome) {
+        let merged_host_ids: HashSet<&str> =
+            outcome.merged.hosts.iter().map(|h| h.id.as_str()).collect();
+        let merged_tunnel_ids: HashSet<&str> = outcome
+            .merged
+            .tunnels
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        let merged_snippet_ids: HashSet<&str> = outcome
+            .merged
+            .snippets
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+
+        if let Ok(store) = self.store.lock() {
+            for host in &outcome.merged.hosts {
+                let mut h = host.clone();
+                if h.workspace_id.is_empty() {
+                    h.workspace_id = workspace_id.to_string();
+                }
+                let _ = store.upsert_host(&h);
+            }
+            for hid in outcome.merged.deleted_host_ids.keys() {
+                if !merged_host_ids.contains(hid.as_str()) {
+                    let _ = store.delete_host(hid);
+                }
+            }
+            for tunnel in &outcome.merged.tunnels {
+                let _ = store.upsert_tunnel(tunnel);
+            }
+            for tid in outcome.merged.deleted_tunnel_ids.keys() {
+                if !merged_tunnel_ids.contains(tid.as_str()) {
+                    let _ = store.delete_tunnel(tid);
+                }
+            }
+            for snippet in &outcome.merged.snippets {
+                let _ = store.upsert_snippet(snippet);
+            }
+            for sid in outcome.merged.deleted_snippet_ids.keys() {
+                if !merged_snippet_ids.contains(sid.as_str()) {
+                    let _ = store.delete_snippet(sid);
+                }
+            }
+        }
+
+        // Preserve unioned tombstones for future sync cycles.
+        if !outcome.merged.deleted_host_ids.is_empty() {
+            let entry = self
+                .deleted_host_ids
+                .entry(workspace_id.to_string())
+                .or_default();
+            for (id, &ts) in &outcome.merged.deleted_host_ids {
+                entry
+                    .entry(id.clone())
+                    .and_modify(|e| {
+                        if ts > *e {
+                            *e = ts;
+                        }
+                    })
+                    .or_insert(ts);
+            }
+        }
+        if !outcome.merged.deleted_tunnel_ids.is_empty() {
+            let entry = self
+                .deleted_tunnel_ids
+                .entry(workspace_id.to_string())
+                .or_default();
+            for (id, &ts) in &outcome.merged.deleted_tunnel_ids {
+                entry
+                    .entry(id.clone())
+                    .and_modify(|e| {
+                        if ts > *e {
+                            *e = ts;
+                        }
+                    })
+                    .or_insert(ts);
+            }
+        }
+        if !outcome.merged.deleted_snippet_ids.is_empty() {
+            let entry = self
+                .deleted_snippet_ids
+                .entry(workspace_id.to_string())
+                .or_default();
+            for (id, &ts) in &outcome.merged.deleted_snippet_ids {
+                entry
+                    .entry(id.clone())
+                    .and_modify(|e| {
+                        if ts > *e {
+                            *e = ts;
+                        }
+                    })
+                    .or_insert(ts);
+            }
+        }
+
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == workspace_id) {
+            ws.sync_target = outcome.updated_config.to_json_opt();
+            let clone = ws.clone();
+            if let Ok(store) = self.store.lock() {
+                let _ = store.upsert_workspace(&clone);
+            }
+        }
+
+        if workspace_id == self.settings.active_workspace_id
+            && let Ok(store) = self.store.lock()
+        {
+            self.hosts = store.list_hosts(workspace_id).unwrap_or_default();
+            self.tunnels = store
+                .list_tunnels_for_workspace(workspace_id)
+                .unwrap_or_default();
+            self.snippets = store.list_snippets(workspace_id).unwrap_or_default();
+        }
+
+        self.sync_last_synced
+            .insert(workspace_id.to_string(), outcome.synced_at);
+        self.sync_in_progress = false;
+        self.sync_error = None;
+        self.sync_status_msg = Some(format!(
+            "Synced {} hosts, {} tunnels, {} snippets",
+            outcome.merged.hosts.len(),
+            outcome.merged.tunnels.len(),
+            outcome.merged.snippets.len()
+        ));
+        self.sync_ui_dirty = true;
+        self.ui_dirty = true;
+    }
+
+    pub fn trigger_sync_now(&mut self, app: &AppWindow) {
+        if self.sync_in_progress {
+            return;
+        }
+        let cfg = match self.save_sync_config_from_ui(app) {
+            Ok(c) => c,
+            Err(e) => {
+                self.sync_error = Some(e);
+                self.sync_status_msg = None;
+                self.sync_state_to_ui(app);
+                return;
+            }
+        };
+        if !cfg.is_enabled() {
+            self.sync_error = Some("Select a sync provider before syncing".to_string());
+            self.sync_status_msg = None;
+            self.sync_state_to_ui(app);
+            return;
+        }
+
+        let passphrase = app.global::<SyncState>().get_passphrase().to_string();
+        let key = if !passphrase.is_empty() {
+            SyncKeyMaterial::passphrase(passphrase)
+        } else if let Some(raw) = self.vault.export_raw_key() {
+            SyncKeyMaterial::RawKey(raw)
+        } else {
+            self.sync_error =
+                Some("Enter an encryption passphrase or unlock the Vault first".to_string());
+            self.sync_status_msg = None;
+            self.sync_state_to_ui(app);
+            return;
+        };
+
+        let workspace_id = self.settings.active_workspace_id.clone();
+        let bundle = self.build_workspace_sync_bundle(&workspace_id);
+
+        self.sync_in_progress = true;
+        self.sync_error = None;
+        self.sync_status_msg = Some("Syncing encrypted workspace...".to_string());
+        self.sync_state_to_ui(app);
+
+        let msg_tx = self.msg_tx.clone();
+        let (wake_cb, wake_pending) = self.wake_handle();
+        self.runtime.spawn(async move {
+            match sync_workspace(&bundle, &cfg, &key).await {
+                Ok(outcome) => {
+                    let _ = msg_tx.send(RuntimeMessage::SyncCompleted {
+                        workspace_id,
+                        outcome: Box::new(outcome),
+                    });
+                }
+                Err(e) => {
+                    let _ = msg_tx.send(RuntimeMessage::SyncFailed {
+                        workspace_id,
+                        error: e.to_string(),
+                    });
+                }
+            }
+            trigger_wake(&wake_cb, &wake_pending);
+        });
+    }
+
+    pub fn start_google_sign_in(&mut self, app: &AppWindow) {
+        let client_id = app
+            .global::<SyncState>()
+            .get_google_client_id()
+            .trim()
+            .to_string();
+        if client_id.is_empty() {
+            self.sync_error = Some("Enter a Google OAuth Client ID first".to_string());
+            self.sync_status_msg = None;
+            self.sync_state_to_ui(app);
+            return;
+        }
+        if let Err(e) = self.save_sync_config_from_ui(app) {
+            self.sync_error = Some(e);
+            self.sync_status_msg = None;
+            self.sync_state_to_ui(app);
+            return;
+        }
+
+        let workspace_id = self.settings.active_workspace_id.clone();
+        self.sync_error = None;
+        self.sync_status_msg = Some("Waiting for Google sign-in in browser...".to_string());
+        self.sync_state_to_ui(app);
+
+        let msg_tx = self.msg_tx.clone();
+        let (wake_cb, wake_pending) = self.wake_handle();
+        self.runtime.spawn(async move {
+            match run_loopback_pkce_flow(&client_id, true, None, None).await {
+                Ok((_auth_url, handle)) => match handle.await {
+                    Ok(Ok(tokens)) => {
+                        let _ = msg_tx.send(RuntimeMessage::GoogleOAuthCompleted {
+                            workspace_id,
+                            tokens,
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        let _ = msg_tx.send(RuntimeMessage::GoogleOAuthFailed {
+                            workspace_id,
+                            error: e.to_string(),
+                        });
+                    }
+                    Err(e) => {
+                        let _ = msg_tx.send(RuntimeMessage::GoogleOAuthFailed {
+                            workspace_id,
+                            error: format!("Google sign-in task failed: {e}"),
+                        });
+                    }
+                },
+                Err(e) => {
+                    let _ = msg_tx.send(RuntimeMessage::GoogleOAuthFailed {
+                        workspace_id,
+                        error: e.to_string(),
+                    });
+                }
+            }
+            trigger_wake(&wake_cb, &wake_pending);
+        });
+    }
+
+    pub fn google_sign_out(&mut self, app: &AppWindow) {
+        let ws_id = self.settings.active_workspace_id.clone();
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id)
+            && let SyncTargetConfig::GoogleDrive {
+                client_id,
+                api_base_url,
+                token_endpoint,
+                ..
+            } = SyncTargetConfig::from_json_opt(ws.sync_target.as_deref())
+        {
+            let updated = SyncTargetConfig::GoogleDrive {
+                client_id,
+                access_token: None,
+                refresh_token: None,
+                file_id: None,
+                api_base_url,
+                token_endpoint,
+            };
+            ws.sync_target = updated.to_json_opt();
+            let clone = ws.clone();
+            if let Ok(store) = self.store.lock() {
+                let _ = store.upsert_workspace(&clone);
+            }
+        }
+        self.sync_error = None;
+        self.sync_status_msg = Some("Disconnected from Google Drive".to_string());
+        self.sync_state_to_ui(app);
+        self.ui_dirty = true;
+    }
 }
 
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
@@ -4480,10 +5205,7 @@ pub fn color_to_hex(c: Color) -> String {
     format!("#{:02X}{:02X}{:02X}", c.red(), c.green(), c.blue())
 }
 
-fn trigger_wake(
-    wake_cb: &Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>,
-    wake_pending: &Arc<AtomicBool>,
-) {
+fn trigger_wake(wake_cb: &WakeCallback, wake_pending: &Arc<AtomicBool>) {
     if !wake_pending.swap(true, Ordering::AcqRel)
         && let Ok(guard) = wake_cb.lock()
         && let Some(ref f) = *guard

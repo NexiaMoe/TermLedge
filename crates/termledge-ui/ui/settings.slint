@@ -2,9 +2,10 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { ThemeSwatch } from "types.slint";
-import { Button, Card, IconButton, Keycap, Label, SegmentedControl, Select, SliderBar, Stepper, Switch, TextField } from "controls.slint";
+import { Button, Card, IconButton, Keycap, Label, Rule, SegmentedControl, Select, SettingRow, SliderBar, Stepper, Switch, TextField } from "controls.slint";
 import { Shell } from "chrome.slint";
 import { Workspace } from "workspace.slint";
+import { SyncSettingsPage } from "sync.slint";
 
 // The UI writes each property before invoking its `set-*` callback, so handlers only need to persist the value.
 export global Settings {
@@ -91,39 +92,14 @@ export global Settings {
     callback set-vault-use-keychain(bool);
 }
 
-component SettingRow inherits Rectangle {
-    in property <string> label;
-    height: 48px;
-    HorizontalLayout {
-        Label {
-            width: 140px;
-            text: root.label;
-            font-size: 14px;
-        }
-
-        HorizontalLayout {
-            alignment: start;
-            spacing: 12px;
-            cross-axis-alignment: center;
-            @children
-        }
-    }
-}
-
-component Rule inherits Rectangle {
-    height: 25px;
-    Rectangle {
-        height: 1px;
-        background: Theme.hairline;
-    }
-}
-
 component ThemeTile inherits Rectangle {
     in property <ThemeSwatch> swatch;
     callback clicked;
 
     accessible-role: button;
     accessible-label: root.swatch.name + " theme";
+    accessible-checkable: true;
+    accessible-checked: root.swatch.active;
     accessible-action-default => {
         root.clicked();
     }
@@ -796,6 +772,8 @@ export component SettingsModal inherits Card {
                 background: i == Settings.category ? Theme.selected : rail-touch.has-hover ? Theme.hover : transparent;
                 accessible-role: tab;
                 accessible-label: name;
+                accessible-item-selectable: true;
+                accessible-item-selected: i == Settings.category;
                 accessible-action-default => {
                     Settings.category = i;
                 }
@@ -865,12 +843,8 @@ export component SettingsModal inherits Card {
                 if Settings.category == 4: FileTransferSettingsPage { }
                 if Settings.category == 5: TunnelsSettingsPage { }
                 if Settings.category == 6: VaultSettingsPage { }
+                if Settings.category == 7: SyncSettingsPage { }
                 if Settings.category == 8: KeyboardSettingsPage { }
-                if Settings.category == 7: Label {
-                    height: 48px;
-                    text: "No settings here yet.";
-                    color: Theme.text-2;
-                }
             }
         }
     }

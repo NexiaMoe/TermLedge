@@ -56,10 +56,10 @@ pub fn encode_terminal_key(
         _ => {}
     }
 
-    if is_single && ctrl {
-        if let Some(c0) = ctrl_to_c0(ch) {
-            return Some(if alt { vec![0x1b, c0] } else { vec![c0] });
-        }
+    if is_single && ctrl
+        && let Some(c0) = ctrl_to_c0(ch)
+    {
+        return Some(if alt { vec![0x1b, c0] } else { vec![c0] });
     }
 
     // Printable UTF-8 text (including IME commits and shifted symbols).
@@ -168,6 +168,42 @@ mod tests {
         assert_eq!(
             encode_terminal_key("\u{F703}", true, false, false, false, false),
             Some(b"\x1b[1;5C".to_vec())
+        );
+    }
+
+    #[test]
+    fn encodes_multibyte_utf8_and_ime_committed_text() {
+        // Multi-character CJK IME commit
+        assert_eq!(
+            encode_terminal_key("你好世界", false, false, false, false, false),
+            Some("你好世界".as_bytes().to_vec())
+        );
+        // Japanese Kana/Kanji IME commit
+        assert_eq!(
+            encode_terminal_key("日本語テスト", false, false, false, false, false),
+            Some("日本語テスト".as_bytes().to_vec())
+        );
+        // Korean Hangul IME commit
+        assert_eq!(
+            encode_terminal_key("터미널", false, false, false, false, false),
+            Some("터미널".as_bytes().to_vec())
+        );
+        // Accented Latin characters
+        assert_eq!(
+            encode_terminal_key("café naïve résumé", false, false, false, false, false),
+            Some("café naïve résumé".as_bytes().to_vec())
+        );
+        // Emoji / 4-byte UTF-8 sequence
+        assert_eq!(
+            encode_terminal_key("🚀", false, false, false, false, false),
+            Some("🚀".as_bytes().to_vec())
+        );
+        // Alt + non-ASCII character prefixes ESC
+        let mut expected = vec![0x1b];
+        expected.extend_from_slice("é".as_bytes());
+        assert_eq!(
+            encode_terminal_key("é", false, true, false, false, false),
+            Some(expected)
         );
     }
 }

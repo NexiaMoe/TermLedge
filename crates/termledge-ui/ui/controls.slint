@@ -176,6 +176,7 @@ export component Switch inherits Rectangle {
     accessible-label: root.label;
     accessible-checkable: true;
     accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
     accessible-action-default => {
         root.toggled(!root.checked);
     }
@@ -263,6 +264,8 @@ export component SegmentedControl inherits Rectangle {
             background: i == root.current ? Theme.control-hover : seg-touch.has-hover ? Theme.hover : transparent;
             accessible-role: button;
             accessible-label: option;
+            accessible-checkable: true;
+            accessible-checked: i == root.current;
             accessible-action-default => {
                 root.selected(i);
             }
@@ -378,6 +381,13 @@ export component SliderBar inherits Rectangle {
     accessible-value: root.value;
     accessible-value-minimum: root.minimum;
     accessible-value-maximum: root.maximum;
+    accessible-value-step: 1;
+    accessible-action-increment => {
+        root.changed(min(root.maximum, root.value + 1));
+    }
+    accessible-action-decrement => {
+        root.changed(max(root.minimum, root.value - 1));
+    }
 
     Rectangle {
         x: 0;
@@ -575,6 +585,14 @@ export component Select inherits Rectangle {
                     height: 28px;
                     border-radius: 4px;
                     background: option-touch.has-hover ? Theme.accent-soft : transparent;
+                    accessible-role: list-item;
+                    accessible-label: option;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: option == root.current;
+                    accessible-action-default => {
+                        root.selected(option);
+                        popup.close();
+                    }
                     HorizontalLayout {
                         padding-left: 8px;
                         padding-right: 8px;
@@ -618,4 +636,32 @@ export component Card inherits Rectangle {
     TouchArea { }
 
     @children
+}
+
+// One labelled line of a settings page: the name on the left, its controls after it.
+export component SettingRow inherits Rectangle {
+    in property <string> label;
+    height: 48px;
+    HorizontalLayout {
+        Label {
+            width: 140px;
+            text: root.label;
+            font-size: 14px;
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            spacing: 12px;
+            cross-axis-alignment: center;
+            @children
+        }
+    }
+}
+
+export component Rule inherits Rectangle {
+    height: 25px;
+    Rectangle {
+        height: 1px;
+        background: Theme.hairline;
+    }
 }

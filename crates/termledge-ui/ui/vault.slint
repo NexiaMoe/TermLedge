@@ -430,6 +430,10 @@ component SecretRow inherits Rectangle {
 
     height: 48px;
 
+    accessible-role: list-item;
+    accessible-label: root.item.label + ", " + (root.item.kind == 1 ? "SSH key" : root.item.kind == 2 ? "passphrase" : "password");
+    accessible-description: root.item.detail;
+
     HorizontalLayout {
         spacing: 10px;
         cross-axis-alignment: center;

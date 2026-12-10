@@ -12,11 +12,13 @@ import { Tunnels, TunnelsPanel } from "tunnels.slint";
 import { Overlays, CommandPalette, QuickConnectModal, WorkspacePopover, WorkspaceSettingsModal, BroadcastProdModal } from "overlays.slint";
 import { Vault, VaultModal } from "vault.slint";
 import { Snippets, SnippetsPanel, SnippetVarModal } from "snippets.slint";
+import { SyncState } from "sync.slint";
 
 export { Theme, Icons, Shell, Workspace, SidebarState, Settings, Overlays }
 export { WorkspaceItem, TabItem, PaneItem, DividerItem, SidebarRow, ThemeSwatch, PaletteItem }
 export { FileTransfer, Tunnels, HostOption, FileEntry, TransferItem, TunnelItem }
 export { Vault, Snippets, VaultSecretItem, SnippetItem, SnippetVarItem }
+export { SyncState }
 
 component ToolModal inherits Card {
     property <length> header-height: 48px;

@@ -14,6 +14,7 @@ slint.workspace = true
 termledge-core = { path = "../termledge-core" }
 termledge-sftp = { path = "../termledge-sftp" }
 termledge-ssh = { path = "../termledge-ssh" }
+termledge-sync = { path = "../termledge-sync" }
 termledge-ui = { path = "../termledge-ui" }
 termledge-vault = { path = "../termledge-vault" }
 tokio.workspace = true

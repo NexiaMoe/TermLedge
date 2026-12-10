@@ -159,6 +159,10 @@ component SnippetRow inherits Rectangle {
     height: 52px;
     background: root.editing ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
 
+    accessible-role: list-item;
+    accessible-label: root.item.name + (root.item.shared ? ", shared" : ", workspace");
+    accessible-description: root.item.preview;
+
     touch := TouchArea { }
 
     HorizontalLayout {

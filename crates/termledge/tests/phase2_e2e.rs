@@ -236,10 +236,12 @@ fn e2e_phase2_settings_persistence() {
 
     {
         let s = store.lock().unwrap();
-        let mut settings = AppSettings::default();
-        settings.default_local_dir = custom_dir.to_string_lossy().into_owned();
-        settings.transfer_concurrency = 5;
-        settings.default_bind_addr = "0.0.0.0".to_string();
+        let settings = AppSettings {
+            default_local_dir: custom_dir.to_string_lossy().into_owned(),
+            transfer_concurrency: 5,
+            default_bind_addr: "0.0.0.0".to_string(),
+            ..Default::default()
+        };
         s.save_settings(&settings).unwrap();
     }
 

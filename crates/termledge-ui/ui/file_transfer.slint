@@ -103,6 +103,14 @@ component FileRow inherits Rectangle {
     height: 28px;
     background: root.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
 
+    accessible-role: list-item;
+    accessible-label: root.entry.is-dir ? root.entry.name + ", folder" : root.entry.name + ", " + root.entry.size-text;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-action-default => {
+        root.clicked();
+    }
+
     touch := TouchArea {
         clicked => {
             root.clicked();
@@ -303,6 +311,9 @@ component TransferRow inherits Rectangle {
     property <string> state-text: root.item.status == 0 ? (root.item.speed-text == "" ? root.item.size-text : root.item.speed-text + "  " + root.item.size-text) : root.item.status == 1 ? "Paused" : root.item.status == 2 ? "Queued" : root.item.status == 3 ? root.item.size-text : "Failed";
 
     height: 50px;
+
+    accessible-role: list-item;
+    accessible-label: (root.item.direction == 0 ? "Upload " : "Download ") + root.item.filename + ", " + (root.item.status == 3 ? "done" : root.item.status == 4 ? "failed: " + root.item.error : root.state-text);
 
     HorizontalLayout {
         y: 5px;
@@ -732,6 +743,8 @@ export component FileTransferPanel inherits Rectangle {
 
         accessible-role: button;
         accessible-label: "Transfers, " + FileTransfer.transfer-summary;
+        accessible-expandable: true;
+        accessible-expanded: FileTransfer.queue-expanded;
         accessible-action-default => {
             FileTransfer.queue-expanded = !FileTransfer.queue-expanded;
         }

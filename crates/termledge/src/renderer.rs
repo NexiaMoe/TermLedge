@@ -286,24 +286,23 @@ impl TerminalRasterizer {
                     fill_rect(pixels, stride, max_h, px0, py0, cw, ch_h, bg_p);
                 }
 
-                if cell.ch != ' ' && cell.ch != '\0' {
-                    if !draw_box_drawing(pixels, stride, max_h, px0, py0, cw, ch_h, cell.ch, cell.fg)
-                        && let Some(Some(glyph)) = self.glyph_cache.get(&GlyphKey {
-                            ch: cell.ch,
-                            bold: cell.bold,
-                            italic: cell.italic,
-                        })
-                    {
-                        blit_glyph(
-                            pixels,
-                            stride,
-                            max_h,
-                            px0 as i32 + glyph.left,
-                            py0 as i32 + baseline - glyph.top,
-                            glyph,
-                            cell.fg,
-                        );
-                    }
+                if cell.ch != ' ' && cell.ch != '\0'
+                    && !draw_box_drawing(pixels, stride, max_h, px0, py0, cw, ch_h, cell.ch, cell.fg)
+                    && let Some(Some(glyph)) = self.glyph_cache.get(&GlyphKey {
+                        ch: cell.ch,
+                        bold: cell.bold,
+                        italic: cell.italic,
+                    })
+                {
+                    blit_glyph(
+                        pixels,
+                        stride,
+                        max_h,
+                        px0 as i32 + glyph.left,
+                        py0 as i32 + baseline - glyph.top,
+                        glyph,
+                        cell.fg,
+                    );
                 }
 
                 if cell.underline {
@@ -417,10 +416,18 @@ impl TerminalRasterizer {
             {
                 let alpha = match img.content {
                     SwashContent::Mask => img.data.clone(),
-                    SwashContent::Color => img.data.chunks_exact(4).map(|px| px[3]).collect(),
+                    SwashContent::Color => img
+                        .data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|px| px[3])
+                        .collect(),
                     SwashContent::SubpixelMask => img
                         .data
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .map(|px| ((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8)
                         .collect(),
                 };

@@ -145,9 +145,11 @@ fn e2e_vault_lifecycle_encryption_and_keygen() {
     let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
     {
         let s = store.lock().unwrap();
-        let mut settings = AppSettings::default();
-        settings.vault_auto_lock_mins = 20;
-        settings.vault_use_keychain = true;
+        let settings = AppSettings {
+            vault_auto_lock_mins: 20,
+            vault_use_keychain: true,
+            ..Default::default()
+        };
         s.save_settings(&settings).unwrap();
     }
     let runtime = tokio::runtime::Builder::new_current_thread()

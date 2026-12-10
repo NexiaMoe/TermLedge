@@ -57,6 +57,19 @@ component ItemRow inherits Rectangle {
     property <bool> edit-shown: root.entry.kind == 2 && (touch.has-hover || edit.has-hover);
     height: 26px;
 
+    accessible-role: list-item;
+    accessible-label: root.entry.detail != "" ? root.entry.label + ", " + root.entry.detail : root.entry.label;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.entry.selected;
+    accessible-expandable: root.entry.expandable;
+    accessible-expanded: root.entry.expanded;
+    accessible-action-default => {
+        SidebarState.row-clicked(root.entry.id);
+    }
+    accessible-action-expand => {
+        SidebarState.row-clicked(root.entry.id);
+    }
+
     Rectangle {
         x: 8px;
         width: parent.width - 16px;

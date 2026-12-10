@@ -97,6 +97,14 @@ component HostSelect inherits Rectangle {
                     height: 28px;
                     border-radius: 4px;
                     background: option-touch.has-hover ? Theme.accent-soft : transparent;
+                    accessible-role: list-item;
+                    accessible-label: option.label;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: option.id == root.current-id;
+                    accessible-action-default => {
+                        root.selected(option.id);
+                        popup.close();
+                    }
                     HorizontalLayout {
                         padding-left: 8px;
                         padding-right: 8px;
@@ -280,6 +288,9 @@ component TunnelRow inherits Rectangle {
 
     height: 36px;
     background: root.editing ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+
+    accessible-role: list-item;
+    accessible-label: (root.item.kind == 2 ? "Dynamic tunnel, SOCKS5 on " + root.item.bind-addr + ":" + root.item.bind-port : (root.item.kind == 1 ? "Remote tunnel, " : "Local tunnel, ") + root.item.bind-addr + ":" + root.item.bind-port + " to " + root.item.target-host + ":" + root.item.target-port) + (root.item.error != "" ? ", error: " + root.item.error : root.item.active ? ", active" : "");
 
     touch := TouchArea { }
 

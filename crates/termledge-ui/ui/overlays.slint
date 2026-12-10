@@ -81,6 +81,15 @@ component PaletteRow inherits Rectangle {
 
     height: 34px;
 
+    accessible-role: list-item;
+    accessible-label: root.item.detail != "" ? root.item.title + ", " + root.item.detail : root.item.title;
+    accessible-description: root.item.kind-label;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-action-default => {
+        root.clicked();
+    }
+
     Rectangle {
         x: 8px;
         width: parent.width - 16px;
@@ -533,6 +542,8 @@ component SerialFields inherits VerticalLayout {
             background: name == Overlays.qc-serial-port ? Theme.selected : port-touch.has-hover ? Theme.hover : transparent;
             accessible-role: button;
             accessible-label: name;
+            accessible-checkable: true;
+            accessible-checked: name == Overlays.qc-serial-port;
             accessible-action-default => {
                 port-touch.clicked();
             }
@@ -866,7 +877,7 @@ export component WorkspacePopover inherits Card {
             border-radius: 6px;
             background: workspace.active ? Theme.selected : workspace-touch.has-hover ? Theme.hover : transparent;
             accessible-role: button;
-            accessible-label: workspace.name;
+            accessible-label: workspace.active ? workspace.name + ", current workspace" : workspace.name;
             accessible-action-default => {
                 workspace-touch.clicked();
             }
@@ -945,6 +956,8 @@ component TintSwatch inherits Rectangle {
 
     accessible-role: button;
     accessible-label: Theme.tint-name(root.tint) + " window tint";
+    accessible-checkable: true;
+    accessible-checked: root.active;
     accessible-action-default => {
         root.clicked();
     }
@@ -1047,14 +1060,16 @@ export component WorkspaceSettingsModal inherits Card {
             HorizontalLayout {
                 alignment: start;
                 spacing: 8px;
-                for badge in Theme.badge-colors: Rectangle {
+                for badge[i] in Theme.badge-colors: Rectangle {
                     width: 24px;
                     height: 24px;
                     border-radius: 12px;
                     border-width: Overlays.ws-badge == badge ? 2px : 0px;
                     border-color: Theme.accent;
                     accessible-role: button;
-                    accessible-label: "Badge color";
+                    accessible-label: (i == 0 ? "Orange" : i == 1 ? "Blue" : i == 2 ? "Teal" : i == 3 ? "Pink" : i == 4 ? "Violet" : "Gray") + " badge";
+                    accessible-checkable: true;
+                    accessible-checked: Overlays.ws-badge == badge;
                     accessible-action-default => {
                         badge-touch.clicked();
                     }

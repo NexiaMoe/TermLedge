@@ -14,7 +14,7 @@ use termledge_core::store::Store;
 use termledge_ssh::client::SshConnectConfig;
 use termledge_ssh::dialer::parse_user_host_port;
 use termledge_ui::{
-    AppWindow, FileTransfer, Overlays, Settings, Shell, SidebarState, Snippets, Tunnels,
+    AppWindow, FileTransfer, Overlays, Settings, Shell, SidebarState, Snippets, SyncState, Tunnels,
     Vault as VaultUi, Workspace,
 };
 use termledge_vault::{Vault, keychain};
@@ -84,6 +84,8 @@ fn main() -> anyhow::Result<()> {
         }
         app.global::<Workspace>()
             .set_panes(ModelRc::from(c.pane_model.clone()));
+        app.global::<Workspace>()
+            .set_ime_preedit(String::new().into());
         let wake_weak = app.as_weak();
         let wake_flag = c.wake_pending.clone();
         *c.wake_cb.lock().expect("wake lock") = Some(Box::new(move || {
@@ -117,6 +119,7 @@ fn main() -> anyhow::Result<()> {
     wire_tunnels(&app, ctrl.clone());
     wire_snippets(&app, ctrl.clone());
     wire_vault(&app, ctrl.clone());
+    wire_sync(&app, ctrl.clone());
 
     // Low-frequency housekeeping timer for 50ms resize debounce & reconnect countdowns.
     // Terminal output wakes `tick` immediately via `invoke_from_event_loop`.
@@ -378,6 +381,16 @@ fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     shell.on_close_window(move || {
         if let Some(a) = w.upgrade() {
             let _ = a.hide();
+        }
+    });
+
+    let w = app.as_weak();
+    shell.on_start_window_drag(move || {
+        if let Some(a) = w.upgrade() {
+            use slint::winit_030::WinitWindowAccessor;
+            let _ = a.window().with_winit_window(|win| {
+                let _ = win.drag_window();
+            });
         }
     });
 }
@@ -1111,6 +1124,11 @@ fn wire_overlays(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                         };
                         st.save_settings();
                     }
+                    "act:sync" => {
+                        a.global::<Settings>().set_category(7);
+                        st.sync_settings_ui(&a);
+                        a.global::<Shell>().set_overlay(3);
+                    }
                     "act:settings" => {
                         st.sync_settings_ui(&a);
                         a.global::<Shell>().set_overlay(3);
@@ -1175,6 +1193,7 @@ fn wire_overlays(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                     let _ = store.upsert_workspace(&clone);
                 }
             }
+            st.sync_ui_dirty = true;
             st.sync_ui(&a);
         }
     });
@@ -1552,6 +1571,42 @@ fn wire_vault(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     vg.on_copy_public_key(move || {
         if let Some(a) = w.upgrade() {
             c.borrow().vault_copy_public_key_from_ui(&a);
+        }
+    });
+}
+
+fn wire_sync(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
+    let sg = app.global::<SyncState>();
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    sg.on_save_config(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().save_sync_config_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    sg.on_sync_now(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().trigger_sync_now(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    sg.on_google_sign_in(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().start_google_sign_in(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    sg.on_google_sign_out(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().google_sign_out(&a);
         }
     });
 }

@@ -303,18 +303,20 @@ fn e2e_host_crud_proxies_serial_and_settings_persistence() {
         for h in [&bastion, &internal, &socks_host, &http_host, &serial_host] {
             s.upsert_host(h).unwrap();
         }
-        let mut settings = AppSettings::default();
-        settings.layout_mode = LayoutMode::Islands;
-        settings.window_opacity = 0.88;
-        settings.bg_image_path = Some("/tmp/wallpaper.png".into());
-        settings.bg_image_opacity = 0.42;
-        settings.restore_tabs = false;
-        settings.confirm_close = false;
-        settings.default_shell = "/bin/zsh".into();
-        settings.scrollback_lines = 25_000;
-        settings.copy_on_select = true;
-        settings.default_keepalive_secs = 45;
-        settings.auto_reconnect = false;
+        let settings = AppSettings {
+            layout_mode: LayoutMode::Islands,
+            window_opacity: 0.88,
+            bg_image_path: Some("/tmp/wallpaper.png".into()),
+            bg_image_opacity: 0.42,
+            restore_tabs: false,
+            confirm_close: false,
+            default_shell: "/bin/zsh".into(),
+            scrollback_lines: 25_000,
+            copy_on_select: true,
+            default_keepalive_secs: 45,
+            auto_reconnect: false,
+            ..Default::default()
+        };
         s.save_settings(&settings).unwrap();
     }
 

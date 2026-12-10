@@ -13,6 +13,8 @@ export global Workspace {
     in-out property <float> bg-image-opacity: 0.3;
     // 0=cover, 1=contain, 2=center
     in-out property <int> bg-image-fit;
+    // Text being composed by the input method for the focused pane. Empty when nothing is being composed.
+    in property <string> ime-preedit;
 
     callback select-tab(int);
     callback close-tab(int);

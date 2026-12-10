@@ -1,0 +1,264 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Button, Icon, Label, Rule, SegmentedControl, SettingRow, TextField } from "controls.slint";
+
+// The fields are shared between providers: `username` and `secret` hold the WebDAV login,
+// the S3 access key pair, or (secret only) the REST bearer token, depending on `provider-kind`.
+export global SyncState {
+    in property <string> workspace-name: "Work";
+    // 0=Off, 1=Google Drive, 2=WebDAV, 3=S3, 4=REST
+    in-out property <int> provider-kind: 0;
+    in-out property <string> endpoint;
+    in-out property <string> bucket;
+    in-out property <string> region: "us-east-1";
+    in-out property <string> username;
+    in-out property <string> secret;
+    in-out property <string> google-client-id;
+    in property <bool> google-connected;
+    // Empty: encrypt with the key of the unlocked vault.
+    in-out property <string> passphrase;
+    in property <bool> syncing;
+    in property <string> last-synced: "Never";
+    in property <string> status-message;
+    in property <string> error;
+
+    callback save-config();
+    callback sync-now();
+    callback google-sign-in();
+    callback google-sign-out();
+}
+
+export component SyncSettingsPage inherits VerticalLayout {
+    Label {
+        height: 32px;
+        text: "Workspace: " + SyncState.workspace-name + " — end-to-end encrypted before upload";
+        color: Theme.text-2;
+    }
+
+    SettingRow {
+        label: "Provider";
+        SegmentedControl {
+            options: ["Off", "Google Drive", "WebDAV", "S3", "REST"];
+            current: SyncState.provider-kind;
+            selected(index) => {
+                SyncState.provider-kind = index;
+            }
+        }
+    }
+
+    if SyncState.provider-kind == 1: VerticalLayout {
+        SettingRow {
+            label: "Client ID";
+            TextField {
+                width: 360px;
+                label: "Google OAuth client ID";
+                placeholder: "1234567890-abc.apps.googleusercontent.com";
+                text <=> SyncState.google-client-id;
+            }
+        }
+
+        SettingRow {
+            label: "Account";
+            if !SyncState.google-connected: Button {
+                text: "Sign in with Google";
+                enabled: SyncState.google-client-id != "";
+                clicked => {
+                    SyncState.google-sign-in();
+                }
+            }
+            if SyncState.google-connected: Button {
+                text: "Disconnect";
+                clicked => {
+                    SyncState.google-sign-out();
+                }
+            }
+            Label {
+                text: SyncState.google-connected ? "Connected" : "Not connected";
+                color: SyncState.google-connected ? Theme.success : Theme.text-2;
+            }
+        }
+    }
+
+    if SyncState.provider-kind == 2: VerticalLayout {
+        SettingRow {
+            label: "Endpoint URL";
+            TextField {
+                width: 360px;
+                label: "WebDAV endpoint URL";
+                placeholder: "https://dav.example.com/termledge";
+                text <=> SyncState.endpoint;
+            }
+        }
+
+        SettingRow {
+            label: "Username";
+            TextField {
+                width: 240px;
+                label: "WebDAV username";
+                text <=> SyncState.username;
+            }
+        }
+
+        SettingRow {
+            label: "Password";
+            TextField {
+                width: 240px;
+                label: "WebDAV password";
+                password: true;
+                text <=> SyncState.secret;
+            }
+        }
+    }
+
+    if SyncState.provider-kind == 3: VerticalLayout {
+        SettingRow {
+            label: "Endpoint URL";
+            TextField {
+                width: 360px;
+                label: "S3 endpoint URL";
+                placeholder: "https://s3.amazonaws.com";
+                text <=> SyncState.endpoint;
+            }
+
+            Label {
+                text: "R2 and MinIO endpoints also work";
+                color: Theme.text-2;
+            }
+        }
+
+        SettingRow {
+            label: "Bucket";
+            TextField {
+                width: 240px;
+                label: "S3 bucket";
+                text <=> SyncState.bucket;
+            }
+        }
+
+        SettingRow {
+            label: "Region";
+            TextField {
+                width: 240px;
+                label: "S3 region";
+                placeholder: "us-east-1";
+                text <=> SyncState.region;
+            }
+        }
+
+        SettingRow {
+            label: "Access Key ID";
+            TextField {
+                width: 360px;
+                label: "S3 access key ID";
+                text <=> SyncState.username;
+            }
+        }
+
+        SettingRow {
+            label: "Secret Access Key";
+            TextField {
+                width: 360px;
+                label: "S3 secret access key";
+                password: true;
+                text <=> SyncState.secret;
+            }
+        }
+    }
+
+    if SyncState.provider-kind == 4: VerticalLayout {
+        SettingRow {
+            label: "Endpoint URL";
+            TextField {
+                width: 360px;
+                label: "REST endpoint URL";
+                placeholder: "https://example.com/sync";
+                text <=> SyncState.endpoint;
+            }
+        }
+
+        SettingRow {
+            label: "Bearer Token";
+            TextField {
+                width: 360px;
+                label: "REST bearer token";
+                password: true;
+                text <=> SyncState.secret;
+            }
+        }
+    }
+
+    if SyncState.provider-kind != 0: VerticalLayout {
+        Rule { }
+
+        SettingRow {
+            label: "Passphrase";
+            TextField {
+                width: 360px;
+                label: "Encryption passphrase";
+                placeholder: "Leave empty to use unlocked Vault key";
+                password: true;
+                text <=> SyncState.passphrase;
+            }
+        }
+
+        SettingRow {
+            Button {
+                text: "Save";
+                clicked => {
+                    SyncState.save-config();
+                }
+            }
+
+            Button {
+                text: "Sync now";
+                kind: 1;
+                busy: SyncState.syncing;
+                clicked => {
+                    SyncState.sync-now();
+                }
+            }
+
+            Label {
+                text: "Last synced: " + SyncState.last-synced;
+                color: Theme.text-2;
+            }
+        }
+
+        if SyncState.status-message != "": Text {
+            text: SyncState.status-message;
+            color: Theme.text-2;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+        if SyncState.error != "": Rectangle {
+            height: error-row.preferred-height + 8px;
+            Rectangle {
+                y: 8px;
+                height: error-row.preferred-height;
+                border-radius: 6px;
+                background: Theme.danger-soft;
+                accessible-role: text;
+                accessible-label: "Sync error: " + SyncState.error;
+                error-row := HorizontalLayout {
+                    padding: 8px;
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    Icon {
+                        source: Icons.error;
+                        colorize: Theme.danger;
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: SyncState.error;
+                        color: Theme.danger;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                        accessible-role: none;
+                    }
+                }
+            }
+        }
+    }
+}
