@@ -6681,18 +6681,30 @@ fn apply_windows_backdrop_blur(
     };
     use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use slint::winit_030::winit::window::Theme as WinitTheme;
+    use std::ffi::c_void;
 
     #[repr(C)]
-    struct Margins {
-        cx_left_width: i32,
-        cx_right_width: i32,
-        cy_top_height: i32,
-        cy_bottom_height: i32,
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
     }
 
-    #[link(name = "dwmapi")]
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *mut c_void,
+        cb_data: usize,
+    }
+
+    type SetWindowCompositionAttributeFn =
+        unsafe extern "system" fn(isize, *mut WindowCompositionAttribData) -> i32;
+
+    #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn DwmExtendFrameIntoClientArea(hwnd: isize, p_mar_inset: *const Margins) -> i32;
+        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
     }
 
     winit_win.set_theme(Some(if is_dark {
@@ -6701,36 +6713,48 @@ fn apply_windows_backdrop_blur(
         WinitTheme::Light
     }));
     winit_win.set_corner_preference(CornerPreference::Round);
+    // Keep DWM system backdrop off so Windows never draws native caption buttons over our
+    // frameless title bar; use `SetWindowCompositionAttribute` Acrylic blur instead.
+    winit_win.set_system_backdrop(BackdropType::None);
 
     if let Ok(handle) = winit_win.window_handle()
         && let RawWindowHandle::Win32(win32) = handle.as_raw()
     {
         let hwnd = win32.hwnd.get();
-        let margins = if want_blur {
-            Margins {
-                cx_left_width: -1,
-                cx_right_width: -1,
-                cy_top_height: -1,
-                cy_bottom_height: -1,
-            }
-        } else {
-            Margins {
-                cx_left_width: 0,
-                cx_right_width: 0,
-                cy_top_height: 0,
-                cy_bottom_height: 0,
-            }
-        };
         unsafe {
-            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            let user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
+            if !user32.is_null() {
+                let proc = GetProcAddress(user32, b"SetWindowCompositionAttribute\0".as_ptr());
+                if !proc.is_null() {
+                    let set_wca: SetWindowCompositionAttributeFn = std::mem::transmute(proc);
+                    // ACCENT_ENABLE_ACRYLICBLURBEHIND (4) requires a non-zero alpha byte in
+                    // ABGR `gradient_color` (0x01000000 = minimal 1/255 tint so our Slint theme
+                    // controls the true surface color and opacity).
+                    let mut policy = if want_blur {
+                        AccentPolicy {
+                            accent_state: 4,
+                            accent_flags: 0,
+                            gradient_color: 0x0100_0000,
+                            animation_id: 0,
+                        }
+                    } else {
+                        AccentPolicy {
+                            accent_state: 0,
+                            accent_flags: 0,
+                            gradient_color: 0,
+                            animation_id: 0,
+                        }
+                    };
+                    let mut data = WindowCompositionAttribData {
+                        attrib: 19, // WCA_ACCENT_POLICY
+                        pv_data: (&mut policy as *mut AccentPolicy).cast::<c_void>(),
+                        cb_data: std::mem::size_of::<AccentPolicy>(),
+                    };
+                    let _ = set_wca(hwnd, &mut data);
+                }
+            }
         }
     }
-
-    winit_win.set_system_backdrop(if want_blur {
-        BackdropType::TransientWindow
-    } else {
-        BackdropType::None
-    });
 }
 
 pub fn icon_for_id(icons: &Icons<'_>, id: &str) -> Image {
