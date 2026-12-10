@@ -1,0 +1,72 @@
+import { Theme } from "theme.slint";
+import { TabItem, PaneItem, DividerItem } from "types.slint";
+
+export global Workspace {
+    in property <[TabItem]> tabs;
+    in property <[PaneItem]> panes;
+    in property <[DividerItem]> dividers;
+    // Bump to move keyboard focus to the pane whose `focused` flag is set.
+    in-out property <int> focus-epoch;
+    in property <bool> can-split: true;
+    in property <image> bg-image;
+    in property <bool> has-bg-image;
+    in-out property <float> bg-image-opacity: 0.3;
+    // 0=cover, 1=contain, 2=center
+    in-out property <int> bg-image-fit;
+
+    callback select-tab(int);
+    callback close-tab(int);
+    callback new-tab();
+    // true splits down, false splits right
+    callback split-pane(bool);
+    callback close-pane(int);
+    callback workspace-resized(length, length);
+    // Size of the pane's terminal grid area, without header and padding.
+    callback pane-resized(int, length, length);
+    // New divider position along its drag axis, in workspace-area coordinates.
+    callback divider-dragged(int, length);
+    callback divider-reset(int);
+    callback pane-focused(int);
+    // (pane, key text, control, alt, shift, meta) -> handled
+    callback term-key(int, string, bool, bool, bool, bool) -> bool;
+    // Scroll delta in logical pixels; positive scrolls toward older output.
+    callback term-scroll(int, float);
+    // kind: 0=left press, 1=left release, 2=drag, 3=right press, 4=middle press, 5=double click.
+    // Coordinates are relative to the terminal grid area.
+    callback term-pointer(int, int, length, length);
+    callback reconnect-now(int);
+    // (pane, query, case-sensitive)
+    callback find-changed(int, string, bool);
+    // (pane, forward)
+    callback find-step(int, bool);
+    callback find-close(int);
+    // (pane, accept)
+    callback host-key-respond(int, bool);
+}
+
+export component Divider inherits Rectangle {
+    in property <DividerItem> item;
+
+    x: root.item.vertical ? root.item.x - 3px : root.item.x;
+    y: root.item.vertical ? root.item.y : root.item.y - 3px;
+    width: root.item.vertical ? 7px : root.item.span;
+    height: root.item.vertical ? root.item.span : 7px;
+
+    Rectangle {
+        width: root.item.vertical ? (touch.pressed ? 2px : 1px) : parent.width;
+        height: root.item.vertical ? parent.height : (touch.pressed ? 2px : 1px);
+        background: touch.pressed || touch.has-hover ? Theme.accent : Theme.islands ? transparent : Theme.hairline;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: root.item.vertical ? MouseCursor.col-resize : MouseCursor.row-resize;
+        moved => {
+            if (self.pressed) {
+                Workspace.divider-dragged(root.item.id, root.item.vertical ? root.item.x + self.mouse-x - self.pressed-x : root.item.y + self.mouse-y - self.pressed-y);
+            }
+        }
+        double-clicked => {
+            Workspace.divider-reset(root.item.id);
+        }
+    }
+}

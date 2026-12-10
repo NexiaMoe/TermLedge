@@ -1,0 +1,471 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { WorkspaceItem, TabItem } from "types.slint";
+import { Icon, IconButton, Keycap, Label, Spinner } from "controls.slint";
+import { Workspace } from "workspace.slint";
+
+export global Shell {
+    // 0=macOS, 1=Windows, 2=Linux
+    in property <int> platform: 0;
+    in-out property <bool> sidebar-visible: true;
+    in-out property <length> sidebar-width: 248px;
+    // 0=none, 1=palette, 2=quick-connect, 3=settings, 4=workspace-menu, 5=workspace-settings
+    in-out property <int> overlay: 0;
+    // 0=Sidebar, 1=Modal
+    in-out property <int> tool-panels-mode: 0;
+    in property <string> active-workspace-name: "Work";
+    in property <color> active-workspace-color: #D4845A;
+    in property <[WorkspaceItem]> workspaces;
+    in property <bool> vault-locked;
+    in property <int> tunnels-active;
+    in property <int> broadcast-count;
+
+    // (key text, control, alt, shift, meta) -> handled
+    callback route-key(string, bool, bool, bool, bool) -> bool;
+    callback toggle-sidebar();
+    callback select-workspace(string);
+    callback open-new-workspace();
+    callback open-workspace-settings();
+    callback open-overlay(int);
+    callback close-overlay();
+    // 0=File Transfer, 1=Tunnels, 2=Snippets
+    callback open-tool-panel(int);
+    callback vault-clicked();
+    callback minimize();
+    callback toggle-maximize();
+    callback close-window();
+
+    // Replaced when the host installs its own handler, which then owns `sidebar-visible`.
+    toggle-sidebar => {
+        self.sidebar-visible = !self.sidebar-visible;
+    }
+
+    public function show-overlay(which: int) {
+        self.overlay = which;
+        self.open-overlay(which);
+    }
+
+    public function hide-overlay() {
+        self.overlay = 0;
+        self.close-overlay();
+    }
+}
+
+component Separator inherits Rectangle {
+    width: 9px;
+    Rectangle {
+        width: 1px;
+        height: 16px;
+        background: Theme.hairline;
+    }
+}
+
+component Tab inherits Rectangle {
+    in property <TabItem> tab;
+
+    height: 28px;
+    min-width: 48px;
+    max-width: 220px;
+    horizontal-stretch: 0;
+    border-radius: 6px;
+    background: root.tab.active ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+
+    accessible-role: AccessibleRole.tab;
+    accessible-label: root.tab.disconnected ? root.tab.title + ", disconnected" : root.tab.title;
+    accessible-action-default => {
+        Workspace.select-tab(root.tab.id);
+    }
+
+    touch := TouchArea {
+        clicked => {
+            Workspace.select-tab(root.tab.id);
+        }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.middle) {
+                Workspace.close-tab(root.tab.id);
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: root.tab.active ? 4px : 10px;
+        spacing: 7px;
+        VerticalLayout {
+            alignment: center;
+            if root.tab.connecting: Spinner {
+                size: 16px;
+            }
+            if !root.tab.connecting: Icon {
+                source: root.tab.disconnected ? Icons.disconnected : root.tab.icon;
+                colorize: root.tab.disconnected ? Theme.danger : root.tab.active ? Theme.text : Theme.text-2;
+            }
+        }
+
+        Label {
+            text: root.tab.title;
+            color: root.tab.attention ? Theme.accent : root.tab.active ? Theme.text : Theme.text-2;
+            font-weight: root.tab.attention ? 600 : 400;
+        }
+
+        if root.tab.active: VerticalLayout {
+            alignment: center;
+            IconButton {
+                width: 20px;
+                height: 20px;
+                icon: Icons.close;
+                icon-size: 14px;
+                label: "Close tab";
+                clicked => {
+                    Workspace.close-tab(root.tab.id);
+                }
+            }
+        }
+    }
+
+    // Inactive tabs show their close button over the title on hover so the tab strip does not reflow.
+    if !root.tab.active && (touch.has-hover || hover-close.has-hover): Rectangle {
+        x: parent.width - 24px;
+        width: 20px;
+        height: 20px;
+        border-radius: 5px;
+        background: Theme.chrome-solid;
+    }
+    hover-close := IconButton {
+        x: parent.width - 24px;
+        width: 20px;
+        height: 20px;
+        visible: !root.tab.active && (touch.has-hover || self.has-hover);
+        icon: Icons.close;
+        icon-size: 14px;
+        label: "Close tab";
+        clicked => {
+            Workspace.close-tab(root.tab.id);
+        }
+    }
+}
+
+component WorkspacePill inherits Rectangle {
+    callback clicked;
+    height: 26px;
+    horizontal-stretch: 0;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Shell.overlay == 4 ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+
+    accessible-role: button;
+    accessible-label: "Switch workspace, current: " + Shell.active-workspace-name;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 7px;
+        spacing: 7px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: Shell.active-workspace-color;
+            }
+        }
+
+        Label {
+            text: Shell.active-workspace-name;
+            font-weight: 600;
+            max-width: 140px;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: Icons.chevron-down;
+                size: 14px;
+                colorize: Theme.text-3;
+            }
+        }
+    }
+}
+
+component CountPill inherits Rectangle {
+    in property <image> icon;
+    in property <int> count;
+    in property <string> label;
+    in property <bool> accent;
+    callback clicked;
+
+    height: 26px;
+    horizontal-stretch: 0;
+    border-radius: 13px;
+    border-width: 1px;
+    border-color: root.accent ? Theme.accent : Theme.border;
+    background: touch.has-hover ? Theme.hover : transparent;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 10px;
+        spacing: 6px;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.icon;
+                size: 14px;
+                colorize: root.accent ? Theme.accent : Theme.text-2;
+            }
+        }
+
+        Text {
+            text: root.count;
+            color: root.accent ? Theme.accent : Theme.text-2;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component WindowButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> closes;
+    callback clicked;
+
+    width: 46px;
+    background: touch.has-hover ? (root.closes ? Theme.danger : Theme.hover) : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    Icon {
+        source: root.icon;
+        colorize: touch.has-hover ? (root.closes ? white : Theme.text) : Theme.text-2;
+    }
+}
+
+export component TopBar inherits Rectangle {
+    in property <bool> maximized;
+    // Left edge of the workspace pill, used to anchor the workspace popover.
+    out property <length> pill-x: pill.x;
+
+    height: 38px;
+    background: Theme.islands ? transparent : Theme.chrome;
+
+    WindowMoveArea {
+        HorizontalLayout {
+            // macOS draws its window buttons over the left edge of the bar.
+            padding-left: Shell.platform == 0 ? 78px : 8px;
+            padding-right: Shell.platform == 0 ? 8px : 0px;
+            spacing: 4px;
+            cross-axis-alignment: center;
+
+            IconButton {
+                icon: Icons.sidebar-toggle;
+                label: Shell.sidebar-visible ? "Hide sidebar" : "Show sidebar";
+                clicked => {
+                    Shell.toggle-sidebar();
+                }
+            }
+
+            pill := WorkspacePill {
+                clicked => {
+                    if (Shell.overlay == 4) {
+                        Shell.hide-overlay();
+                    } else {
+                        Shell.show-overlay(4);
+                    }
+                }
+            }
+
+            Separator {
+                height: 28px;
+            }
+
+            for tab in Workspace.tabs: Tab {
+                tab: tab;
+            }
+
+            IconButton {
+                icon: Icons.plus;
+                label: "New tab";
+                clicked => {
+                    Workspace.new-tab();
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 24px;
+                height: root.height;
+                TouchArea {
+                    double-clicked => {
+                        Shell.toggle-maximize();
+                    }
+                }
+            }
+
+            if Shell.tool-panels-mode == 1: IconButton {
+                icon: Icons.file-transfer;
+                label: "File Transfer";
+                clicked => {
+                    Shell.open-tool-panel(0);
+                }
+            }
+            if Shell.tool-panels-mode == 1 || Shell.tunnels-active > 0: CountPill {
+                icon: Icons.tunnel;
+                count: Shell.tunnels-active;
+                label: Shell.tunnels-active == 1 ? "1 tunnel open" : Shell.tunnels-active + " tunnels open";
+                clicked => {
+                    Shell.open-tool-panel(1);
+                }
+            }
+            if Shell.tool-panels-mode == 1: IconButton {
+                icon: Icons.snippet;
+                label: "Snippets";
+                clicked => {
+                    Shell.open-tool-panel(2);
+                }
+            }
+            if Shell.broadcast-count > 0: CountPill {
+                icon: Icons.broadcast;
+                count: Shell.broadcast-count;
+                accent: true;
+                label: "Broadcasting input to " + Shell.broadcast-count + " panes";
+            }
+            IconButton {
+                icon: Shell.vault-locked ? Icons.vault-locked : Icons.vault-unlocked;
+                label: Shell.vault-locked ? "Unlock vault" : "Lock vault";
+                clicked => {
+                    Shell.vault-clicked();
+                }
+            }
+
+            Separator {
+                height: 28px;
+            }
+
+            IconButton {
+                icon: Icons.split-right;
+                label: "Split right";
+                enabled: Workspace.can-split;
+                clicked => {
+                    Workspace.split-pane(false);
+                }
+            }
+
+            IconButton {
+                icon: Icons.split-down;
+                label: "Split down";
+                enabled: Workspace.can-split;
+                clicked => {
+                    Workspace.split-pane(true);
+                }
+            }
+
+            Rectangle {
+                height: 26px;
+                horizontal-stretch: 0;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: palette-touch.has-hover ? Theme.hover : transparent;
+                accessible-role: button;
+                accessible-label: "Open command palette";
+                accessible-action-default => {
+                    Shell.show-overlay(1);
+                }
+                palette-touch := TouchArea {
+                    clicked => {
+                        Shell.show-overlay(1);
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 7px;
+                    padding-right: Shell.platform == 0 ? 5px : 7px;
+                    spacing: 7px;
+                    cross-axis-alignment: center;
+                    Icon {
+                        source: Icons.search;
+                        colorize: palette-touch.has-hover ? Theme.text : Theme.text-2;
+                    }
+
+                    if Shell.platform == 0: Keycap {
+                        text: "⌘K";
+                    }
+                }
+            }
+
+            IconButton {
+                icon: Icons.settings;
+                label: "Settings";
+                clicked => {
+                    Shell.show-overlay(3);
+                }
+            }
+
+            if Shell.platform != 0: HorizontalLayout {
+                padding-left: 8px;
+                height: root.height;
+                WindowButton {
+                    icon: Icons.window-minimize;
+                    label: "Minimize";
+                    clicked => {
+                        Shell.minimize();
+                    }
+                }
+
+                WindowButton {
+                    icon: root.maximized ? Icons.window-restore : Icons.window-maximize;
+                    label: root.maximized ? "Restore" : "Maximize";
+                    clicked => {
+                        Shell.toggle-maximize();
+                    }
+                }
+
+                WindowButton {
+                    icon: Icons.window-close;
+                    label: "Close window";
+                    closes: true;
+                    clicked => {
+                        Shell.close-window();
+                    }
+                }
+            }
+        }
+    }
+
+    if !Theme.islands: Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.hairline;
+    }
+}

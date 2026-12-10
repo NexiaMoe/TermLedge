@@ -1,0 +1,618 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { PaneItem } from "types.slint";
+import { Button, Card, Icon, IconButton, Label } from "controls.slint";
+import { Shell } from "chrome.slint";
+import { Workspace } from "workspace.slint";
+import { Settings } from "settings.slint";
+
+component PaneHeader inherits Rectangle {
+    in property <PaneItem> pane;
+    height: 26px;
+    background: Theme.chrome;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 4px;
+        padding-bottom: root.pane.env-label != "" ? 2px : 1px;
+        spacing: 8px;
+        cross-axis-alignment: center;
+
+        if root.pane.env-label != "": Rectangle {
+            height: 16px;
+            border-radius: 3px;
+            background: root.pane.env-tint.with-alpha(0.18);
+            HorizontalLayout {
+                padding-left: 5px;
+                padding-right: 5px;
+                Text {
+                    text: root.pane.env-label;
+                    color: root.pane.env-tint;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        Label {
+            text: root.pane.title;
+            font-weight: 600;
+            color: root.pane.focused ? Theme.text : Theme.text-2;
+        }
+
+        Label {
+            horizontal-stretch: 1;
+            text: root.pane.subtitle;
+            color: Theme.text-2;
+            font-size: 12px;
+        }
+
+        if root.pane.broadcasting: HorizontalLayout {
+            spacing: 5px;
+            cross-axis-alignment: center;
+            Icon {
+                source: Icons.broadcast;
+                size: 14px;
+                colorize: Theme.accent;
+            }
+
+            Label {
+                text: "Broadcasting";
+                color: Theme.accent;
+                font-size: 12px;
+                font-weight: 600;
+            }
+        }
+        IconButton {
+            width: 24px;
+            height: 22px;
+            icon: Icons.split-right;
+            icon-size: 14px;
+            label: "Split right";
+            enabled: Workspace.can-split;
+            clicked => {
+                Workspace.pane-focused(root.pane.id);
+                Workspace.split-pane(false);
+            }
+        }
+
+        IconButton {
+            width: 24px;
+            height: 22px;
+            icon: Icons.close;
+            icon-size: 14px;
+            label: "Close pane";
+            clicked => {
+                Workspace.close-pane(root.pane.id);
+            }
+        }
+    }
+
+    Rectangle {
+        y: parent.height - self.height;
+        height: root.pane.env-label != "" ? 2px : 1px;
+        background: root.pane.env-label != "" ? root.pane.env-tint : Theme.hairline;
+    }
+}
+
+component ReconnectBanner inherits Rectangle {
+    in property <PaneItem> pane;
+    height: 32px;
+    background: Theme.chrome-solid;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 4px;
+        spacing: 8px;
+        cross-axis-alignment: center;
+        Icon {
+            source: Icons.error;
+            colorize: Theme.warning;
+        }
+
+        Label {
+            horizontal-stretch: 1;
+            text: root.pane.reconnect-text;
+        }
+
+        Button {
+            height: 24px;
+            text: "Reconnect now";
+            clicked => {
+                Workspace.reconnect-now(root.pane.id);
+            }
+        }
+    }
+
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.hairline;
+    }
+}
+
+component FindBar inherits Card {
+    in property <PaneItem> pane;
+    property <bool> case-sensitive;
+
+    width: 320px;
+    height: 32px;
+    border-radius: 7px;
+    drop-shadow-blur: 12px;
+    drop-shadow-offset-y: 4px;
+
+    init => {
+        if (Shell.overlay == 0) {
+            input.focus();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 4px;
+        spacing: 4px;
+        cross-axis-alignment: center;
+
+        Icon {
+            source: Icons.search;
+            colorize: Theme.text-3;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            height: 24px;
+            clip: true;
+            input := TextInput {
+                x: 4px;
+                width: parent.width - 4px;
+                height: parent.height;
+                single-line: true;
+                color: Theme.text;
+                font-size: 13px;
+                vertical-alignment: center;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.accent-text;
+                accessible-label: "Find in terminal output";
+                edited => {
+                    Workspace.find-changed(root.pane.id, self.text, root.case-sensitive);
+                }
+                key-pressed(event) => {
+                    if (event.text == Key.Return) {
+                        Workspace.find-step(root.pane.id, !event.modifiers.shift);
+                        return accept;
+                    }
+                    if (event.text == Key.Escape) {
+                        Workspace.find-close(root.pane.id);
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+        }
+
+        Label {
+            text: root.pane.find-count-text;
+            color: Theme.text-2;
+            font-size: 12px;
+        }
+
+        IconButton {
+            width: 24px;
+            height: 24px;
+            icon: Icons.case-sensitive;
+            icon-size: 14px;
+            rest-color: Theme.text-3;
+            active: root.case-sensitive;
+            label: root.case-sensitive ? "Ignore case" : "Match case";
+            clicked => {
+                root.case-sensitive = !root.case-sensitive;
+                Workspace.find-changed(root.pane.id, input.text, root.case-sensitive);
+            }
+        }
+
+        Rectangle {
+            width: 1px;
+            height: 16px;
+            background: Theme.hairline;
+        }
+
+        IconButton {
+            width: 24px;
+            height: 24px;
+            icon: Icons.chevron-up;
+            icon-size: 14px;
+            label: "Previous match";
+            clicked => {
+                Workspace.find-step(root.pane.id, false);
+            }
+        }
+
+        IconButton {
+            width: 24px;
+            height: 24px;
+            icon: Icons.chevron-down;
+            icon-size: 14px;
+            label: "Next match";
+            clicked => {
+                Workspace.find-step(root.pane.id, true);
+            }
+        }
+
+        IconButton {
+            width: 24px;
+            height: 24px;
+            icon: Icons.close;
+            icon-size: 14px;
+            label: "Close find";
+            clicked => {
+                Workspace.find-close(root.pane.id);
+            }
+        }
+    }
+}
+
+component FingerprintLine inherits Text {
+    color: Theme.text;
+    font-family: Settings.font-family;
+    font-size: 12px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component HostKeySheet inherits Card {
+    in property <PaneItem> pane;
+    property <bool> copied;
+
+    height: content.preferred-height;
+
+    // Copies through a text input so the clipboard needs no host round trip.
+    copy-source := TextInput {
+        visible: false;
+        width: 0px;
+        height: 0px;
+        read-only: true;
+        text: root.pane.host-key-fp;
+    }
+
+    copied-timer := Timer {
+        interval: 1.2s;
+        running: root.copied;
+        triggered => {
+            root.copied = false;
+        }
+    }
+
+    content := VerticalLayout {
+        padding: 20px;
+        spacing: 14px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            cross-axis-alignment: center;
+            Icon {
+                source: root.pane.host-key-changed ? Icons.host-key-changed : Icons.host-key;
+                size: 20px;
+                colorize: root.pane.host-key-changed ? Theme.danger : Theme.text;
+            }
+
+            Label {
+                horizontal-stretch: 1;
+                text: root.pane.host-key-changed ? "Host key changed for " + root.pane.host-key-host : "First connection to " + root.pane.host-key-host;
+                font-size: 15px;
+                font-weight: 600;
+            }
+        }
+
+        Text {
+            text: root.pane.host-key-changed ? "The key " + root.pane.host-key-host + " presented doesn't match the one you saved" + (root.pane.host-key-saved-on != "" ? " on " + root.pane.host-key-saved-on : "") + ". This happens after a server rebuild, but it can also mean someone is intercepting the connection. Confirm the change with the server's owner before replacing the saved key." : "You haven't connected to this host before. Check that this fingerprint matches the one your server provider or administrator published before you trust it.";
+            color: Theme.text-2;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+
+        if !root.pane.host-key-changed: Label {
+            text: root.pane.host-key-type + " key fingerprint";
+            color: Theme.text-2;
+            font-size: 12px;
+        }
+        if !root.pane.host-key-changed: Rectangle {
+            height: 34px;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            background: Theme.canvas-solid;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 4px;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                FingerprintLine {
+                    horizontal-stretch: 1;
+                    text: root.pane.host-key-fp;
+                }
+
+                IconButton {
+                    width: 26px;
+                    height: 26px;
+                    icon: root.copied ? Icons.check : Icons.copy;
+                    rest-color: root.copied ? Theme.success : Theme.text-2;
+                    label: "Copy fingerprint";
+                    clicked => {
+                        copy-source.select-all();
+                        copy-source.copy();
+                        root.copied = true;
+                    }
+                }
+            }
+        }
+        if root.pane.host-key-changed: Rectangle {
+            height: 104px;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            background: Theme.canvas-solid;
+            clip: true;
+            VerticalLayout {
+                Rectangle {
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Label {
+                                text: "Saved";
+                                font-weight: 600;
+                            }
+
+                            Label {
+                                text: root.pane.host-key-type + (root.pane.host-key-saved-on != "" ? "   " + root.pane.host-key-saved-on : "");
+                                color: Theme.text-2;
+                                font-size: 12px;
+                            }
+                        }
+
+                        FingerprintLine {
+                            text: root.pane.host-key-saved-fp;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    background: Theme.danger-soft;
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Label {
+                                text: "Presented";
+                                font-weight: 600;
+                            }
+
+                            Label {
+                                text: root.pane.host-key-type;
+                                color: Theme.text-2;
+                                font-size: 12px;
+                            }
+                        }
+
+                        FingerprintLine {
+                            text: root.pane.host-key-fp;
+                        }
+                    }
+                }
+            }
+        }
+        if !root.pane.host-key-changed: HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            Button {
+                text: "Cancel";
+                clicked => {
+                    Workspace.host-key-respond(root.pane.id, false);
+                }
+            }
+
+            Button {
+                text: "Trust and connect";
+                kind: 1;
+                clicked => {
+                    Workspace.host-key-respond(root.pane.id, true);
+                }
+            }
+        }
+        if root.pane.host-key-changed: HorizontalLayout {
+            spacing: 8px;
+            Button {
+                text: "Replace saved key and connect";
+                kind: 2;
+                clicked => {
+                    Workspace.host-key-respond(root.pane.id, true);
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            Button {
+                text: "Disconnect";
+                emphasized: true;
+                clicked => {
+                    Workspace.host-key-respond(root.pane.id, false);
+                }
+            }
+        }
+    }
+}
+
+export component TerminalPane inherits Rectangle {
+    in property <PaneItem> pane;
+    property <int> epoch: Workspace.focus-epoch;
+    property <bool> wants-focus: root.pane.focused;
+
+    function grab-focus() {
+        if (root.pane.focused && Shell.overlay == 0 && !root.pane.host-key-active) {
+            scope.focus();
+        }
+    }
+    function report-size() {
+        Workspace.pane-resized(root.pane.id, grid.width, grid.height);
+    }
+
+    init => {
+        root.grab-focus();
+        root.report-size();
+    }
+    changed epoch => {
+        root.grab-focus();
+    }
+    changed wants-focus => {
+        root.grab-focus();
+    }
+
+    scope := FocusScope {
+        key-pressed(event) => {
+            Workspace.term-key(root.pane.id, event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta) ? accept : reject
+        }
+
+        grid := Rectangle {
+            x: 12px;
+            y: 8px;
+            width: max(0px, parent.width - 24px);
+            height: max(0px, parent.height - 12px);
+            clip: true;
+
+            changed width => {
+                root.report-size();
+            }
+            changed height => {
+                root.report-size();
+            }
+
+            // With a logical frame size the frame maps 1:1 at any scale factor;
+            // without one it is shown at its own pixel size.
+            if root.pane.frame-width > 0: Image {
+                x: 0;
+                y: 0;
+                width: root.pane.frame-width;
+                height: root.pane.frame-height;
+                source: root.pane.frame;
+                image-rendering: pixelated;
+                image-fit: fill;
+            }
+            if root.pane.frame-width <= 0: Image {
+                x: 0;
+                y: 0;
+                source: root.pane.frame;
+                image-rendering: pixelated;
+                image-fit: preserve;
+            }
+
+            TouchArea {
+                mouse-cursor: text;
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down) {
+                        scope.focus();
+                        Workspace.pane-focused(root.pane.id);
+                        Workspace.term-pointer(root.pane.id, event.button == PointerEventButton.left ? 0 : event.button == PointerEventButton.right ? 3 : 4, self.mouse-x, self.mouse-y);
+                    } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
+                        Workspace.term-pointer(root.pane.id, 1, self.mouse-x, self.mouse-y);
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        Workspace.term-pointer(root.pane.id, 2, self.mouse-x, self.mouse-y);
+                    }
+                }
+                double-clicked => {
+                    Workspace.term-pointer(root.pane.id, 5, self.mouse-x, self.mouse-y);
+                }
+                scroll-event(event) => {
+                    Workspace.term-scroll(root.pane.id, event.delta-y / 1px);
+                    return accept;
+                }
+            }
+        }
+    }
+}
+
+export component PaneHost inherits Rectangle {
+    in property <PaneItem> pane;
+    in property <length> area-width;
+    in property <length> area-height;
+    property <length> inset: Theme.islands ? 4px : 0px;
+    property <length> header-height: root.pane.show-header ? 26px : 0px;
+    property <length> banner-height: root.pane.reconnecting ? 32px : 0px;
+
+    x: root.pane.x + root.inset;
+    y: root.pane.y + root.inset;
+    width: max(0px, root.pane.width - 2 * root.inset);
+    height: max(0px, root.pane.height - 2 * root.inset);
+    border-radius: Theme.islands ? 10px : 0px;
+    background: Theme.canvas;
+    clip: true;
+
+    // One image spans the whole workspace; each pane shows its own slice of it.
+    if Workspace.has-bg-image: Image {
+        x: -root.x;
+        y: -root.y;
+        width: root.area-width;
+        height: root.area-height;
+        source: Workspace.bg-image;
+        image-fit: Workspace.bg-image-fit == 1 ? ImageFit.contain : Workspace.bg-image-fit == 2 ? ImageFit.preserve : ImageFit.cover;
+        opacity: Workspace.bg-image-opacity;
+    }
+
+    TerminalPane {
+        x: 0;
+        y: root.header-height + root.banner-height;
+        width: parent.width;
+        height: max(0px, parent.height - self.y);
+        pane: root.pane;
+    }
+
+    if root.pane.show-header: PaneHeader {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        pane: root.pane;
+    }
+    if root.pane.reconnecting: ReconnectBanner {
+        x: 0;
+        y: root.header-height;
+        width: parent.width;
+        pane: root.pane;
+    }
+    if root.pane.find-open && !root.pane.host-key-active: FindBar {
+        x: max(8px, parent.width - self.width - 12px);
+        y: root.header-height + root.banner-height + 8px;
+        width: min(320px, parent.width - 16px);
+        pane: root.pane;
+    }
+    if root.pane.host-key-active: Rectangle {
+        x: 0;
+        y: root.header-height;
+        width: parent.width;
+        height: parent.height - self.y;
+        background: Theme.canvas-solid.with-alpha(0.6);
+        TouchArea { }
+
+        HostKeySheet {
+            y: min(48px, max(8px, (parent.height - self.height) / 2));
+            width: min(460px, parent.width - 24px);
+            pane: root.pane;
+        }
+    }
+
+    Rectangle {
+        border-radius: parent.border-radius;
+        border-width: root.pane.broadcasting || Theme.islands ? 1px : 0px;
+        border-color: root.pane.broadcasting ? Theme.accent : Theme.hairline;
+    }
+}

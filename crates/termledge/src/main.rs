@@ -1,0 +1,852 @@
+mod app;
+mod keymap;
+mod renderer;
+
+use app::{AppController, color_to_hex, int_to_tint, parse_hex_color, tint_to_int};
+use slint::{ComponentHandle, Timer, TimerMode};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use termledge_core::model::{
+    BackgroundFit, CursorStyle, LayoutMode, ThemeMode, ToolPanelPlacement, WindowTint,
+    WorkspaceProfile,
+};
+use termledge_core::store::Store;
+use termledge_ssh::client::SshConnectConfig;
+use termledge_ssh::dialer::parse_user_host_port;
+use termledge_ui::{AppWindow, Overlays, Settings, Shell, SidebarState, Workspace};
+
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,termledge=info")),
+        )
+        .init();
+
+    let db_path = dirs::data_local_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("termledge")
+        .join("termledge.db");
+    let store = Arc::new(Mutex::new(Store::open(&db_path)?));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("termledge-io")
+        .build()?;
+
+    let app = AppWindow::new()?;
+    let platform = if cfg!(target_os = "macos") {
+        0
+    } else if cfg!(target_os = "windows") {
+        1
+    } else {
+        2
+    };
+    app.global::<Shell>().set_platform(platform);
+
+    let ctrl = Rc::new(RefCell::new(AppController::new(store, runtime)));
+    {
+        let mut c = ctrl.borrow_mut();
+        c.open_local_tab(None, None);
+        c.sync_settings_ui(&app);
+        c.sync_ui(&app);
+    }
+
+    wire_shell(&app, ctrl.clone());
+    wire_workspace(&app, ctrl.clone());
+    wire_sidebar(&app, ctrl.clone());
+    wire_settings(&app, ctrl.clone());
+    wire_overlays(&app, ctrl.clone());
+
+    // Coalesced ~60fps tick draining async PTY/SSH output and rasterizing dirty visible panes.
+    let timer = Timer::default();
+    let tick_ctrl = ctrl.clone();
+    let tick_weak = app.as_weak();
+    timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
+        if let Some(a) = tick_weak.upgrade() {
+            tick_ctrl.borrow_mut().tick(&a);
+        }
+    });
+
+    app.run()?;
+    Ok(())
+}
+
+fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
+    let shell = app.global::<Shell>();
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    shell.on_route_key(move |text, control, alt, shift, meta| {
+        let Some(a) = w.upgrade() else {
+            return false;
+        };
+        let overlay_open = a.global::<Shell>().get_overlay() != 0;
+        let ch = text.to_ascii_lowercase();
+
+        // On macOS Slint maps Cmd -> `control`. On Win/Linux require Ctrl+Shift for terminal-safe shortcuts.
+        #[cfg(target_os = "macos")]
+        let primary = control && !alt && !meta;
+        #[cfg(not(target_os = "macos"))]
+        let primary = control && shift && !alt && !meta;
+
+        let _ = (alt, meta);
+
+        if primary {
+            match ch.as_str() {
+                "k" if !shift || cfg!(not(target_os = "macos")) => {
+                    a.global::<Shell>().set_overlay(1);
+                    c.borrow().update_palette(&a, "");
+                    return true;
+                }
+                "t" => {
+                    if !overlay_open {
+                        let mut st = c.borrow_mut();
+                        st.open_local_tab(None, None);
+                        st.sync_ui(&a);
+                        return true;
+                    }
+                }
+                "w" => {
+                    if !overlay_open {
+                        let mut st = c.borrow_mut();
+                        if let Some(tid) = st.active_tab_id()
+                            && let Some(pid) =
+                                st.tabs.iter().find(|t| t.id == tid).map(|t| t.focused_pane)
+                        {
+                            st.close_pane(pid);
+                            st.sync_ui(&a);
+                        }
+                        return true;
+                    }
+                }
+                "d" => {
+                    if !overlay_open {
+                        let mut st = c.borrow_mut();
+                        // Cmd+D splits right (vertical divider = true), Cmd+Shift+D splits down (false).
+                        let vertical = !shift;
+                        st.open_local_tab(None, Some(vertical));
+                        st.sync_ui(&a);
+                        return true;
+                    }
+                }
+                "b" => {
+                    let sh = a.global::<Shell>();
+                    sh.set_sidebar_visible(!sh.get_sidebar_visible());
+                    return true;
+                }
+                "f" => {
+                    if !overlay_open {
+                        let mut st = c.borrow_mut();
+                        if let Some(tid) = st.active_tab_id()
+                            && let Some(pid) =
+                                st.tabs.iter().find(|t| t.id == tid).map(|t| t.focused_pane)
+                            && let Some(pane) = st.panes.get_mut(&pid)
+                        {
+                            pane.find_open = !pane.find_open;
+                            if !pane.find_open {
+                                pane.find_query.clear();
+                                pane.find_matches.clear();
+                                pane.engine.mark_dirty();
+                            }
+                            st.ui_dirty = true;
+                        }
+                        return true;
+                    }
+                }
+                "," => {
+                    c.borrow().sync_settings_ui(&a);
+                    a.global::<Shell>().set_overlay(3);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    shell.on_select_workspace(move |ws_id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.select_workspace(ws_id.as_str());
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    shell.on_open_new_workspace(move || {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            let idx = st.workspaces.len() + 1;
+            let new_ws = WorkspaceProfile {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: format!("Workspace {idx}"),
+                badge_color: "#3FB9A8".to_string(),
+                window_tint: WindowTint::Forest,
+                theme_override: None,
+                bg_image_override: None,
+                sync_target: None,
+                sort_order: idx as i32,
+            };
+            if let Ok(store) = st.store.lock() {
+                let _ = store.upsert_workspace(&new_ws);
+            }
+            let new_id = new_ws.id.clone();
+            st.workspaces.push(new_ws);
+            st.select_workspace(&new_id);
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    shell.on_open_workspace_settings(move || {
+        if let Some(a) = w.upgrade() {
+            let st = c.borrow();
+            if let Some(ws) = st.active_workspace() {
+                let ov = a.global::<Overlays>();
+                ov.set_ws_id(ws.id.clone().into());
+                ov.set_ws_name(ws.name.clone().into());
+                ov.set_ws_tint(tint_to_int(ws.window_tint));
+                ov.set_ws_badge(parse_hex_color(&ws.badge_color));
+                ov.set_ws_can_delete(st.workspaces.len() > 1);
+            }
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    shell.on_open_overlay(move |which| {
+        if let Some(a) = w.upgrade() {
+            match which {
+                1 => c.borrow().update_palette(&a, ""),
+                2 => c.borrow().prepare_quick_connect(&a),
+                3 => c.borrow().sync_settings_ui(&a),
+                _ => {}
+            }
+        }
+    });
+
+    let w = app.as_weak();
+    shell.on_minimize(move || {
+        if let Some(a) = w.upgrade() {
+            a.window().set_minimized(true);
+        }
+    });
+
+    let w = app.as_weak();
+    shell.on_toggle_maximize(move || {
+        if let Some(a) = w.upgrade() {
+            let win = a.window();
+            win.set_maximized(!win.is_maximized());
+        }
+    });
+
+    let w = app.as_weak();
+    shell.on_close_window(move || {
+        if let Some(a) = w.upgrade() {
+            let _ = a.hide();
+        }
+    });
+}
+
+fn wire_workspace(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
+    let ws = app.global::<Workspace>();
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ws.on_select_tab(move |id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            let ws_id = st.settings.active_workspace_id.clone();
+            st.active_tab_by_ws.insert(ws_id, id as u64);
+            st.sync_ui(&a);
+            let wg = a.global::<Workspace>();
+            wg.set_focus_epoch(wg.get_focus_epoch() + 1);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ws.on_close_tab(move |id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.close_tab(id as u64);
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ws.on_new_tab(move || {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.open_local_tab(None, None);
+            st.sync_ui(&a);
+            let wg = a.global::<Workspace>();
+            wg.set_focus_epoch(wg.get_focus_epoch() + 1);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ws.on_split_pane(move |split_down| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            // Slint `split-pane(true)` means split down (horizontal divider -> vertical=false).
+            st.open_local_tab(None, Some(!split_down));
+            st.sync_ui(&a);
+            let wg = a.global::<Workspace>();
+            wg.set_focus_epoch(wg.get_focus_epoch() + 1);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ws.on_close_pane(move |pane_id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.close_pane(pane_id as u64);
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ws.on_workspace_resized(move |width, height| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.workspace_area = (width, height);
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ws.on_pane_resized(move |pane_id, grid_w, grid_h| {
+        if let Some(a) = w.upgrade() {
+            let scale = a.window().scale_factor().max(1.0);
+            c.borrow_mut()
+                .handle_pane_resized(pane_id as u64, grid_w, grid_h, scale);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ws.on_divider_dragged(move |div_id, pos| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.handle_divider_drag(div_id as u64, pos);
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ws.on_divider_reset(move |div_id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            if let Some(tid) = st.active_tab_id()
+                && let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tid)
+            {
+                tab.tree.reset_divider(div_id as u64);
+                st.sync_ui(&a);
+            }
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ws.on_pane_focused(move |pane_id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            if let Some(tid) = st.active_tab_id() {
+                let target = pane_id as u64;
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tid) {
+                    tab.focused_pane = target;
+                }
+                if let Some(p) = st.panes.get(&target) {
+                    p.engine.mark_dirty();
+                }
+                st.sync_ui(&a);
+            }
+        }
+    });
+
+    let c = ctrl.clone();
+    ws.on_term_key(move |pane_id, text, control, alt, shift, meta| {
+        c.borrow_mut()
+            .handle_term_key(pane_id as u64, text.as_str(), control, alt, shift, meta)
+    });
+
+    let c = ctrl.clone();
+    ws.on_term_scroll(move |pane_id, delta_px| {
+        let lines = (delta_px / 18.0).round() as i32;
+        if lines != 0
+            && let Some(p) = c.borrow().panes.get(&(pane_id as u64))
+        {
+            p.engine.scroll_lines(lines);
+        }
+    });
+
+    let c = ctrl.clone();
+    ws.on_reconnect_now(move |pane_id| {
+        let mut st = c.borrow_mut();
+        let cfg = st.panes.get_mut(&(pane_id as u64)).and_then(|p| {
+            p.reconnect_at = None;
+            p.conn_state = app::PaneConnState::Connecting;
+            p.ssh_config.clone()
+        });
+        if let Some(cfg) = cfg {
+            st.spawn_ssh_connect(pane_id as u64, cfg);
+            st.ui_dirty = true;
+        }
+    });
+
+    let c = ctrl.clone();
+    ws.on_find_changed(move |pane_id, query, case_sensitive| {
+        let mut st = c.borrow_mut();
+        if let Some(p) = st.panes.get_mut(&(pane_id as u64)) {
+            p.find_query = query.to_string();
+            p.find_case_sensitive = case_sensitive;
+            p.find_matches = p.engine.find_visible_matches(&p.find_query, case_sensitive);
+            p.find_current = 0;
+            p.engine.mark_dirty();
+            st.ui_dirty = true;
+        }
+    });
+
+    let c = ctrl.clone();
+    ws.on_find_step(move |pane_id, forward| {
+        let mut st = c.borrow_mut();
+        if let Some(p) = st.panes.get_mut(&(pane_id as u64))
+            && !p.find_matches.is_empty()
+        {
+            let len = p.find_matches.len();
+            p.find_current = if forward {
+                (p.find_current + 1) % len
+            } else {
+                (p.find_current + len - 1) % len
+            };
+            p.engine.mark_dirty();
+            st.ui_dirty = true;
+        }
+    });
+
+    let c = ctrl.clone();
+    ws.on_find_close(move |pane_id| {
+        let mut st = c.borrow_mut();
+        if let Some(p) = st.panes.get_mut(&(pane_id as u64)) {
+            p.find_open = false;
+            p.find_query.clear();
+            p.find_matches.clear();
+            p.engine.mark_dirty();
+            st.ui_dirty = true;
+        }
+    });
+
+    let c = ctrl.clone();
+    ws.on_host_key_respond(move |pane_id, accept| {
+        let mut st = c.borrow_mut();
+        if let Some(p) = st.panes.get_mut(&(pane_id as u64))
+            && let Some((_, responder)) = p.pending_host_key.take()
+        {
+            let _ = responder.send(accept);
+            st.ui_dirty = true;
+        }
+    });
+}
+
+fn wire_sidebar(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
+    let sb = app.global::<SidebarState>();
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    sb.on_filter_changed(move |text| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.sidebar_filter = text.to_string();
+            st.sync_sidebar(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    sb.on_row_clicked(move |id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            let id_s = id.to_string();
+            if id_s.starts_with("folder:") {
+                if !st.collapsed_folders.remove(&id_s) {
+                    st.collapsed_folders.insert(id_s.clone());
+                }
+            }
+            st.selected_sidebar_id = Some(id_s);
+            st.sync_sidebar(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    sb.on_row_activated(move |id, in_split| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            if let Some(host_id) = id.as_str().strip_prefix("host:") {
+                st.open_host(host_id, in_split.then_some(true));
+                st.sync_ui(&a);
+                let wg = a.global::<Workspace>();
+                wg.set_focus_epoch(wg.get_focus_epoch() + 1);
+            }
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    sb.on_add_clicked(move |section| {
+        if let Some(a) = w.upgrade()
+            && section == 0
+        {
+            c.borrow().prepare_quick_connect(&a);
+            a.global::<Shell>().set_overlay(2);
+        }
+    });
+}
+
+fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
+    let s = app.global::<Settings>();
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    s.on_set_theme_mode(move |mode| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.settings.theme_mode = match mode {
+                0 => ThemeMode::System,
+                1 => ThemeMode::Light,
+                _ => ThemeMode::Dark,
+            };
+            st.save_settings();
+            for p in st.panes.values() {
+                p.engine.mark_dirty();
+            }
+            st.sync_settings_ui(&a);
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    s.on_set_layout_mode(move |mode| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.settings.layout_mode = if mode == 1 {
+                LayoutMode::Islands
+            } else {
+                LayoutMode::Flush
+            };
+            st.save_settings();
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    s.on_set_tool_panels_mode(move |mode| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.settings.tool_panels = if mode == 1 {
+                ToolPanelPlacement::Modal
+            } else {
+                ToolPanelPlacement::Sidebar
+            };
+            st.save_settings();
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    s.on_set_theme(move |theme_id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            if st.effective_is_dark() {
+                st.settings.dark_theme_id = theme_id.to_string();
+            } else {
+                st.settings.light_theme_id = theme_id.to_string();
+            }
+            st.save_settings();
+            for p in st.panes.values() {
+                p.engine.mark_dirty();
+            }
+            st.sync_settings_ui(&a);
+            st.ui_dirty = true;
+        }
+    });
+
+    let c = ctrl.clone();
+    s.on_set_font_family(move |family| {
+        let mut st = c.borrow_mut();
+        st.settings.font_family = family.to_string();
+        st.save_settings();
+        for p in st.panes.values() {
+            p.engine.mark_dirty();
+        }
+    });
+
+    let c = ctrl.clone();
+    s.on_set_font_size(move |size| {
+        let mut st = c.borrow_mut();
+        st.settings.font_size = size.clamp(8, 32) as u16;
+        st.save_settings();
+        for p in st.panes.values() {
+            p.engine.mark_dirty();
+        }
+    });
+
+    let c = ctrl.clone();
+    s.on_set_line_height(move |lh| {
+        let mut st = c.borrow_mut();
+        st.settings.line_height = lh.clamp(1.0, 1.8);
+        st.save_settings();
+        for p in st.panes.values() {
+            p.engine.mark_dirty();
+        }
+    });
+
+    let c = ctrl.clone();
+    s.on_set_cursor_style(move |style| {
+        let mut st = c.borrow_mut();
+        st.settings.cursor_style = match style {
+            1 => CursorStyle::Bar,
+            2 => CursorStyle::Underline,
+            _ => CursorStyle::Block,
+        };
+        st.save_settings();
+        for p in st.panes.values() {
+            p.engine.mark_dirty();
+        }
+    });
+
+    let c = ctrl.clone();
+    s.on_set_cursor_blink(move |blink| {
+        let mut st = c.borrow_mut();
+        st.settings.cursor_blink = blink;
+        st.save_settings();
+    });
+
+    let c = ctrl.clone();
+    s.on_set_window_opacity(move |pct| {
+        let mut st = c.borrow_mut();
+        st.settings.window_opacity = (pct.clamp(50, 100) as f32) / 100.0;
+        st.save_settings();
+        for p in st.panes.values() {
+            p.engine.mark_dirty();
+        }
+    });
+
+    let c = ctrl.clone();
+    s.on_set_window_blur(move |blur| {
+        let mut st = c.borrow_mut();
+        st.settings.window_blur = blur;
+        st.save_settings();
+    });
+
+    let c = ctrl.clone();
+    s.on_set_bg_image_opacity(move |pct| {
+        let mut st = c.borrow_mut();
+        st.settings.bg_image_opacity = (pct.clamp(0, 100) as f32) / 100.0;
+        st.save_settings();
+        for p in st.panes.values() {
+            p.engine.mark_dirty();
+        }
+    });
+
+    let c = ctrl.clone();
+    s.on_set_bg_image_fit(move |fit| {
+        let mut st = c.borrow_mut();
+        st.settings.bg_image_fit = match fit {
+            1 => BackgroundFit::Contain,
+            2 => BackgroundFit::Center,
+            _ => BackgroundFit::Cover,
+        };
+        st.save_settings();
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    s.on_import_ssh_config(move || {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.import_default_ssh_config(&a);
+            st.sync_ui(&a);
+        }
+    });
+}
+
+fn wire_overlays(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
+    let ov = app.global::<Overlays>();
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ov.on_palette_query_changed(move |q| {
+        if let Some(a) = w.upgrade() {
+            c.borrow().update_palette(&a, q.as_str());
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ov.on_palette_activated(move |id| {
+        if let Some(a) = w.upgrade() {
+            a.global::<Shell>().set_overlay(0);
+            let mut st = c.borrow_mut();
+            let id_s = id.as_str();
+            if let Some(hid) = id_s.strip_prefix("host:") {
+                st.open_host(hid, None);
+            } else if let Some(target) = id_s.strip_prefix("quick-ssh:") {
+                let default_user = std::env::var("USER").unwrap_or_else(|_| "root".into());
+                let (user, host, port) = parse_user_host_port(target, &default_user);
+                let cfg = SshConnectConfig {
+                    host_label: host.clone(),
+                    hostname: host,
+                    port,
+                    username: user,
+                    password: None,
+                    identity_file: None,
+                    key_passphrase: None,
+                    proxy: termledge_core::model::ProxyConfig::None,
+                    keepalive_secs: 30,
+                    cols: 100,
+                    rows: 30,
+                };
+                st.open_ssh_pane(
+                    None,
+                    cfg,
+                    "server".into(),
+                    termledge_core::model::EnvTag::None,
+                    None,
+                );
+            } else {
+                match id_s {
+                    "act:new-local" => {
+                        st.open_local_tab(None, None);
+                    }
+                    "act:quick-connect" => {
+                        st.prepare_quick_connect(&a);
+                        a.global::<Shell>().set_overlay(2);
+                    }
+                    "act:split-right" => {
+                        st.open_local_tab(None, Some(true));
+                    }
+                    "act:split-down" => {
+                        st.open_local_tab(None, Some(false));
+                    }
+                    "act:toggle-layout" => {
+                        st.settings.layout_mode = match st.settings.layout_mode {
+                            LayoutMode::Flush => LayoutMode::Islands,
+                            LayoutMode::Islands => LayoutMode::Flush,
+                        };
+                        st.save_settings();
+                    }
+                    "act:settings" => {
+                        st.sync_settings_ui(&a);
+                        a.global::<Shell>().set_overlay(3);
+                    }
+                    _ => {}
+                }
+            }
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ov.on_quick_connect(move || {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.submit_quick_connect(&a);
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ov.on_ws_rename(move |ws_id, name| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            if let Some(ws) = st.workspaces.iter_mut().find(|w| w.id == ws_id.as_str()) {
+                ws.name = name.to_string();
+                let clone = ws.clone();
+                if let Ok(store) = st.store.lock() {
+                    let _ = store.upsert_workspace(&clone);
+                }
+            }
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ov.on_ws_set_tint(move |ws_id, tint| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            if let Some(ws) = st.workspaces.iter_mut().find(|w| w.id == ws_id.as_str()) {
+                ws.window_tint = int_to_tint(tint);
+                let clone = ws.clone();
+                if let Ok(store) = st.store.lock() {
+                    let _ = store.upsert_workspace(&clone);
+                }
+            }
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ov.on_ws_set_badge(move |ws_id, color| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            if let Some(ws) = st.workspaces.iter_mut().find(|w| w.id == ws_id.as_str()) {
+                ws.badge_color = color_to_hex(color);
+                let clone = ws.clone();
+                if let Ok(store) = st.store.lock() {
+                    let _ = store.upsert_workspace(&clone);
+                }
+            }
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ov.on_ws_delete(move |ws_id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            if st.workspaces.len() <= 1 {
+                return;
+            }
+            let id_s = ws_id.to_string();
+            st.workspaces.retain(|w| w.id != id_s);
+            let tab_ids: Vec<u64> = st
+                .tabs
+                .iter()
+                .filter(|t| t.workspace_id == id_s)
+                .map(|t| t.id)
+                .collect();
+            for tid in tab_ids {
+                st.close_tab(tid);
+            }
+            if let Ok(store) = st.store.lock() {
+                let _ = store.delete_workspace(&id_s);
+            }
+            if let Some(first_id) = st.workspaces.first().map(|w| w.id.clone()) {
+                st.select_workspace(&first_id);
+            }
+            st.sync_ui(&a);
+        }
+    });
+}

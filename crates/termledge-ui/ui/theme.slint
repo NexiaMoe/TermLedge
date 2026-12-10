@@ -1,0 +1,62 @@
+export global Theme {
+    in-out property <bool> dark: true;
+    // 0=Slate, 1=Midnight, 2=Forest, 3=Charcoal, 4=Espresso, 5=Plum. Tints apply to the dark palette only.
+    in-out property <int> window-tint: 0;
+    in-out property <bool> islands: false;
+    in-out property <float> window-opacity: 1.0;
+
+    pure public function tint-name(t: int) -> string {
+        return t == 1 ? "Midnight" : t == 2 ? "Forest" : t == 3 ? "Charcoal" : t == 4 ? "Espresso" : t == 5 ? "Plum" : "Slate";
+    }
+    pure public function tint-chrome(t: int) -> color {
+        return t == 1 ? #242B33 : t == 2 ? #252C28 : t == 3 ? #262626 : t == 4 ? #2D2926 : t == 5 ? #2C2730 : #2B2D31;
+    }
+    pure public function tint-canvas(t: int) -> color {
+        return t == 1 ? #1D232A : t == 2 ? #1E2420 : t == 3 ? #1E1E1E : t == 4 ? #241F1D : t == 5 ? #231F27 : #222428;
+    }
+    pure public function tint-raised(t: int) -> color {
+        return t == 1 ? #2A323C : t == 2 ? #2B332E : t == 3 ? #2C2C2C : t == 4 ? #332E2A : t == 5 ? #322C37 : #2E3136;
+    }
+    pure public function tint-backdrop(t: int) -> color {
+        return t == 1 ? #14181D : t == 2 ? #141916 : t == 3 ? #141414 : t == 4 ? #181513 : t == 5 ? #18151B : #17191C;
+    }
+
+    // Opaque surfaces. Modals, popovers and sheets always use these.
+    out property <color> chrome-solid: dark ? tint-chrome(window-tint) : #ECEDEF;
+    out property <color> canvas-solid: dark ? tint-canvas(window-tint) : #F7F7F8;
+    out property <color> raised: dark ? tint-raised(window-tint) : #FFFFFF;
+    out property <color> backdrop-solid: dark ? tint-backdrop(window-tint) : #E2E4E8;
+
+    // Shell surfaces follow the window opacity setting.
+    out property <color> chrome: chrome-solid.with-alpha(window-opacity);
+    out property <color> canvas: canvas-solid.with-alpha(window-opacity);
+    out property <color> backdrop: backdrop-solid.with-alpha(window-opacity);
+
+    out property <color> text: dark ? #E6E7EA : #1F2328;
+    out property <color> text-2: dark ? #A9ADB5 : #59606B;
+    out property <color> text-3: dark ? #71767F : #8A919C;
+
+    out property <color> hairline: dark ? #FFFFFF14 : #0000001A;
+    out property <color> border: dark ? #FFFFFF24 : #00000026;
+    out property <color> hover: dark ? #FFFFFF0D : #0000000A;
+    out property <color> pressed: dark ? #FFFFFF1A : #00000014;
+    out property <color> selected: dark ? #FFFFFF14 : #00000012;
+    out property <color> control: dark ? #FFFFFF0F : #FFFFFF;
+    out property <color> control-hover: dark ? #FFFFFF1A : #F3F4F6;
+    out property <color> field: dark ? #FFFFFF0A : #FFFFFF;
+    out property <color> switch-off: dark ? #4A4E56 : #C4C8CF;
+    out property <color> knob: #FFFFFF;
+
+    out property <color> accent: dark ? #D4845A : #A95B34;
+    out property <color> accent-text: dark ? #1B1210 : #FFFFFF;
+    out property <color> accent-soft: accent.with-alpha(0.22);
+    out property <color> danger: dark ? #E5484D : #CE2C31;
+    out property <color> danger-soft: danger.with-alpha(0.16);
+    out property <color> warning: dark ? #E2B93B : #A87900;
+    out property <color> success: dark ? #46A758 : #2E8B45;
+
+    out property <color> scrim: dark ? #00000080 : #00000040;
+    out property <color> shadow: dark ? #00000073 : #00000033;
+
+    out property <[color]> badge-colors: [#D4845A, #5B9BF8, #3DB8A5, #E66A9E, #9D7FE8, #9BA1AB];
+}

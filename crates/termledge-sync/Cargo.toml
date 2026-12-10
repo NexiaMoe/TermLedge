@@ -1,0 +1,4 @@
+[package]
+name = "termledge-sync"
+version.workspace = true
+edition.workspace = true

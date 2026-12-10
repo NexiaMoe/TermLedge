@@ -1,0 +1,756 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { PaletteItem } from "types.slint";
+import { Button, Card, Checkbox, Icon, IconButton, Keycap, Label, SegmentedControl, TextField } from "controls.slint";
+import { Shell } from "chrome.slint";
+import { Settings } from "settings.slint";
+
+export global Overlays {
+    // Command palette
+    in-out property <string> palette-query;
+    in property <[PaletteItem]> palette-items;
+    in-out property <int> palette-selected;
+    callback palette-query-changed(string);
+    callback palette-activated(string);
+
+    // Quick connect. The host reads these fields when `quick-connect` fires.
+    // 0=SSH, 1=Serial, 2=Local
+    in-out property <int> qc-protocol;
+    in-out property <string> qc-target;
+    in-out property <string> qc-password;
+    in-out property <string> qc-identity;
+    in-out property <string> qc-serial-port;
+    in property <[string]> qc-serial-ports;
+    in-out property <int> qc-baud: 115200;
+    in-out property <string> qc-shell;
+    in-out property <bool> qc-save;
+    in property <bool> qc-connecting;
+    in property <string> qc-error;
+    callback quick-connect();
+    callback qc-choose-identity();
+
+    // Workspace settings. The host fills these before showing overlay 5.
+    in-out property <string> ws-id;
+    in-out property <string> ws-name;
+    in-out property <int> ws-tint;
+    in-out property <color> ws-badge;
+    in property <bool> ws-can-delete: true;
+    callback ws-rename(string, string);
+    callback ws-set-tint(string, int);
+    callback ws-set-badge(string, color);
+    callback ws-delete(string);
+}
+
+component PaletteRow inherits Rectangle {
+    in property <PaletteItem> item;
+    in property <bool> selected;
+    callback clicked;
+    callback hovered;
+
+    height: 34px;
+
+    Rectangle {
+        x: 8px;
+        width: parent.width - 16px;
+        border-radius: 6px;
+        background: root.selected ? Theme.accent-soft : transparent;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+        moved => {
+            root.hovered();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        spacing: 12px;
+        cross-axis-alignment: center;
+        Icon {
+            source: root.item.icon;
+            colorize: root.selected ? Theme.text : Theme.text-2;
+        }
+
+        Label {
+            text: root.item.title;
+            font-size: 14px;
+        }
+
+        Label {
+            horizontal-stretch: 1;
+            text: root.item.detail;
+            color: Theme.text-3;
+        }
+
+        Label {
+            text: root.item.kind-label;
+            color: Theme.text-2;
+        }
+
+        if root.item.shortcut != "": Keycap {
+            text: root.item.shortcut;
+        }
+    }
+}
+
+export component CommandPalette inherits Card {
+    property <length> row-height: 34px;
+    property <length> list-height: min(Overlays.palette-items.length, 9) * root.row-height;
+
+    width: 600px;
+    height: 46px + (Overlays.palette-items.length > 0 ? root.list-height + 17px : 0px);
+    clip: true;
+
+    function move(delta: int) {
+        Overlays.palette-selected = clamp(Overlays.palette-selected + delta, 0, max(0, Overlays.palette-items.length - 1));
+        if (Overlays.palette-selected * root.row-height < -list.content-y) {
+            list.content-y = -Overlays.palette-selected * root.row-height;
+        } else if ((Overlays.palette-selected + 1) * root.row-height > -list.content-y + root.list-height) {
+            list.content-y = root.list-height - (Overlays.palette-selected + 1) * root.row-height;
+        }
+    }
+    function activate(index: int) {
+        if (index >= 0 && index < Overlays.palette-items.length) {
+            Overlays.palette-activated(Overlays.palette-items[index].id);
+        }
+    }
+
+    init => {
+        Overlays.palette-query = "";
+        Overlays.palette-selected = 0;
+        Overlays.palette-query-changed("");
+        input.focus();
+    }
+
+    HorizontalLayout {
+        y: 0;
+        height: 46px;
+        padding-left: 18px;
+        padding-right: 16px;
+        spacing: 12px;
+        cross-axis-alignment: center;
+        Icon {
+            source: Icons.search;
+            colorize: Theme.text-3;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            height: 30px;
+            clip: true;
+            if input.text == "": Text {
+                x: 0;
+                width: parent.width;
+                text: "Search hosts, commands and settings";
+                color: Theme.text-3;
+                font-size: 15px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            input := TextInput {
+                x: 0;
+                width: parent.width;
+                height: parent.height;
+                text <=> Overlays.palette-query;
+                single-line: true;
+                color: Theme.text;
+                font-size: 15px;
+                vertical-alignment: center;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.accent-text;
+                accessible-label: "Command palette search";
+                edited => {
+                    Overlays.palette-selected = 0;
+                    list.content-y = 0;
+                    Overlays.palette-query-changed(self.text);
+                }
+                accepted => {
+                    root.activate(Overlays.palette-selected);
+                }
+                key-pressed(event) => {
+                    if (event.text == Key.DownArrow) {
+                        root.move(1);
+                        return accept;
+                    }
+                    if (event.text == Key.UpArrow) {
+                        root.move(-1);
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+        }
+
+        Keycap {
+            text: "esc";
+        }
+    }
+
+    Rectangle {
+        y: 46px;
+        height: 1px;
+        background: Theme.hairline;
+        visible: Overlays.palette-items.length > 0;
+    }
+
+    list := ListView {
+        x: 0;
+        y: 55px;
+        width: parent.width;
+        height: root.list-height;
+        for item[i] in Overlays.palette-items: PaletteRow {
+            item: item;
+            selected: i == Overlays.palette-selected;
+            hovered => {
+                Overlays.palette-selected = i;
+            }
+            clicked => {
+                root.activate(i);
+            }
+        }
+    }
+}
+
+component FieldLabel inherits Label {
+    color: Theme.text-2;
+    font-size: 12px;
+    height: 18px;
+}
+
+component ModalHeader inherits Rectangle {
+    in property <string> title;
+    in property <string> close-label;
+    height: 52px;
+    Label {
+        x: 20px;
+        width: parent.width - 72px;
+        text: root.title;
+        font-size: 15px;
+        font-weight: 600;
+    }
+
+    IconButton {
+        x: parent.width - 28px - 12px;
+        icon: Icons.close;
+        label: root.close-label;
+        clicked => {
+            Shell.hide-overlay();
+        }
+    }
+
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.hairline;
+    }
+}
+
+export component QuickConnectModal inherits Card {
+    property <[int]> baud-rates: [9600, 19200, 38400, 57600, 115200];
+
+    width: 460px;
+    height: content.preferred-height;
+
+    init => {
+        target.focus-input();
+    }
+
+    content := VerticalLayout {
+        ModalHeader {
+            title: "Quick connect";
+            close-label: "Close quick connect";
+        }
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 6px;
+
+            HorizontalLayout {
+                alignment: start;
+                SegmentedControl {
+                    options: ["SSH", "Serial", "Local"];
+                    current: Overlays.qc-protocol;
+                    selected(index) => {
+                        Overlays.qc-protocol = index;
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 6px;
+            }
+
+            if Overlays.qc-protocol == 0: FieldLabel {
+                text: "Host";
+            }
+            target := TextField {
+                visible: Overlays.qc-protocol == 0;
+                height: Overlays.qc-protocol == 0 ? 30px : 0px;
+                text <=> Overlays.qc-target;
+                label: "Host";
+                placeholder: "user@host:22";
+                font-family: Settings.font-family;
+                accepted => {
+                    Overlays.quick-connect();
+                }
+            }
+
+            if Overlays.qc-protocol == 2: FieldLabel {
+                text: "Shell";
+            }
+            if Overlays.qc-protocol == 2: TextField {
+                text <=> Overlays.qc-shell;
+                label: "Shell";
+                placeholder: "Login shell";
+                font-family: Settings.font-family;
+                accepted => {
+                    Overlays.quick-connect();
+                }
+            }
+            if Overlays.qc-protocol == 0: FieldLabel {
+                text: "Password";
+            }
+            if Overlays.qc-protocol == 0: TextField {
+                text <=> Overlays.qc-password;
+                label: "Password";
+                placeholder: "Leave empty to use a key or agent";
+                password: true;
+                accepted => {
+                    Overlays.quick-connect();
+                }
+            }
+            if Overlays.qc-protocol == 0: FieldLabel {
+                text: "Identity file";
+            }
+            if Overlays.qc-protocol == 0: HorizontalLayout {
+                spacing: 8px;
+                TextField {
+                    horizontal-stretch: 1;
+                    text <=> Overlays.qc-identity;
+                    label: "Identity file";
+                    placeholder: "~/.ssh/id_ed25519";
+                    icon: Icons.ssh-key;
+                    has-icon: true;
+                    font-family: Settings.font-family;
+                    accepted => {
+                        Overlays.quick-connect();
+                    }
+                }
+
+                Button {
+                    text: "Choose...";
+                    clicked => {
+                        Overlays.qc-choose-identity();
+                    }
+                }
+            }
+
+            if Overlays.qc-protocol == 1: FieldLabel {
+                text: "Port";
+            }
+            if Overlays.qc-protocol == 1: TextField {
+                text <=> Overlays.qc-serial-port;
+                label: "Serial port";
+                placeholder: Shell.platform == 1 ? "COM3" : "/dev/ttyUSB0";
+                icon: Icons.serial-port;
+                has-icon: true;
+                font-family: Settings.font-family;
+                accepted => {
+                    Overlays.quick-connect();
+                }
+            }
+            if Overlays.qc-protocol == 1: VerticalLayout {
+                for port in Overlays.qc-serial-ports: Rectangle {
+                    height: 26px;
+                    border-radius: 5px;
+                    background: port == Overlays.qc-serial-port ? Theme.selected : port-touch.has-hover ? Theme.hover : transparent;
+                    port-touch := TouchArea {
+                        clicked => {
+                            Overlays.qc-serial-port = port;
+                        }
+                    }
+
+                    Label {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        text: port;
+                        font-family: Settings.font-family;
+                        font-size: 12px;
+                    }
+                }
+            }
+            if Overlays.qc-protocol == 1: FieldLabel {
+                text: "Baud rate";
+            }
+            if Overlays.qc-protocol == 1: HorizontalLayout {
+                alignment: start;
+                SegmentedControl {
+                    options: ["9600", "19200", "38400", "57600", "115200"];
+                    current: Overlays.qc-baud == 9600 ? 0 : Overlays.qc-baud == 19200 ? 1 : Overlays.qc-baud == 38400 ? 2 : Overlays.qc-baud == 57600 ? 3 : Overlays.qc-baud == 115200 ? 4 : -1;
+                    selected(index) => {
+                        Overlays.qc-baud = root.baud-rates[index];
+                    }
+                }
+            }
+
+            if Overlays.qc-protocol != 2: Rectangle {
+                height: 6px;
+            }
+            if Overlays.qc-protocol != 2: Checkbox {
+                text: "Save to Hosts";
+                checked: Overlays.qc-save;
+                toggled(on) => {
+                    Overlays.qc-save = on;
+                }
+            }
+            if Overlays.qc-error != "": HorizontalLayout {
+                padding-top: 6px;
+                spacing: 8px;
+                Icon {
+                    source: Icons.error;
+                    colorize: Theme.danger;
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: Overlays.qc-error;
+                    color: Theme.danger;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.hairline;
+        }
+
+        HorizontalLayout {
+            padding: 12px;
+            padding-right: 20px;
+            spacing: 8px;
+            alignment: end;
+            Button {
+                text: "Cancel";
+                clicked => {
+                    Shell.hide-overlay();
+                }
+            }
+
+            Button {
+                text: "Connect";
+                kind: 1;
+                busy: Overlays.qc-connecting;
+                clicked => {
+                    Overlays.quick-connect();
+                }
+            }
+        }
+    }
+}
+
+component MenuRow inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    callback clicked;
+    height: 32px;
+    border-radius: 6px;
+    background: touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Icon {
+            source: root.icon;
+        }
+
+        Label {
+            horizontal-stretch: 1;
+            text: root.text;
+            font-size: 14px;
+        }
+    }
+}
+
+export component WorkspacePopover inherits Card {
+    width: 260px;
+    height: Shell.workspaces.length * 32px + 81px;
+
+    content := VerticalLayout {
+        padding: 4px;
+        for workspace in Shell.workspaces: Rectangle {
+            height: 32px;
+            border-radius: 6px;
+            background: workspace.active ? Theme.selected : workspace-touch.has-hover ? Theme.hover : transparent;
+            accessible-role: button;
+            accessible-label: workspace.name;
+            accessible-action-default => {
+                workspace-touch.clicked();
+            }
+            workspace-touch := TouchArea {
+                clicked => {
+                    Shell.hide-overlay();
+                    Shell.select-workspace(workspace.id);
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 10px;
+                spacing: 10px;
+                cross-axis-alignment: center;
+                Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: workspace.badge-color;
+                }
+
+                Label {
+                    text: workspace.name;
+                    font-size: 14px;
+                }
+
+                Label {
+                    horizontal-stretch: 1;
+                    horizontal-alignment: right;
+                    text: workspace.detail;
+                    color: Theme.text-2;
+                    font-size: 12px;
+                }
+
+                if workspace.active: Icon {
+                    source: Icons.check;
+                    size: 14px;
+                    colorize: Theme.text-2;
+                }
+            }
+        }
+
+        Rectangle {
+            height: 9px;
+            Rectangle {
+                height: 1px;
+                background: Theme.hairline;
+            }
+        }
+
+        MenuRow {
+            text: "New workspace";
+            icon: Icons.plus;
+            clicked => {
+                Shell.hide-overlay();
+                Shell.open-new-workspace();
+            }
+        }
+
+        MenuRow {
+            text: "Workspace settings...";
+            icon: Icons.settings;
+            clicked => {
+                Shell.open-workspace-settings();
+                Shell.show-overlay(5);
+            }
+        }
+    }
+}
+
+component TintSwatch inherits Rectangle {
+    in property <int> tint;
+    in property <bool> active;
+    callback clicked;
+
+    accessible-role: button;
+    accessible-label: Theme.tint-name(root.tint) + " window tint";
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    Rectangle {
+        y: 0;
+        height: 40px;
+        border-radius: 6px;
+        border-width: root.active ? 2px : 1px;
+        border-color: root.active ? Theme.accent : touch.has-hover ? Theme.text-3 : Theme.border;
+        background: Theme.tint-canvas(root.tint);
+        clip: true;
+        Rectangle {
+            y: 0;
+            height: 12px;
+            background: Theme.tint-chrome(root.tint);
+        }
+    }
+
+    Label {
+        y: 48px;
+        height: 18px;
+        width: parent.width;
+        text: Theme.tint-name(root.tint);
+        font-size: 12px;
+        color: root.active ? Theme.text : Theme.text-2;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component WorkspaceSettingsModal inherits Card {
+    property <bool> confirming-delete;
+
+    width: 480px;
+    height: content.preferred-height;
+
+    content := VerticalLayout {
+        ModalHeader {
+            title: "Workspace settings";
+            close-label: "Close workspace settings";
+        }
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 8px;
+
+            FieldLabel {
+                text: "Name";
+            }
+
+            TextField {
+                text <=> Overlays.ws-name;
+                label: "Workspace name";
+                edited(text) => {
+                    Overlays.ws-rename(Overlays.ws-id, text);
+                }
+            }
+
+            Rectangle {
+                height: 6px;
+            }
+
+            FieldLabel {
+                text: "Window tint";
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                for tint in [0, 1, 2, 3, 4, 5]: TintSwatch {
+                    height: 66px;
+                    tint: tint;
+                    active: Overlays.ws-tint == tint;
+                    clicked => {
+                        Overlays.ws-tint = tint;
+                        Theme.window-tint = tint;
+                        Overlays.ws-set-tint(Overlays.ws-id, tint);
+                    }
+                }
+            }
+
+            if !Theme.dark: Label {
+                text: "Tints apply in dark mode.";
+                color: Theme.text-2;
+                font-size: 12px;
+            }
+
+            Rectangle {
+                height: 6px;
+            }
+
+            FieldLabel {
+                text: "Badge color";
+            }
+
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                for badge in Theme.badge-colors: Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    border-radius: 12px;
+                    border-width: Overlays.ws-badge == badge ? 2px : 0px;
+                    border-color: Theme.accent;
+                    accessible-role: button;
+                    accessible-label: "Badge color";
+                    accessible-action-default => {
+                        badge-touch.clicked();
+                    }
+                    Rectangle {
+                        width: 14px;
+                        height: 14px;
+                        border-radius: 7px;
+                        background: badge;
+                    }
+
+                    badge-touch := TouchArea {
+                        clicked => {
+                            Overlays.ws-badge = badge;
+                            Overlays.ws-set-badge(Overlays.ws-id, badge);
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.hairline;
+        }
+
+        HorizontalLayout {
+            padding: 12px;
+            padding-right: 20px;
+            spacing: 8px;
+            if Overlays.ws-can-delete && !root.confirming-delete: Button {
+                text: "Delete workspace";
+                kind: 2;
+                clicked => {
+                    root.confirming-delete = true;
+                }
+            }
+            if root.confirming-delete: Button {
+                text: "Delete and close its tabs";
+                kind: 2;
+                clicked => {
+                    Shell.hide-overlay();
+                    Overlays.ws-delete(Overlays.ws-id);
+                }
+            }
+            if root.confirming-delete: Button {
+                text: "Keep";
+                clicked => {
+                    root.confirming-delete = false;
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            Button {
+                text: "Done";
+                kind: 1;
+                clicked => {
+                    Shell.hide-overlay();
+                }
+            }
+        }
+    }
+}

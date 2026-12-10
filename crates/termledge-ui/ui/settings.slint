@@ -1,0 +1,641 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { ThemeSwatch } from "types.slint";
+import { Button, Card, IconButton, Label, SegmentedControl, Select, SliderBar, Stepper, Switch, TextField } from "controls.slint";
+import { Shell } from "chrome.slint";
+import { Workspace } from "workspace.slint";
+
+// The UI writes each property before invoking its `set-*` callback, so handlers only need to persist the value.
+export global Settings {
+    // 0=General, 1=Appearance, 2=Terminal, 3=Hosts, 4=File Transfer, 5=Tunnels, 6=Vault, 7=Sync, 8=Keyboard
+    in-out property <int> category: 1;
+
+    // Appearance
+    // 0=System, 1=Light, 2=Dark. The host resolves System and sets Theme.dark.
+    in-out property <int> theme-mode: 2;
+    // 0=Flush, 1=Islands
+    in-out property <int> layout-mode: 0;
+    // 0=Sidebar, 1=Modal
+    in-out property <int> tool-panels-mode: 0;
+    in property <[ThemeSwatch]> theme-swatches;
+    in-out property <string> font-family: "JetBrains Mono";
+    in property <[string]> font-families;
+    in-out property <int> font-size: 13;
+    in-out property <float> line-height: 1.3;
+    // 0=Block, 1=Bar, 2=Underline
+    in-out property <int> cursor-style: 0;
+    in-out property <bool> cursor-blink: true;
+    in-out property <int> window-opacity-pct: 100;
+    in-out property <bool> window-blur: false;
+    in property <string> bg-image-name;
+    in-out property <int> bg-image-opacity-pct: 30;
+    // 0=Cover, 1=Contain, 2=Center
+    in-out property <int> bg-image-fit: 0;
+
+    // General
+    in-out property <bool> restore-tabs: true;
+    in-out property <bool> confirm-close: true;
+
+    // Terminal
+    in-out property <string> default-shell;
+    in-out property <int> scrollback-lines: 10000;
+    in-out property <bool> copy-on-select: false;
+
+    // Hosts
+    in-out property <int> keepalive-seconds: 30;
+    in-out property <bool> auto-reconnect: true;
+    // Result of the last ~/.ssh/config import, shown next to the button.
+    in property <string> import-status;
+
+    callback set-theme-mode(int);
+    callback set-layout-mode(int);
+    callback set-tool-panels-mode(int);
+    callback set-theme(string);
+    callback set-font-family(string);
+    callback set-font-size(int);
+    callback set-line-height(float);
+    callback set-cursor-style(int);
+    callback set-cursor-blink(bool);
+    callback set-window-opacity(int);
+    callback set-window-blur(bool);
+    callback choose-bg-image();
+    callback remove-bg-image();
+    callback set-bg-image-opacity(int);
+    callback set-bg-image-fit(int);
+    callback set-restore-tabs(bool);
+    callback set-confirm-close(bool);
+    callback set-default-shell(string);
+    callback set-scrollback-lines(int);
+    callback set-copy-on-select(bool);
+    callback set-keepalive-seconds(int);
+    callback set-auto-reconnect(bool);
+    callback import-ssh-config();
+}
+
+component SettingRow inherits Rectangle {
+    in property <string> label;
+    height: 48px;
+    HorizontalLayout {
+        Label {
+            width: 140px;
+            text: root.label;
+            font-size: 14px;
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            spacing: 12px;
+            cross-axis-alignment: center;
+            @children
+        }
+    }
+}
+
+component Rule inherits Rectangle {
+    height: 25px;
+    Rectangle {
+        height: 1px;
+        background: Theme.hairline;
+    }
+}
+
+component ThemeTile inherits Rectangle {
+    in property <ThemeSwatch> swatch;
+    callback clicked;
+
+    accessible-role: button;
+    accessible-label: root.swatch.name + " theme";
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    Rectangle {
+        y: 0;
+        height: 48px;
+        border-radius: 7px;
+        border-width: root.swatch.active ? 2px : 1px;
+        border-color: root.swatch.active ? Theme.accent : touch.has-hover ? Theme.text-3 : Theme.border;
+        background: root.swatch.bg;
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 12px;
+            spacing: 5px;
+            cross-axis-alignment: center;
+            Text {
+                text: "Aa";
+                color: root.swatch.fg;
+                font-size: 17px;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+
+            for dot in [root.swatch.c1, root.swatch.c2, root.swatch.c3, root.swatch.c4, root.swatch.c5, root.swatch.c6, root.swatch.c7]: Rectangle {
+                width: 7px;
+                height: 7px;
+                border-radius: 3.5px;
+                background: dot;
+            }
+        }
+    }
+
+    Label {
+        y: 56px;
+        height: 18px;
+        width: parent.width;
+        text: root.swatch.name;
+        color: root.swatch.active ? Theme.text : Theme.text-2;
+        font-weight: root.swatch.active ? 600 : 400;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component AppearancePage inherits VerticalLayout {
+    in property <length> content-width;
+    property <length> tile-width: (root.content-width - 36px) / 4;
+    property <int> line-height-tenths: round(Settings.line-height * 10);
+
+    SettingRow {
+        label: "Mode";
+        SegmentedControl {
+            options: ["System", "Light", "Dark"];
+            current: Settings.theme-mode;
+            selected(index) => {
+                Settings.theme-mode = index;
+                if (index != 0) {
+                    Theme.dark = index == 2;
+                }
+                Settings.set-theme-mode(index);
+            }
+        }
+    }
+
+    SettingRow {
+        label: "Layout";
+        SegmentedControl {
+            options: ["Flush", "Islands"];
+            current: Settings.layout-mode;
+            selected(index) => {
+                Settings.layout-mode = index;
+                Theme.islands = index == 1;
+                Settings.set-layout-mode(index);
+            }
+        }
+    }
+
+    SettingRow {
+        label: "Tool panels";
+        SegmentedControl {
+            options: ["Sidebar", "Modal"];
+            current: Settings.tool-panels-mode;
+            selected(index) => {
+                Settings.tool-panels-mode = index;
+                Shell.tool-panels-mode = index;
+                Settings.set-tool-panels-mode(index);
+            }
+        }
+
+        Label {
+            text: "Applies to File Transfer, Tunnels and Snippets";
+            color: Theme.text-2;
+        }
+    }
+
+    Label {
+        height: 40px;
+        text: Theme.dark ? "Dark theme" : "Light theme";
+        font-size: 14px;
+    }
+
+    Rectangle {
+        height: Math.ceil(Settings.theme-swatches.length / 4) * 84px;
+        for swatch[i] in Settings.theme-swatches: ThemeTile {
+            x: Math.mod(i, 4) * (root.tile-width + 12px);
+            y: Math.floor(i / 4) * 84px;
+            width: root.tile-width;
+            height: 76px;
+            swatch: swatch;
+            clicked => {
+                Settings.set-theme(swatch.id);
+            }
+        }
+    }
+
+    Rule { }
+
+    SettingRow {
+        label: "Font";
+        Select {
+            width: 200px;
+            label: "Terminal font";
+            options: Settings.font-families;
+            current: Settings.font-family;
+            selected(family) => {
+                Settings.font-family = family;
+                Settings.set-font-family(family);
+            }
+        }
+
+        Stepper {
+            label: "font size";
+            text: Settings.font-size;
+            decrement => {
+                Settings.font-size = max(8, Settings.font-size - 1);
+                Settings.set-font-size(Settings.font-size);
+            }
+            increment => {
+                Settings.font-size = min(32, Settings.font-size + 1);
+                Settings.set-font-size(Settings.font-size);
+            }
+        }
+    }
+
+    SettingRow {
+        label: "Line height";
+        Stepper {
+            label: "line height";
+            text: Math.floor(root.line-height-tenths / 10) + "." + Math.mod(root.line-height-tenths, 10);
+            decrement => {
+                Settings.line-height = max(10, root.line-height-tenths - 1) / 10;
+                Settings.set-line-height(Settings.line-height);
+            }
+            increment => {
+                Settings.line-height = min(20, root.line-height-tenths + 1) / 10;
+                Settings.set-line-height(Settings.line-height);
+            }
+        }
+    }
+
+    SettingRow {
+        label: "Cursor style";
+        SegmentedControl {
+            options: ["Block", "Bar", "Underline"];
+            current: Settings.cursor-style;
+            selected(index) => {
+                Settings.cursor-style = index;
+                Settings.set-cursor-style(index);
+            }
+        }
+    }
+
+    SettingRow {
+        label: "Cursor blink";
+        Switch {
+            label: "Cursor blink";
+            checked: Settings.cursor-blink;
+            toggled(on) => {
+                Settings.cursor-blink = on;
+                Settings.set-cursor-blink(on);
+            }
+        }
+    }
+
+    Rule { }
+
+    SettingRow {
+        label: "Window opacity";
+        SliderBar {
+            width: 240px;
+            label: "Window opacity";
+            minimum: 30;
+            maximum: 100;
+            value: Settings.window-opacity-pct;
+            changed(value) => {
+                Settings.window-opacity-pct = round(value);
+                Theme.window-opacity = Settings.window-opacity-pct / 100;
+                Settings.set-window-opacity(Settings.window-opacity-pct);
+            }
+        }
+
+        Label {
+            text: Settings.window-opacity-pct + "%";
+        }
+    }
+
+    SettingRow {
+        label: "Window blur";
+        Switch {
+            label: "Window blur";
+            checked: Settings.window-blur;
+            toggled(on) => {
+                Settings.window-blur = on;
+                Settings.set-window-blur(on);
+            }
+        }
+    }
+
+    SettingRow {
+        label: "Background image";
+        if Workspace.has-bg-image: Rectangle {
+            width: 40px;
+            height: 26px;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: Theme.border;
+            clip: true;
+            Image {
+                width: parent.width;
+                height: parent.height;
+                source: Workspace.bg-image;
+                image-fit: cover;
+            }
+        }
+        if Settings.bg-image-name != "": Label {
+            text: Settings.bg-image-name;
+            max-width: 180px;
+        }
+        Button {
+            text: "Choose...";
+            clicked => {
+                Settings.choose-bg-image();
+            }
+        }
+
+        if Workspace.has-bg-image: Button {
+            text: "Remove";
+            clicked => {
+                Settings.remove-bg-image();
+            }
+        }
+    }
+
+    if Workspace.has-bg-image: SettingRow {
+        label: "Image opacity";
+        SliderBar {
+            width: 144px;
+            label: "Image opacity";
+            minimum: 5;
+            maximum: 100;
+            value: Settings.bg-image-opacity-pct;
+            changed(value) => {
+                Settings.bg-image-opacity-pct = round(value);
+                Workspace.bg-image-opacity = Settings.bg-image-opacity-pct / 100;
+                Settings.set-bg-image-opacity(Settings.bg-image-opacity-pct);
+            }
+        }
+
+        Label {
+            width: 44px;
+            text: Settings.bg-image-opacity-pct + "%";
+        }
+
+        Label {
+            text: "Fit";
+            font-size: 14px;
+        }
+
+        SegmentedControl {
+            options: ["Cover", "Contain", "Center"];
+            current: Settings.bg-image-fit;
+            selected(index) => {
+                Settings.bg-image-fit = index;
+                Workspace.bg-image-fit = index;
+                Settings.set-bg-image-fit(index);
+            }
+        }
+    }
+}
+
+component GeneralPage inherits VerticalLayout {
+    SettingRow {
+        label: "Restore tabs";
+        Switch {
+            label: "Restore tabs on launch";
+            checked: Settings.restore-tabs;
+            toggled(on) => {
+                Settings.restore-tabs = on;
+                Settings.set-restore-tabs(on);
+            }
+        }
+
+        Label {
+            text: "Reopen the tabs and splits from your last session on launch";
+            color: Theme.text-2;
+        }
+    }
+
+    SettingRow {
+        label: "Confirm close";
+        Switch {
+            label: "Confirm before closing a connected session";
+            checked: Settings.confirm-close;
+            toggled(on) => {
+                Settings.confirm-close = on;
+                Settings.set-confirm-close(on);
+            }
+        }
+
+        Label {
+            text: "Ask before closing a tab or pane that is still connected";
+            color: Theme.text-2;
+        }
+    }
+}
+
+component TerminalPage inherits VerticalLayout {
+    SettingRow {
+        label: "Default shell";
+        TextField {
+            width: 280px;
+            label: "Default shell";
+            placeholder: "Login shell";
+            font-family: Settings.font-family;
+            text: Settings.default-shell;
+            edited(text) => {
+                Settings.default-shell = text;
+                Settings.set-default-shell(text);
+            }
+        }
+    }
+
+    SettingRow {
+        label: "Scrollback";
+        Stepper {
+            label: "scrollback lines";
+            text: Settings.scrollback-lines;
+            decrement => {
+                Settings.scrollback-lines = max(1000, Settings.scrollback-lines - 1000);
+                Settings.set-scrollback-lines(Settings.scrollback-lines);
+            }
+            increment => {
+                Settings.scrollback-lines = min(100000, Settings.scrollback-lines + 1000);
+                Settings.set-scrollback-lines(Settings.scrollback-lines);
+            }
+        }
+
+        Label {
+            text: "lines per pane";
+            color: Theme.text-2;
+        }
+    }
+
+    SettingRow {
+        label: "Copy on select";
+        Switch {
+            label: "Copy on select";
+            checked: Settings.copy-on-select;
+            toggled(on) => {
+                Settings.copy-on-select = on;
+                Settings.set-copy-on-select(on);
+            }
+        }
+    }
+}
+
+component HostsPage inherits VerticalLayout {
+    SettingRow {
+        label: "OpenSSH config";
+        Button {
+            text: "Import ~/.ssh/config";
+            clicked => {
+                Settings.import-ssh-config();
+            }
+        }
+
+        if Settings.import-status != "": Label {
+            text: Settings.import-status;
+            color: Theme.text-2;
+        }
+    }
+
+    Rule { }
+
+    SettingRow {
+        label: "Reconnect";
+        Switch {
+            label: "Reconnect automatically";
+            checked: Settings.auto-reconnect;
+            toggled(on) => {
+                Settings.auto-reconnect = on;
+                Settings.set-auto-reconnect(on);
+            }
+        }
+
+        Label {
+            text: "Retry with backoff when a connection drops";
+            color: Theme.text-2;
+        }
+    }
+
+    SettingRow {
+        label: "Keep-alive";
+        Stepper {
+            label: "keep-alive interval";
+            text: Settings.keepalive-seconds;
+            decrement => {
+                Settings.keepalive-seconds = max(0, Settings.keepalive-seconds - 5);
+                Settings.set-keepalive-seconds(Settings.keepalive-seconds);
+            }
+            increment => {
+                Settings.keepalive-seconds = min(300, Settings.keepalive-seconds + 5);
+                Settings.set-keepalive-seconds(Settings.keepalive-seconds);
+            }
+        }
+
+        Label {
+            text: Settings.keepalive-seconds == 0 ? "Off" : "seconds between keep-alive packets";
+            color: Theme.text-2;
+        }
+    }
+}
+
+export component SettingsModal inherits Card {
+    property <[string]> categories: ["General", "Appearance", "Terminal", "Hosts", "File Transfer", "Tunnels", "Vault", "Sync", "Keyboard"];
+    property <length> rail-width: 200px;
+    clip: true;
+
+    Rectangle {
+        x: 0;
+        width: root.rail-width;
+        background: Theme.chrome-solid;
+        VerticalLayout {
+            padding: 10px;
+            spacing: 2px;
+            alignment: start;
+            for name[i] in root.categories: Rectangle {
+                height: 32px;
+                border-radius: 6px;
+                background: i == Settings.category ? Theme.selected : rail-touch.has-hover ? Theme.hover : transparent;
+                accessible-role: tab;
+                accessible-label: name;
+                accessible-action-default => {
+                    Settings.category = i;
+                }
+                rail-touch := TouchArea {
+                    clicked => {
+                        Settings.category = i;
+                    }
+                }
+
+                Label {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    text: name;
+                    font-size: 14px;
+                    color: i == Settings.category ? Theme.text : Theme.text-2;
+                    font-weight: i == Settings.category ? 600 : 400;
+                }
+            }
+        }
+
+        Rectangle {
+            x: parent.width - 1px;
+            width: 1px;
+            background: Theme.hairline;
+        }
+    }
+
+    Rectangle {
+        x: root.rail-width;
+        width: root.width - root.rail-width;
+        Label {
+            x: 32px;
+            y: 24px;
+            height: 28px;
+            width: parent.width - 96px;
+            text: root.categories[Settings.category];
+            font-size: 18px;
+            font-weight: 600;
+        }
+
+        IconButton {
+            x: parent.width - 28px - 20px;
+            y: 24px;
+            icon: Icons.close;
+            label: "Close settings";
+            clicked => {
+                Shell.hide-overlay();
+            }
+        }
+
+        scroll := ScrollView {
+            x: 32px;
+            y: 64px;
+            width: parent.width - 40px;
+            height: parent.height - 72px;
+            content-width: self.visible-width;
+            content-height: page.preferred-height + 16px;
+            page := VerticalLayout {
+                width: scroll.visible-width - 24px;
+                alignment: start;
+                if Settings.category == 0: GeneralPage { }
+                if Settings.category == 1: AppearancePage {
+                    content-width: page.width;
+                }
+                if Settings.category == 2: TerminalPage { }
+                if Settings.category == 3: HostsPage { }
+                if Settings.category > 3: Label {
+                    height: 48px;
+                    text: "No settings here yet.";
+                    color: Theme.text-2;
+                }
+            }
+        }
+    }
+}

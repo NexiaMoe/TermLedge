@@ -1,0 +1,96 @@
+export struct WorkspaceItem {
+    id: string,
+    name: string,
+    badge-color: color,
+    detail: string,
+    active: bool,
+}
+
+export struct TabItem {
+    id: int,
+    title: string,
+    icon: image,
+    active: bool,
+    connecting: bool,
+    disconnected: bool,
+    attention: bool,
+}
+
+// Geometry is in workspace-area coordinates, as reported by Workspace.workspace-resized.
+export struct PaneItem {
+    id: int,
+    title: string,
+    subtitle: string,
+    env-label: string,
+    env-tint: color,
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    focused: bool,
+    show-header: bool,
+    broadcasting: bool,
+    frame: image,
+    frame-width: length,
+    frame-height: length,
+    reconnecting: bool,
+    reconnect-text: string,
+    find-open: bool,
+    find-count-text: string,
+    host-key-active: bool,
+    host-key-changed: bool,
+    host-key-host: string,
+    host-key-type: string,
+    host-key-fp: string,
+    host-key-saved-fp: string,
+    host-key-saved-on: string,
+}
+
+// vertical: the divider line runs top to bottom and is dragged horizontally.
+export struct DividerItem {
+    id: int,
+    vertical: bool,
+    x: length,
+    y: length,
+    span: length,
+}
+
+// kind: 0=section, 1=folder, 2=host, 3=file-transfer, 4=tunnel-host, 5=tunnel-item, 6=snippet
+export struct SidebarRow {
+    id: string,
+    kind: int,
+    depth: int,
+    label: string,
+    detail: string,
+    icon: image,
+    has-icon: bool,
+    expandable: bool,
+    expanded: bool,
+    selected: bool,
+    has-switch: bool,
+    switch-on: bool,
+}
+
+export struct ThemeSwatch {
+    id: string,
+    name: string,
+    bg: color,
+    fg: color,
+    c1: color,
+    c2: color,
+    c3: color,
+    c4: color,
+    c5: color,
+    c6: color,
+    c7: color,
+    active: bool,
+}
+
+export struct PaletteItem {
+    id: string,
+    title: string,
+    detail: string,
+    kind-label: string,
+    shortcut: string,
+    icon: image,
+}

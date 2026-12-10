@@ -1,0 +1,4 @@
+[package]
+name = "termledge-vault"
+version.workspace = true
+edition.workspace = true

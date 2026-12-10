@@ -1,0 +1,18 @@
+[package]
+name = "termledge"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+cosmic-text.workspace = true
+dirs.workspace = true
+slint.workspace = true
+termledge-core = { path = "../termledge-core" }
+termledge-ssh = { path = "../termledge-ssh" }
+termledge-ui = { path = "../termledge-ui" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

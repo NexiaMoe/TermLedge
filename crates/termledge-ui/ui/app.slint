@@ -1,0 +1,164 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { WorkspaceItem, TabItem, PaneItem, DividerItem, SidebarRow, ThemeSwatch, PaletteItem } from "types.slint";
+import { Button, Label } from "controls.slint";
+import { Shell, TopBar } from "chrome.slint";
+import { SidebarState, Sidebar } from "sidebar.slint";
+import { Workspace, Divider } from "workspace.slint";
+import { PaneHost } from "terminal_pane.slint";
+import { Settings, SettingsModal } from "settings.slint";
+import { Overlays, CommandPalette, QuickConnectModal, WorkspacePopover, WorkspaceSettingsModal } from "overlays.slint";
+
+export { Theme, Icons, Shell, Workspace, SidebarState, Settings, Overlays }
+export { WorkspaceItem, TabItem, PaneItem, DividerItem, SidebarRow, ThemeSwatch, PaletteItem }
+
+component WorkspaceArea inherits Rectangle {
+    init => {
+        Workspace.workspace-resized(self.width, self.height);
+    }
+    changed width => {
+        Workspace.workspace-resized(self.width, self.height);
+    }
+    changed height => {
+        Workspace.workspace-resized(self.width, self.height);
+    }
+
+    for pane in Workspace.panes: PaneHost {
+        pane: pane;
+        area-width: root.width;
+        area-height: root.height;
+    }
+
+    for divider in Workspace.dividers: Divider {
+        item: divider;
+    }
+
+    if Workspace.panes.length == 0: Rectangle {
+        background: Theme.islands ? transparent : Theme.canvas;
+        VerticalLayout {
+            alignment: center;
+            spacing: 12px;
+            Label {
+                text: "No open sessions";
+                color: Theme.text-2;
+                font-size: 14px;
+                horizontal-alignment: center;
+            }
+
+            HorizontalLayout {
+                alignment: center;
+                Button {
+                    text: "Quick connect";
+                    clicked => {
+                        Shell.show-overlay(2);
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    property <int> overlay: Shell.overlay;
+    property <length> edge: Theme.islands ? 4px : 0px;
+    property <length> sidebar-space: Shell.sidebar-visible ? Shell.sidebar-width : 0px;
+    property <length> area-x: Theme.islands ? (Shell.sidebar-visible ? 8px + root.sidebar-space + root.edge : root.edge) : root.sidebar-space;
+
+    title: "TermLedge";
+    preferred-width: 1280px;
+    preferred-height: 800px;
+    min-width: 720px;
+    min-height: 420px;
+    default-font-size: 13px;
+    no-frame: Shell.platform != 0;
+    resize-border-width: Shell.platform != 0 ? 4px : 0px;
+    background: Theme.window-opacity < 1 ? transparent : Theme.islands ? Theme.backdrop-solid : Theme.chrome-solid;
+    forward-focus: keys;
+
+    // Keyboard focus returns to the terminal whenever an overlay closes.
+    changed overlay => {
+        if (root.overlay == 0) {
+            Workspace.focus-epoch += 1;
+        }
+    }
+
+    keys := FocusScope {
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape && Shell.overlay != 0) {
+                Shell.hide-overlay();
+                return accept;
+            }
+            return Shell.route-key(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta) ? accept : reject;
+        }
+
+        if Theme.islands && Theme.window-opacity < 1: Rectangle {
+            background: Theme.backdrop;
+        }
+
+        top-bar := TopBar {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            maximized: root.maximized;
+        }
+
+        Sidebar {
+            x: Theme.islands ? 8px : 0px;
+            y: top-bar.height;
+            width: root.sidebar-space;
+            height: parent.height - top-bar.height - (Theme.islands ? 8px : 0px);
+            visible: Shell.sidebar-visible;
+        }
+
+        WorkspaceArea {
+            x: root.area-x;
+            y: top-bar.height;
+            width: max(0px, parent.width - root.area-x - root.edge);
+            height: max(0px, parent.height - top-bar.height - root.edge);
+        }
+
+        if Shell.sidebar-visible: TouchArea {
+            x: (Theme.islands ? 8px : 0px) + root.sidebar-space - 2px;
+            y: top-bar.height;
+            width: 5px;
+            height: parent.height - top-bar.height;
+            mouse-cursor: col-resize;
+            moved => {
+                if (self.pressed) {
+                    Shell.sidebar-width = clamp(Shell.sidebar-width + self.mouse-x - self.pressed-x, 180px, 420px);
+                }
+            }
+        }
+
+        if Shell.overlay != 0: Rectangle {
+            background: Shell.overlay == 4 ? transparent : Theme.scrim;
+            TouchArea {
+                clicked => {
+                    Shell.hide-overlay();
+                }
+                scroll-event => {
+                    return accept;
+                }
+            }
+
+            if Shell.overlay == 1: CommandPalette {
+                y: max(16px, min(96px, parent.height * 0.12));
+                width: min(600px, parent.width - 32px);
+            }
+            if Shell.overlay == 2: QuickConnectModal {
+                width: min(460px, parent.width - 32px);
+            }
+            if Shell.overlay == 3: SettingsModal {
+                width: min(880px, parent.width - 48px);
+                height: min(740px, parent.height - 48px);
+            }
+            if Shell.overlay == 4: WorkspacePopover {
+                x: top-bar.pill-x;
+                y: top-bar.height - 2px;
+            }
+            if Shell.overlay == 5: WorkspaceSettingsModal {
+                width: min(480px, parent.width - 32px);
+            }
+        }
+    }
+}

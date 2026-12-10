@@ -1,0 +1,10 @@
+[package]
+name = "termledge-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slint.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true

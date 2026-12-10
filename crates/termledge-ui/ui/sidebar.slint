@@ -1,0 +1,166 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { SidebarRow } from "types.slint";
+import { Icon, IconButton, Label, Switch, TextField } from "controls.slint";
+
+export global SidebarState {
+    in-out property <string> filter;
+    in property <[SidebarRow]> rows;
+
+    callback filter-changed(string);
+    callback row-clicked(string);
+    // (row id, true when Cmd/Ctrl was held: open in a split instead of a new tab)
+    callback row-activated(string, bool);
+    callback toggle-switch(string, bool);
+    // 0=host, 1=file transfer, 2=tunnel, 3=snippet. Section rows use the ids
+    // "hosts", "file-transfer", "tunnels" and "snippets".
+    callback add-clicked(int);
+}
+
+component SectionRow inherits Rectangle {
+    in property <SidebarRow> entry;
+    height: 36px;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 8px;
+        padding-top: 8px;
+        Label {
+            horizontal-stretch: 1;
+            text: root.entry.label;
+            color: Theme.text-2;
+            font-weight: 600;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                width: 24px;
+                height: 24px;
+                icon: Icons.plus;
+                rest-color: Theme.text-3;
+                label: root.entry.id == "file-transfer" ? "New file transfer" : root.entry.id == "tunnels" ? "New tunnel" : root.entry.id == "snippets" ? "New snippet" : "New host";
+                clicked => {
+                    SidebarState.add-clicked(root.entry.id == "file-transfer" ? 1 : root.entry.id == "tunnels" ? 2 : root.entry.id == "snippets" ? 3 : 0);
+                }
+            }
+        }
+    }
+}
+
+component ItemRow inherits Rectangle {
+    in property <SidebarRow> entry;
+    property <bool> modifier-held;
+    height: 26px;
+
+    Rectangle {
+        x: 8px;
+        width: parent.width - 16px;
+        border-radius: 6px;
+        background: root.entry.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    }
+
+    touch := TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                root.modifier-held = event.modifiers.control || event.modifiers.meta;
+            }
+        }
+        clicked => {
+            SidebarState.row-clicked(root.entry.id);
+        }
+        double-clicked => {
+            SidebarState.row-activated(root.entry.id, root.modifier-held);
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px + root.entry.depth * 16px;
+        padding-right: 14px;
+        spacing: 8px;
+        if root.entry.expandable: VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.entry.expanded ? Icons.chevron-down : Icons.chevron-right;
+                size: 14px;
+                colorize: Theme.text-3;
+            }
+        }
+        if root.entry.has-icon: VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.entry.icon;
+                colorize: root.entry.selected ? Theme.text : Theme.text-2;
+            }
+        }
+        Label {
+            text: root.entry.label;
+            color: root.entry.kind == 1 ? Theme.text-2 : Theme.text;
+            horizontal-stretch: root.entry.kind == 3 ? 0 : 1;
+        }
+
+        if root.entry.detail != "": Label {
+            text: root.entry.detail;
+            color: Theme.text-3;
+            font-size: 11px;
+            horizontal-alignment: right;
+            horizontal-stretch: root.entry.kind == 3 ? 1 : 0;
+        }
+        if root.entry.has-switch: VerticalLayout {
+            alignment: center;
+            Switch {
+                checked: root.entry.switch-on;
+                label: (root.entry.switch-on ? "Close tunnel " : "Open tunnel ") + root.entry.label;
+                toggled(on) => {
+                    SidebarState.toggle-switch(root.entry.id, on);
+                }
+            }
+        }
+    }
+}
+
+export component Sidebar inherits Rectangle {
+    background: Theme.chrome;
+    border-radius: Theme.islands ? 10px : 0px;
+    border-width: Theme.islands ? 1px : 0px;
+    border-color: Theme.hairline;
+    clip: true;
+
+    VerticalLayout {
+        padding-top: 8px;
+        spacing: 2px;
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            TextField {
+                text <=> SidebarState.filter;
+                placeholder: "Filter";
+                label: "Filter sidebar";
+                icon: Icons.search;
+                has-icon: true;
+                edited(text) => {
+                    SidebarState.filter-changed(text);
+                }
+            }
+        }
+
+        ListView {
+            for row in SidebarState.rows: Rectangle {
+                height: row.kind == 0 ? 36px : 26px;
+                if row.kind == 0: SectionRow {
+                    entry: row;
+                }
+                if row.kind != 0: ItemRow {
+                    entry: row;
+                }
+            }
+        }
+    }
+
+    if !Theme.islands: Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        background: Theme.hairline;
+    }
+}

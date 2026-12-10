@@ -1,0 +1,16 @@
+[package]
+name = "termledge-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+alacritty_terminal.workspace = true
+chrono.workspace = true
+portable-pty.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serialport.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true

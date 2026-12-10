@@ -1,0 +1,4 @@
+[package]
+name = "termledge-sftp"
+version.workspace = true
+edition.workspace = true

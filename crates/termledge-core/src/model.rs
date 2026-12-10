@@ -1,0 +1,292 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowTint {
+    Slate,
+    Midnight,
+    Forest,
+    Charcoal,
+    Espresso,
+    Plum,
+}
+
+impl Default for WindowTint {
+    fn default() -> Self {
+        Self::Slate
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceProfile {
+    pub id: String,
+    pub name: String,
+    pub badge_color: String,
+    pub window_tint: WindowTint,
+    pub theme_override: Option<String>,
+    pub bg_image_override: Option<String>,
+    pub sync_target: Option<String>,
+    pub sort_order: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    Ssh,
+    Serial,
+    Local,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EnvTag {
+    #[default]
+    None,
+    Prod,
+    Staging,
+    Dev,
+    Custom { label: String, color_idx: u8 },
+}
+
+impl EnvTag {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::None => "",
+            Self::Prod => "prod",
+            Self::Staging => "staging",
+            Self::Dev => "dev",
+            Self::Custom { label, .. } => label.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProxyConfig {
+    #[default]
+    None,
+    JumpHost {
+        /// Either a saved host ID or a `user@host:port` spec.
+        target: String,
+    },
+    Http {
+        host: String,
+        port: u16,
+        username: Option<String>,
+        password: Option<String>,
+    },
+    Socks5 {
+        host: String,
+        port: u16,
+        username: Option<String>,
+        password: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialParity {
+    None,
+    Odd,
+    Even,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialFlowControl {
+    None,
+    Software,
+    Hardware,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SerialConfig {
+    pub port_name: String,
+    pub baud_rate: u32,
+    pub data_bits: u8,
+    pub stop_bits: u8,
+    pub parity: SerialParity,
+    pub flow_control: SerialFlowControl,
+}
+
+impl Default for SerialConfig {
+    fn default() -> Self {
+        Self {
+            port_name: String::new(),
+            baud_rate: 115_200,
+            data_bits: 8,
+            stop_bits: 1,
+            parity: SerialParity::None,
+            flow_control: SerialFlowControl::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Host {
+    pub id: String,
+    pub workspace_id: String,
+    pub folder: Option<String>,
+    pub name: String,
+    pub protocol: Protocol,
+    pub hostname: String,
+    pub port: u16,
+    pub username: String,
+    pub identity_file: Option<String>,
+    pub proxy: ProxyConfig,
+    pub keepalive_secs: u16,
+    pub serial: Option<SerialConfig>,
+    pub env_tag: EnvTag,
+    /// Auto-detected OS identifier from `/etc/os-release` or `uname -s` (e.g. `ubuntu`, `debian`, `proxmox`).
+    pub os_id: Option<String>,
+    pub os_pretty_name: Option<String>,
+    pub icon_override: Option<String>,
+    pub last_remote_dir: Option<String>,
+    pub last_local_dir: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl Host {
+    pub fn effective_icon_id(&self) -> &str {
+        if let Some(ref ov) = self.icon_override
+            && !ov.is_empty()
+        {
+            return ov.as_str();
+        }
+        match self.protocol {
+            Protocol::Local => "terminal",
+            Protocol::Serial => "serial",
+            Protocol::Ssh => self.os_id.as_deref().unwrap_or("server"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelKind {
+    Local,
+    Remote,
+    Dynamic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunnelConfig {
+    pub id: String,
+    pub host_id: String,
+    pub kind: TunnelKind,
+    pub bind_addr: String,
+    pub bind_port: u16,
+    pub target_host: String,
+    pub target_port: u16,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Snippet {
+    pub id: String,
+    /// `None` means shared across all workspaces.
+    pub workspace_id: Option<String>,
+    pub name: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnownHostEntry {
+    pub host_port: String,
+    pub key_type: String,
+    pub fingerprint: String,
+    pub first_seen_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    System,
+    Light,
+    #[default]
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutMode {
+    #[default]
+    Flush,
+    Islands,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolPanelPlacement {
+    #[default]
+    Sidebar,
+    Modal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorStyle {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundFit {
+    #[default]
+    Cover,
+    Contain,
+    Center,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub active_workspace_id: String,
+    pub theme_mode: ThemeMode,
+    pub dark_theme_id: String,
+    pub light_theme_id: String,
+    pub layout_mode: LayoutMode,
+    pub tool_panels: ToolPanelPlacement,
+    pub font_family: String,
+    pub font_size: u16,
+    pub line_height: f32,
+    pub cursor_style: CursorStyle,
+    pub cursor_blink: bool,
+    pub window_opacity: f32,
+    pub window_blur: bool,
+    pub bg_image_path: Option<String>,
+    pub bg_image_opacity: f32,
+    pub bg_image_fit: BackgroundFit,
+    pub scrollback_lines: u32,
+    pub confirm_multiline_paste: bool,
+    pub use_system_titlebar: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            active_workspace_id: "ws-work".to_string(),
+            theme_mode: ThemeMode::Dark,
+            dark_theme_id: "dark-copper".to_string(),
+            light_theme_id: "light-copper".to_string(),
+            layout_mode: LayoutMode::Flush,
+            tool_panels: ToolPanelPlacement::Sidebar,
+            font_family: "Menlo".to_string(),
+            font_size: 13,
+            line_height: 1.3,
+            cursor_style: CursorStyle::Block,
+            cursor_blink: false,
+            window_opacity: 1.0,
+            window_blur: false,
+            bg_image_path: None,
+            bg_image_opacity: 0.30,
+            bg_image_fit: BackgroundFit::Cover,
+            scrollback_lines: 10_000,
+            confirm_multiline_paste: true,
+            use_system_titlebar: false,
+        }
+    }
+}
