@@ -842,6 +842,29 @@ impl AppController {
         self.ui_dirty = true;
     }
 
+    /// Tears down all active PTY/SSH/Serial sessions, session logs, SFTP clients, and wake hooks
+    /// so the process exits cleanly without lingering child shells or background threads.
+    pub fn shutdown(&mut self) {
+        if let Ok(mut wake) = self.wake_cb.lock() {
+            *wake = None;
+        }
+        let pane_ids: Vec<PaneId> = self.panes.keys().copied().collect();
+        for pid in pane_ids {
+            if let Some(mut pane) = self.panes.remove(&pid) {
+                pane.engine.disable_session_log();
+                if let Some(t) = pane.transport.take() {
+                    t.close();
+                }
+                if let Some(s) = pane.ssh_session.take() {
+                    s.close();
+                }
+            }
+        }
+        self.sftp_clients.clear();
+        self.remote_edit = None;
+        self.tabs.clear();
+    }
+
     fn cleanup_closed_pane(&mut self, pane_id: PaneId, host_id: Option<String>) {
         self.sftp_clients.remove(&pane_id);
         self.sftp_last_dirs.remove(&pane_id);

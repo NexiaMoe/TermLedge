@@ -141,8 +141,17 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
+    app.window().on_close_requested(|| {
+        let _ = slint::quit_event_loop();
+        slint::CloseRequestResponse::HideWindow
+    });
+
     app.run()?;
-    Ok(())
+
+    timer.stop();
+    ctrl.borrow_mut().shutdown();
+    MAIN_CTRL.with(|slot| *slot.borrow_mut() = None);
+    std::process::exit(0);
 }
 
 fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
@@ -407,6 +416,7 @@ fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
         if let Some(a) = w.upgrade() {
             let _ = a.hide();
         }
+        let _ = slint::quit_event_loop();
     });
 
     let w = app.as_weak();

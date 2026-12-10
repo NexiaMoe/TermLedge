@@ -1,5 +1,5 @@
 use crate::model::{SerialConfig, SerialFlowControl, SerialParity};
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -37,8 +37,9 @@ pub trait SessionTransport: Send + Sync {
 }
 
 pub struct LocalPtySession {
-    writer: Mutex<Box<dyn Write + Send>>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
 }
 
 impl LocalPtySession {
@@ -72,6 +73,7 @@ impl LocalPtySession {
             .slave
             .spawn_command(cmd)
             .map_err(|e| TransportError::Pty(e.to_string()))?;
+        let killer = child.clone_killer();
         drop(pair.slave);
 
         let mut reader = pair
@@ -109,9 +111,16 @@ impl LocalPtySession {
             .map_err(TransportError::Io)?;
 
         Ok(Self {
-            writer: Mutex::new(writer),
-            master: Mutex::new(pair.master),
+            writer: Mutex::new(Some(writer)),
+            master: Mutex::new(Some(pair.master)),
+            killer: Mutex::new(Some(killer)),
         })
+    }
+}
+
+impl Drop for LocalPtySession {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -121,8 +130,11 @@ impl SessionTransport for LocalPtySession {
             .writer
             .lock()
             .map_err(|_| TransportError::Closed)?;
-        guard.write_all(data)?;
-        guard.flush()?;
+        let Some(ref mut w) = *guard else {
+            return Err(TransportError::Closed);
+        };
+        w.write_all(data)?;
+        w.flush()?;
         Ok(())
     }
 
@@ -131,19 +143,31 @@ impl SessionTransport for LocalPtySession {
             .master
             .lock()
             .map_err(|_| TransportError::Closed)?;
-        guard
-            .resize(PtySize {
-                rows: rows.max(2),
-                cols: cols.max(2),
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| TransportError::Pty(e.to_string()))
+        let Some(ref m) = *guard else {
+            return Err(TransportError::Closed);
+        };
+        m.resize(PtySize {
+            rows: rows.max(2),
+            cols: cols.max(2),
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| TransportError::Pty(e.to_string()))
     }
 
     fn close(&self) {
-        if let Ok(mut guard) = self.writer.lock() {
-            let _ = guard.flush();
+        if let Ok(mut guard) = self.killer.lock()
+            && let Some(mut killer) = guard.take()
+        {
+            let _ = killer.kill();
+        }
+        if let Ok(mut guard) = self.writer.lock()
+            && let Some(mut w) = guard.take()
+        {
+            let _ = w.flush();
+        }
+        if let Ok(mut guard) = self.master.lock() {
+            guard.take();
         }
     }
 }
