@@ -44,6 +44,8 @@ export struct PaneItem {
     host-key-fp: string,
     host-key-saved-fp: string,
     host-key-saved-on: string,
+    // Output of this pane is being written to a log file.
+    logging: bool,
 }
 
 // vertical: the divider line runs top to bottom and is dragged horizontally.
@@ -139,4 +141,29 @@ export struct TunnelItem {
     active: bool,
     active-conns: int,
     error: string,
+}
+
+// kind: 0=Password, 1=SSH Key, 2=Passphrase
+export struct VaultSecretItem {
+    id: string,
+    label: string,
+    kind: int,
+    detail: string,
+}
+
+// shared: available in every workspace. Otherwise the snippet belongs to the active workspace.
+// preview: one-line form of `body` for the list.
+export struct SnippetItem {
+    id: string,
+    name: string,
+    body: string,
+    shared: bool,
+    preview: string,
+}
+
+// One `{{name}}` or `{{name:default}}` placeholder of the snippet being run.
+export struct SnippetVarItem {
+    name: string,
+    default-val: string,
+    value: string,
 }

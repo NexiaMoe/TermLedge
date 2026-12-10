@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+arboard.workspace = true
 chrono.workspace = true
 cosmic-text.workspace = true
 dirs.workspace = true
@@ -14,6 +15,7 @@ termledge-core = { path = "../termledge-core" }
 termledge-sftp = { path = "../termledge-sftp" }
 termledge-ssh = { path = "../termledge-ssh" }
 termledge-ui = { path = "../termledge-ui" }
+termledge-vault = { path = "../termledge-vault" }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

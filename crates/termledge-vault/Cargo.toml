@@ -2,3 +2,20 @@
 name = "termledge-vault"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+argon2.workspace = true
+chrono.workspace = true
+hex.workspace = true
+keyring.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+ssh-key.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,401 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { SnippetItem, SnippetVarItem } from "types.slint";
+import { Button, Card, Checkbox, IconButton, Label, TextField } from "controls.slint";
+import { Shell } from "chrome.slint";
+import { Settings } from "settings.slint";
+import { LabeledField, ModalHeader } from "overlays.slint";
+
+export global Snippets {
+    in property <[SnippetItem]> items;
+    // Empty: the form adds a snippet. Otherwise the snippet being edited.
+    in-out property <string> editing-id;
+    in-out property <string> form-name;
+    in-out property <string> form-body;
+    in-out property <bool> form-shared: true;
+    in-out property <bool> form-open;
+    in property <string> form-error;
+
+    // Snippet whose placeholders overlay 8 is asking for.
+    in property <string> prompt-snippet-id;
+    in property <string> prompt-snippet-name;
+    in property <[SnippetVarItem]> prompt-vars;
+
+    // Reads the form fields. The handler closes the form by clearing `form-open` once the snippet is saved.
+    callback save-snippet();
+    callback delete-snippet(string);
+    // Sends the snippet to the focused pane, or shows overlay 8 first when it has placeholders.
+    callback run-snippet(string);
+    // (index into `prompt-vars`, value)
+    callback set-prompt-var(int, string);
+    // Runs `prompt-snippet-id` with the collected values. The handler closes overlay 8.
+    callback submit-snippet-vars();
+}
+
+component FormRow inherits Rectangle {
+    in property <string> label;
+    height: 40px;
+    HorizontalLayout {
+        Label {
+            width: 96px;
+            text: root.label;
+            color: Theme.text-2;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            cross-axis-alignment: center;
+            @children
+        }
+    }
+}
+
+component SnippetForm inherits VerticalLayout {
+    padding-left: 20px;
+    padding-right: 20px;
+    padding-top: 6px;
+    padding-bottom: 14px;
+
+    init => {
+        name.focus-input();
+    }
+
+    FormRow {
+        label: "Name";
+        name := TextField {
+            max-width: 296px;
+            label: "Snippet name";
+            placeholder: "Tail syslog";
+            text <=> Snippets.form-name;
+        }
+
+        Rectangle { }
+    }
+
+    FormRow {
+        label: "Command";
+        TextField {
+            horizontal-stretch: 1;
+            label: "Command";
+            placeholder: "tail -n {{lines:200}} -f {{path}}";
+            font-family: Settings.font-family;
+            text <=> Snippets.form-body;
+            accepted => {
+                Snippets.save-snippet();
+            }
+        }
+    }
+
+    FormRow {
+        height: 24px;
+        Label {
+            horizontal-stretch: 1;
+            text: "{{name}} asks for a value each time the snippet runs. {{name:default}} fills in a default.";
+            color: Theme.text-2;
+            font-size: 12px;
+        }
+    }
+
+    FormRow {
+        Checkbox {
+            text: "Shared across all workspaces";
+            checked: Snippets.form-shared;
+            toggled(on) => {
+                Snippets.form-shared = on;
+            }
+        }
+
+        Rectangle { }
+    }
+
+    FormRow {
+        Button {
+            text: Snippets.editing-id == "" ? "Add snippet" : "Save";
+            kind: 1;
+            clicked => {
+                Snippets.save-snippet();
+            }
+        }
+
+        Button {
+            text: "Cancel";
+            clicked => {
+                Snippets.form-open = false;
+                Snippets.editing-id = "";
+            }
+        }
+
+        Label {
+            horizontal-stretch: 1;
+            text: Snippets.form-error;
+            color: Theme.danger;
+        }
+    }
+}
+
+component ScopeBadge inherits Rectangle {
+    in property <bool> shared;
+    height: 18px;
+    border-radius: 4px;
+    background: Theme.control;
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        Text {
+            text: root.shared ? "Shared" : "Workspace";
+            color: Theme.text-2;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component SnippetRow inherits Rectangle {
+    in property <SnippetItem> item;
+    in property <bool> editing;
+    callback edit();
+
+    height: 52px;
+    background: root.editing ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+
+    touch := TouchArea { }
+
+    HorizontalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                Label {
+                    text: root.item.name;
+                    font-weight: 600;
+                }
+
+                ScopeBadge {
+                    shared: root.item.shared;
+                }
+            }
+
+            Label {
+                text: root.item.preview;
+                color: Theme.text-2;
+                font-size: 12px;
+                font-family: Settings.font-family;
+            }
+        }
+
+        Button {
+            height: 24px;
+            text: "Run";
+            accessible-label: "Run " + root.item.name;
+            clicked => {
+                Snippets.run-snippet(root.item.id);
+            }
+        }
+
+        IconButton {
+            icon: Icons.edit;
+            icon-size: 14px;
+            rest-color: Theme.text-3;
+            label: "Edit snippet";
+            clicked => {
+                root.edit();
+            }
+        }
+
+        IconButton {
+            icon: Icons.delete;
+            icon-size: 14px;
+            rest-color: Theme.text-3;
+            danger: true;
+            label: "Delete snippet";
+            clicked => {
+                Snippets.delete-snippet(root.item.id);
+            }
+        }
+    }
+}
+
+export component SnippetsPanel inherits Rectangle {
+    function open-new() {
+        Snippets.editing-id = "";
+        Snippets.form-name = "";
+        Snippets.form-body = "";
+        Snippets.form-shared = true;
+        Snippets.form-open = true;
+    }
+
+    function open-edit(item: SnippetItem) {
+        Snippets.editing-id = item.id;
+        Snippets.form-name = item.name;
+        Snippets.form-body = item.body;
+        Snippets.form-shared = item.shared;
+        Snippets.form-open = true;
+    }
+
+    VerticalLayout {
+        HorizontalLayout {
+            height: 52px;
+            padding-left: 20px;
+            padding-right: 20px;
+            spacing: 8px;
+            cross-axis-alignment: center;
+            Label {
+                horizontal-stretch: 1;
+                text: "Snippets";
+                font-size: 16px;
+                font-weight: 600;
+            }
+
+            Button {
+                text: "+ New snippet";
+                clicked => {
+                    if (Snippets.form-open && Snippets.editing-id == "") {
+                        Snippets.form-open = false;
+                    } else {
+                        root.open-new();
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.hairline;
+        }
+
+        if Snippets.form-open: SnippetForm { }
+        if Snippets.form-open: Rectangle {
+            height: 1px;
+            background: Theme.hairline;
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            if Snippets.items.length == 0 && !Snippets.form-open: Label {
+                text: "No snippets";
+                color: Theme.text-2;
+                horizontal-alignment: center;
+            }
+            scroll := ScrollView {
+                width: parent.width;
+                height: parent.height;
+                content-width: self.visible-width;
+                content-height: list.preferred-height + 12px;
+                list := VerticalLayout {
+                    width: scroll.visible-width;
+                    alignment: start;
+                    for item in Snippets.items: SnippetRow {
+                        item: item;
+                        editing: Snippets.form-open && Snippets.editing-id == item.id;
+                        edit => {
+                            root.open-edit(item);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component VarField inherits LabeledField {
+    in property <SnippetVarItem> item;
+    in property <bool> autofocus;
+    callback edited(string);
+
+    label: root.item.name;
+
+    init => {
+        if (root.autofocus) {
+            field.focus-input();
+        }
+    }
+
+    field := TextField {
+        label: root.item.name;
+        placeholder: root.item.default-val;
+        font-family: Settings.font-family;
+        text: root.item.value;
+        edited(text) => {
+            root.edited(text);
+        }
+        accepted => {
+            Snippets.submit-snippet-vars();
+        }
+    }
+}
+
+export component SnippetVarModal inherits Card {
+    // The host window passes its height less the margins; the fields scroll past it.
+    in property <length> available-height: 720px;
+    property <length> header-height: 52px;
+    property <length> footer-height: 55px;
+
+    width: 460px;
+    height: min(root.available-height, root.header-height + body.preferred-height + root.footer-height);
+
+    ModalHeader {
+        y: 0;
+        title: Snippets.prompt-snippet-name;
+        close-label: "Close";
+    }
+
+    scroll := ScrollView {
+        x: 0;
+        y: root.header-height;
+        width: parent.width;
+        height: parent.height - root.header-height - root.footer-height;
+        content-width: self.visible-width;
+        content-height: body.preferred-height;
+        body := VerticalLayout {
+            width: scroll.visible-width;
+            padding: 20px;
+            spacing: 12px;
+            alignment: start;
+            for v[i] in Snippets.prompt-vars: VarField {
+                item: v;
+                autofocus: i == 0;
+                edited(text) => {
+                    Snippets.set-prompt-var(i, text);
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        y: parent.height - root.footer-height;
+        height: 1px;
+        background: Theme.hairline;
+    }
+
+    HorizontalLayout {
+        y: parent.height - root.footer-height + 1px;
+        height: root.footer-height - 1px;
+        padding: 12px;
+        padding-right: 20px;
+        spacing: 8px;
+        alignment: end;
+        Button {
+            text: "Cancel";
+            clicked => {
+                Shell.hide-overlay();
+            }
+        }
+
+        Button {
+            text: "Run snippet";
+            kind: 1;
+            clicked => {
+                Snippets.submit-snippet-vars();
+            }
+        }
+    }
+}

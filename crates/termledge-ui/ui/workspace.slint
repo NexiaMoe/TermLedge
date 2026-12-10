@@ -42,6 +42,12 @@ export global Workspace {
     callback find-close(int);
     // (pane, accept)
     callback host-key-respond(int, bool);
+    // Turns input broadcast on or off for the panes of the active tab.
+    callback toggle-broadcast();
+    // Answer to overlay 9, shown when a broadcast would reach a production host. true enables it.
+    callback confirm-broadcast-prod(bool);
+    // (pane)
+    callback toggle-session-log(int);
 }
 
 export component Divider inherits Rectangle {

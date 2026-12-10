@@ -8,7 +8,7 @@ use alacritty_terminal::term::{Config as TermConfig, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -68,6 +68,43 @@ pub struct RenderCell {
     pub is_wide_spacer: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CellPoint {
+    pub row: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSelection {
+    pub anchor: CellPoint,
+    pub focus: CellPoint,
+}
+
+impl TextSelection {
+    /// Returns `(start, end)` ordered so that `start <= end`.
+    pub fn normalized(&self) -> (CellPoint, CellPoint) {
+        if self.anchor <= self.focus {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    /// Returns `true` if `(row, col)` falls within the inclusive `[start, end]` range.
+    pub fn contains(&self, row: usize, col: usize) -> bool {
+        let (start, end) = self.normalized();
+        let point = CellPoint { row, col };
+        point >= start && point <= end
+    }
+
+    /// Returns `true` when `anchor == focus` (a single-cell point with zero drag span).
+    /// Note that [`Self::contains`] and [`TerminalSnapshot::extract_text`] are inclusive
+    /// of `[start, end]`, so single-cell selections still match and copy 1 character.
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.focus
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TerminalSnapshot {
     pub cols: usize,
@@ -80,6 +117,113 @@ pub struct TerminalSnapshot {
     pub display_offset: usize,
     pub app_cursor_mode: bool,
     pub bracketed_paste: bool,
+}
+
+impl TerminalSnapshot {
+    fn cell_at(&self, row: usize, col: usize) -> Option<&RenderCell> {
+        if row >= self.rows || col >= self.cols {
+            return None;
+        }
+        self.cells.get(row * self.cols + col)
+    }
+
+    /// Extracts selected characters across the inclusive `[start, end]` range,
+    /// skipping wide-char spacers, trimming trailing ASCII spaces on each line,
+    /// and joining multiple rows with `'\n'`.
+    pub fn extract_text(&self, sel: TextSelection) -> String {
+        if self.rows == 0 || self.cols == 0 {
+            return String::new();
+        }
+        let (start, end) = sel.normalized();
+        if start.row >= self.rows {
+            return String::new();
+        }
+        let end_row = end.row.min(self.rows - 1);
+        let mut lines = Vec::with_capacity(end_row - start.row + 1);
+
+        for row in start.row..=end_row {
+            let col_start = if row == start.row { start.col } else { 0 };
+            let col_end = if row == end.row {
+                end.col.min(self.cols - 1)
+            } else {
+                self.cols - 1
+            };
+            let mut line = String::new();
+            if col_start <= col_end && col_start < self.cols {
+                for col in col_start..=col_end {
+                    if let Some(cell) = self.cell_at(row, col)
+                        && !cell.is_wide_spacer
+                    {
+                        line.push(cell.ch);
+                    }
+                }
+            }
+            lines.push(line.trim_end_matches(' ').to_string());
+        }
+
+        lines.join("\n")
+    }
+
+    /// Finds contiguous word characters around `(row, col)` (alphanumeric plus
+    /// `_`, `-`, `.`, `/`, `:`, `@`) for double-click word selection.
+    pub fn word_bounds_at(&self, row: usize, col: usize) -> Option<TextSelection> {
+        let mut anchor_col = col;
+        let cell = self.cell_at(row, anchor_col)?;
+        if cell.is_wide_spacer && anchor_col > 0 {
+            anchor_col -= 1;
+        }
+        let primary = self.cell_at(row, anchor_col)?;
+        if !is_word_char(primary.ch) {
+            return None;
+        }
+
+        let mut start_col = anchor_col;
+        while start_col > 0 {
+            let Some(prev) = self.cell_at(row, start_col - 1) else {
+                break;
+            };
+            if prev.is_wide_spacer {
+                if start_col >= 2
+                    && self
+                        .cell_at(row, start_col - 2)
+                        .is_some_and(|c| is_word_char(c.ch))
+                {
+                    start_col -= 2;
+                    continue;
+                }
+                break;
+            }
+            if is_word_char(prev.ch) {
+                start_col -= 1;
+            } else {
+                break;
+            }
+        }
+
+        let mut end_col = anchor_col;
+        while end_col + 1 < self.cols {
+            let Some(next) = self.cell_at(row, end_col + 1) else {
+                break;
+            };
+            if next.is_wide_spacer || is_word_char(next.ch) {
+                end_col += 1;
+            } else {
+                break;
+            }
+        }
+
+        Some(TextSelection {
+            anchor: CellPoint {
+                row,
+                col: start_col,
+            },
+            focus: CellPoint { row, col: end_col },
+        })
+    }
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '@')
 }
 
 /// Thread-safe terminal emulator wrapping `alacritty_terminal::Term`.
@@ -97,6 +241,7 @@ struct EngineState {
     cols: usize,
     rows: usize,
     log_file: Option<File>,
+    log_path: Option<PathBuf>,
 }
 
 impl TerminalEngine {
@@ -121,6 +266,7 @@ impl TerminalEngine {
                 cols,
                 rows,
                 log_file: None,
+                log_path: None,
             }),
             dirty: AtomicBool::new(true),
             title,
@@ -129,14 +275,44 @@ impl TerminalEngine {
     }
 
     pub fn enable_session_log(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
-        if let Some(parent) = path.as_ref().parent() {
+        let path_buf = path.as_ref().to_path_buf();
+        if let Some(parent) = path_buf.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path_buf)?;
         if let Ok(mut guard) = self.inner.lock() {
+            if let Some(ref mut prev) = guard.log_file {
+                let _ = prev.flush();
+            }
             guard.log_file = Some(file);
+            guard.log_path = Some(path_buf);
         }
         Ok(())
+    }
+
+    pub fn disable_session_log(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(mut file) = guard.log_file.take() {
+                let _ = file.flush();
+            }
+            guard.log_path = None;
+        }
+    }
+
+    pub fn is_logging(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|s| s.log_file.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn log_path(&self) -> Option<PathBuf> {
+        self.inner.lock().ok().and_then(|s| s.log_path.clone())
     }
 
     /// Feeds raw PTY/SSH/Serial bytes into the VT parser. Returns any reply bytes generated
@@ -432,5 +608,114 @@ mod tests {
         let snap = engine.snapshot(&theme_by_id("dark-copper"));
         assert_eq!(snap.cells[0].ch, 'E');
         assert_eq!(snap.cells[0].fg, theme_by_id("dark-copper").ansi[1]);
+    }
+
+    #[test]
+    fn extracts_single_multiline_and_reverse_selections() {
+        let engine = TerminalEngine::new(30, 5, 100);
+        engine.advance(b"hello world   \r\nsecond line\r\nthird row\r\n");
+        let snap = engine.snapshot(&theme_by_id("dark-copper"));
+
+        // Single-line forward selection (with trailing spaces trimmed)
+        let single = TextSelection {
+            anchor: CellPoint { row: 0, col: 6 },
+            focus: CellPoint { row: 0, col: 15 },
+        };
+        assert!(!single.is_empty());
+        assert!(single.contains(0, 6));
+        assert!(single.contains(0, 15));
+        assert!(!single.contains(0, 5));
+        assert_eq!(snap.extract_text(single), "world");
+
+        // Single-cell selection is inclusive and copies 1 character
+        let one_char = TextSelection {
+            anchor: CellPoint { row: 0, col: 0 },
+            focus: CellPoint { row: 0, col: 0 },
+        };
+        assert!(one_char.is_empty());
+        assert!(one_char.contains(0, 0));
+        assert_eq!(snap.extract_text(one_char), "h");
+
+        // Multi-line reverse-direction drag (focus < anchor)
+        let reverse_multi = TextSelection {
+            anchor: CellPoint { row: 2, col: 4 },
+            focus: CellPoint { row: 0, col: 6 },
+        };
+        assert_eq!(
+            reverse_multi.normalized(),
+            (
+                CellPoint { row: 0, col: 6 },
+                CellPoint { row: 2, col: 4 }
+            )
+        );
+        assert!(reverse_multi.contains(1, 0));
+        assert!(reverse_multi.contains(2, 4));
+        assert!(!reverse_multi.contains(2, 5));
+        assert_eq!(
+            snap.extract_text(reverse_multi),
+            "world\nsecond line\nthird"
+        );
+    }
+
+    #[test]
+    fn word_bounds_selects_identifiers_ips_and_paths() {
+        let engine = TerminalEngine::new(60, 4, 100);
+        engine.advance(b"ssh admin@10.20.30.40:/var/log/app_1-prod.log -p 22\r\n");
+        let snap = engine.snapshot(&theme_by_id("dark-copper"));
+
+        // Double-click inside IP/path/user@host token
+        let sel = snap.word_bounds_at(0, 12).expect("word expected");
+        assert_eq!(
+            snap.extract_text(sel),
+            "admin@10.20.30.40:/var/log/app_1-prod.log"
+        );
+
+        // Double-click on identifier `ssh`
+        let ssh_sel = snap.word_bounds_at(0, 1).expect("word expected");
+        assert_eq!(
+            ssh_sel,
+            TextSelection {
+                anchor: CellPoint { row: 0, col: 0 },
+                focus: CellPoint { row: 0, col: 2 },
+            }
+        );
+        assert_eq!(snap.extract_text(ssh_sel), "ssh");
+
+        // Double-click on whitespace returns None
+        assert_eq!(snap.word_bounds_at(0, 3), None);
+        // Out of bounds returns None
+        assert_eq!(snap.word_bounds_at(10, 0), None);
+    }
+
+    #[test]
+    fn session_logging_lifecycle_writes_and_closes_file() {
+        let engine = TerminalEngine::new(40, 10, 100);
+        assert!(!engine.is_logging());
+        assert!(engine.log_path().is_none());
+
+        let log_file = std::env::temp_dir().join(format!(
+            "termledge-session-log-test-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+
+        engine
+            .enable_session_log(&log_file)
+            .expect("enable session log");
+        assert!(engine.is_logging());
+        assert_eq!(engine.log_path().as_deref(), Some(log_file.as_path()));
+
+        engine.advance(b"first chunk\r\n");
+        engine.advance(b"second chunk\r\n");
+        engine.disable_session_log();
+
+        assert!(!engine.is_logging());
+        assert!(engine.log_path().is_none());
+
+        // Bytes after disabling must not be written
+        engine.advance(b"after disable\r\n");
+
+        let contents = std::fs::read(&log_file).expect("read session log");
+        assert_eq!(contents, b"first chunk\r\nsecond chunk\r\n");
+        let _ = std::fs::remove_file(&log_file);
     }
 }

@@ -5,6 +5,7 @@ import { PaletteItem } from "types.slint";
 import { Button, Card, Checkbox, Icon, IconButton, Keycap, Label, SegmentedControl, TextField } from "controls.slint";
 import { Shell } from "chrome.slint";
 import { Settings } from "settings.slint";
+import { Workspace } from "workspace.slint";
 
 export global Overlays {
     // Command palette
@@ -246,13 +247,13 @@ export component CommandPalette inherits Card {
     }
 }
 
-component FieldLabel inherits Label {
+export component FieldLabel inherits Label {
     color: Theme.text-2;
     font-size: 12px;
     height: 18px;
 }
 
-component ModalHeader inherits Rectangle {
+export component ModalHeader inherits Rectangle {
     in property <string> title;
     in property <string> close-label;
     height: 52px;
@@ -280,7 +281,7 @@ component ModalHeader inherits Rectangle {
     }
 }
 
-component LabeledField inherits VerticalLayout {
+export component LabeledField inherits VerticalLayout {
     in property <string> label;
     spacing: 4px;
     FieldLabel {
@@ -1113,6 +1114,65 @@ export component WorkspaceSettingsModal inherits Card {
                 kind: 1;
                 clicked => {
                     Shell.hide-overlay();
+                }
+            }
+        }
+    }
+}
+
+export component BroadcastProdModal inherits Card {
+    width: 460px;
+    height: content.preferred-height;
+
+    content := VerticalLayout {
+        padding: 20px;
+        spacing: 14px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            cross-axis-alignment: center;
+            Icon {
+                source: Icons.warning;
+                size: 20px;
+                colorize: Theme.danger;
+            }
+
+            Label {
+                horizontal-stretch: 1;
+                text: "Broadcast includes production host";
+                font-size: 15px;
+                font-weight: 600;
+            }
+        }
+
+        Text {
+            text: Shell.broadcast-prod-warning;
+            color: Theme.text-2;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            Button {
+                text: "Enable broadcast";
+                kind: 2;
+                clicked => {
+                    Shell.hide-overlay();
+                    Workspace.confirm-broadcast-prod(true);
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            Button {
+                text: "Cancel";
+                emphasized: true;
+                clicked => {
+                    Shell.hide-overlay();
+                    Workspace.confirm-broadcast-prod(false);
                 }
             }
         }

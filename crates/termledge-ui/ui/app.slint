@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { WorkspaceItem, TabItem, PaneItem, DividerItem, SidebarRow, ThemeSwatch, PaletteItem, HostOption, FileEntry, TransferItem, TunnelItem } from "types.slint";
+import { WorkspaceItem, TabItem, PaneItem, DividerItem, SidebarRow, ThemeSwatch, PaletteItem, HostOption, FileEntry, TransferItem, TunnelItem, VaultSecretItem, SnippetItem, SnippetVarItem } from "types.slint";
 import { Button, Card, IconButton, Label, SegmentedControl } from "controls.slint";
 import { Shell, TopBar } from "chrome.slint";
 import { SidebarState, Sidebar } from "sidebar.slint";
@@ -9,11 +9,14 @@ import { PaneHost } from "terminal_pane.slint";
 import { Settings, SettingsModal } from "settings.slint";
 import { FileTransfer, FileTransferPanel } from "file_transfer.slint";
 import { Tunnels, TunnelsPanel } from "tunnels.slint";
-import { Overlays, CommandPalette, QuickConnectModal, WorkspacePopover, WorkspaceSettingsModal } from "overlays.slint";
+import { Overlays, CommandPalette, QuickConnectModal, WorkspacePopover, WorkspaceSettingsModal, BroadcastProdModal } from "overlays.slint";
+import { Vault, VaultModal } from "vault.slint";
+import { Snippets, SnippetsPanel, SnippetVarModal } from "snippets.slint";
 
 export { Theme, Icons, Shell, Workspace, SidebarState, Settings, Overlays }
 export { WorkspaceItem, TabItem, PaneItem, DividerItem, SidebarRow, ThemeSwatch, PaletteItem }
 export { FileTransfer, Tunnels, HostOption, FileEntry, TransferItem, TunnelItem }
+export { Vault, Snippets, VaultSecretItem, SnippetItem, SnippetVarItem }
 
 component ToolModal inherits Card {
     property <length> header-height: 48px;
@@ -50,11 +53,7 @@ component ToolModal inherits Card {
         height: root.height - root.header-height - 1px;
         if Shell.active-tool-panel == 0: FileTransferPanel { }
         if Shell.active-tool-panel == 1: TunnelsPanel { }
-        if Shell.active-tool-panel == 2: Label {
-            text: "No snippets";
-            color: Theme.text-2;
-            horizontal-alignment: center;
-        }
+        if Shell.active-tool-panel == 2: SnippetsPanel { }
     }
 }
 
@@ -128,10 +127,20 @@ export component AppWindow inherits Window {
         }
     }
 
+    // Dismissing the production warning any other way counts as declining it.
+    function dismiss-overlay() {
+        if (Shell.overlay == 9) {
+            Shell.hide-overlay();
+            Workspace.confirm-broadcast-prod(false);
+        } else {
+            Shell.hide-overlay();
+        }
+    }
+
     keys := FocusScope {
         capture-key-pressed(event) => {
             if (event.text == Key.Escape && Shell.overlay != 0) {
-                Shell.hide-overlay();
+                root.dismiss-overlay();
                 return accept;
             }
             return Shell.route-key(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta) ? accept : reject;
@@ -180,7 +189,7 @@ export component AppWindow inherits Window {
             background: Shell.overlay == 4 ? transparent : Theme.scrim;
             TouchArea {
                 clicked => {
-                    Shell.hide-overlay();
+                    root.dismiss-overlay();
                 }
                 scroll-event => {
                     return accept;
@@ -209,6 +218,17 @@ export component AppWindow inherits Window {
             if Shell.overlay == 6: ToolModal {
                 width: min(parent.width - 64px, 1020px);
                 height: min(parent.height - 64px, 680px);
+            }
+            if Shell.overlay == 7: VaultModal {
+                width: min(580px, parent.width - 32px);
+                available-height: parent.height - 64px;
+            }
+            if Shell.overlay == 8: SnippetVarModal {
+                width: min(460px, parent.width - 32px);
+                available-height: parent.height - 64px;
+            }
+            if Shell.overlay == 9: BroadcastProdModal {
+                width: min(460px, parent.width - 32px);
             }
         }
     }

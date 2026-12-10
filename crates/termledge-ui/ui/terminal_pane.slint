@@ -65,6 +65,18 @@ component PaneHeader inherits Rectangle {
         IconButton {
             width: 24px;
             height: 22px;
+            icon: Icons.file;
+            icon-size: 14px;
+            label: "Log session output";
+            active: root.pane.logging;
+            clicked => {
+                Workspace.toggle-session-log(root.pane.id);
+            }
+        }
+
+        IconButton {
+            width: 24px;
+            height: 22px;
             icon: Icons.split-right;
             icon-size: 14px;
             label: "Split right";

@@ -1,0 +1,593 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { VaultSecretItem } from "types.slint";
+import { Button, Card, Icon, IconButton, Label, SegmentedControl, TextField } from "controls.slint";
+import { Shell } from "chrome.slint";
+import { Settings } from "settings.slint";
+import { LabeledField } from "overlays.slint";
+
+// The host reads the form fields when the matching callback fires and clears
+// them, along with `add-secret-open`, once the action succeeds.
+export global Vault {
+    // A vault file exists. False: overlay 7 shows the setup view.
+    in property <bool> initialized;
+    in property <bool> unlocked;
+    in-out property <string> master-password;
+    in-out property <string> confirm-password;
+    in property <string> error;
+    in property <[VaultSecretItem]> items;
+
+    in-out property <bool> keygen-open;
+    // 0=Ed25519, 1=RSA 4096
+    in-out property <int> keygen-algo: 0;
+    in-out property <string> keygen-name;
+    in-out property <string> keygen-comment;
+    in-out property <string> keygen-passphrase;
+    // Set after a key pair is generated. Empty: nothing generated yet.
+    in property <string> generated-pub-key;
+    in property <string> generated-key-path;
+
+    in-out property <bool> add-secret-open;
+    in-out property <string> secret-label;
+    in-out property <string> secret-value;
+    // 0=Password, 1=SSH Key, 2=Passphrase
+    in-out property <int> secret-kind: 0;
+
+    callback create-vault();
+    callback unlock-vault();
+    callback lock-vault();
+    callback save-secret();
+    callback delete-secret(string);
+    callback copy-secret(string);
+    callback generate-keypair();
+    callback copy-public-key();
+}
+
+component ErrorBanner inherits Rectangle {
+    in property <string> text;
+    height: row.preferred-height;
+    border-radius: 6px;
+    background: Theme.danger-soft;
+
+    row := HorizontalLayout {
+        padding: 8px;
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        Icon {
+            source: Icons.error;
+            colorize: Theme.danger;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.text;
+            color: Theme.text;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component Hairline inherits Rectangle {
+    height: 1px;
+    background: Theme.hairline;
+}
+
+component SetupView inherits VerticalLayout {
+    spacing: 12px;
+
+    init => {
+        password.focus-input();
+    }
+
+    Text {
+        text: "Saved passwords and keys are encrypted with a master password. It cannot be recovered if you forget it.";
+        color: Theme.text-2;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+
+    LabeledField {
+        label: "Master password";
+        password := TextField {
+            label: "Master password";
+            password: true;
+            text <=> Vault.master-password;
+        }
+    }
+
+    LabeledField {
+        label: "Confirm password";
+        TextField {
+            label: "Confirm password";
+            password: true;
+            text <=> Vault.confirm-password;
+            accepted => {
+                Vault.create-vault();
+            }
+        }
+    }
+
+    if Vault.error != "": ErrorBanner {
+        text: Vault.error;
+    }
+
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        Button {
+            text: "Cancel";
+            clicked => {
+                Shell.hide-overlay();
+            }
+        }
+
+        Button {
+            text: "Create vault";
+            kind: 1;
+            clicked => {
+                Vault.create-vault();
+            }
+        }
+    }
+}
+
+component UnlockView inherits VerticalLayout {
+    spacing: 12px;
+
+    init => {
+        password.focus-input();
+    }
+
+    LabeledField {
+        label: "Master password";
+        password := TextField {
+            label: "Master password";
+            password: true;
+            text <=> Vault.master-password;
+            accepted => {
+                Vault.unlock-vault();
+            }
+        }
+    }
+
+    if Vault.error != "": ErrorBanner {
+        text: Vault.error;
+    }
+
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        Button {
+            text: "Cancel";
+            clicked => {
+                Shell.hide-overlay();
+            }
+        }
+
+        Button {
+            text: "Unlock";
+            kind: 1;
+            clicked => {
+                Vault.unlock-vault();
+            }
+        }
+    }
+}
+
+// Multi-line field for a pasted private key.
+component KeyTextArea inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> label;
+    in property <string> placeholder;
+
+    height: 96px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border;
+    background: Theme.field;
+    forward-focus: input;
+
+    if input.text == "": Text {
+        x: 9px;
+        y: 7px;
+        width: parent.width - 18px;
+        text: root.placeholder;
+        color: Theme.text-3;
+        font-size: 13px;
+        overflow: elide;
+    }
+
+    scroll := ScrollView {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        content-width: self.visible-width;
+        content-height: max(self.visible-height, input.preferred-height + 12px);
+        input := TextInput {
+            x: 8px;
+            y: 6px;
+            width: scroll.visible-width - 16px;
+            height: max(scroll.visible-height - 12px, self.preferred-height);
+            single-line: false;
+            wrap: char-wrap;
+            color: Theme.text;
+            font-size: 12px;
+            font-family: Settings.font-family;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: Theme.accent-text;
+            accessible-label: root.label;
+        }
+    }
+}
+
+component AddSecretForm inherits VerticalLayout {
+    spacing: 12px;
+
+    Label {
+        text: "Add secret";
+        font-size: 14px;
+        font-weight: 600;
+    }
+
+    HorizontalLayout {
+        alignment: start;
+        SegmentedControl {
+            options: ["Password", "SSH Key", "Passphrase"];
+            current: Vault.secret-kind;
+            selected(index) => {
+                Vault.secret-kind = index;
+            }
+        }
+    }
+
+    LabeledField {
+        label: "Label";
+        TextField {
+            label: "Label";
+            placeholder: Vault.secret-kind == 1 ? "deploy key" : "root on db-01";
+            text <=> Vault.secret-label;
+        }
+    }
+
+    if Vault.secret-kind != 1: LabeledField {
+        label: Vault.secret-kind == 0 ? "Password" : "Passphrase";
+        TextField {
+            label: Vault.secret-kind == 0 ? "Password" : "Passphrase";
+            password: true;
+            text <=> Vault.secret-value;
+            accepted => {
+                Vault.save-secret();
+            }
+        }
+    }
+    if Vault.secret-kind == 1: LabeledField {
+        label: "Private key";
+        KeyTextArea {
+            label: "Private key";
+            placeholder: "Paste the private key, including the BEGIN and END lines";
+            text <=> Vault.secret-value;
+        }
+    }
+
+    HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        Button {
+            text: "Save";
+            kind: 1;
+            clicked => {
+                Vault.save-secret();
+            }
+        }
+
+        Button {
+            text: "Cancel";
+            clicked => {
+                Vault.add-secret-open = false;
+                Vault.secret-label = "";
+                Vault.secret-value = "";
+            }
+        }
+    }
+}
+
+component KeygenForm inherits VerticalLayout {
+    spacing: 12px;
+
+    Label {
+        text: "Generate SSH key";
+        font-size: 14px;
+        font-weight: 600;
+    }
+
+    HorizontalLayout {
+        alignment: start;
+        SegmentedControl {
+            options: ["Ed25519", "RSA 4096"];
+            current: Vault.keygen-algo;
+            selected(index) => {
+                Vault.keygen-algo = index;
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 12px;
+        LabeledField {
+            label: "Name";
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            TextField {
+                label: "Key name";
+                placeholder: Vault.keygen-algo == 0 ? "id_ed25519" : "id_rsa";
+                font-family: Settings.font-family;
+                text <=> Vault.keygen-name;
+            }
+        }
+
+        LabeledField {
+            label: "Comment";
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            TextField {
+                label: "Key comment";
+                placeholder: "you@laptop";
+                text <=> Vault.keygen-comment;
+            }
+        }
+    }
+
+    LabeledField {
+        label: "Passphrase";
+        TextField {
+            label: "Key passphrase";
+            placeholder: "Optional";
+            password: true;
+            text <=> Vault.keygen-passphrase;
+        }
+    }
+
+    HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        Button {
+            text: "Generate";
+            kind: 1;
+            clicked => {
+                Vault.generate-keypair();
+            }
+        }
+
+        Button {
+            text: "Close";
+            clicked => {
+                Vault.keygen-open = false;
+            }
+        }
+    }
+
+    if Vault.generated-pub-key != "": VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 8px;
+            Label {
+                text: "Saved to";
+                color: Theme.text-2;
+                font-size: 12px;
+            }
+
+            Label {
+                horizontal-stretch: 1;
+                text: Vault.generated-key-path;
+                font-family: Settings.font-family;
+                font-size: 12px;
+            }
+        }
+
+        Rectangle {
+            height: pub-key.preferred-height + 20px;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            background: Theme.canvas-solid;
+            pub-key := TextInput {
+                x: 12px;
+                y: 10px;
+                width: parent.width - 24px;
+                height: self.preferred-height;
+                read-only: true;
+                single-line: false;
+                wrap: char-wrap;
+                text: Vault.generated-pub-key;
+                color: Theme.text;
+                font-size: 12px;
+                font-family: Settings.font-family;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.accent-text;
+                accessible-label: "Public key";
+            }
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            Button {
+                text: "Copy public key";
+                clicked => {
+                    Vault.copy-public-key();
+                }
+            }
+        }
+    }
+}
+
+component SecretRow inherits Rectangle {
+    in property <VaultSecretItem> item;
+    property <bool> confirming-delete;
+
+    height: 48px;
+
+    HorizontalLayout {
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Icon {
+            source: root.item.kind == 1 ? Icons.ssh-key : Icons.vault-locked;
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px;
+            Label {
+                text: root.item.label;
+            }
+
+            if root.item.detail != "": Label {
+                text: root.item.detail;
+                color: Theme.text-2;
+                font-size: 12px;
+            }
+        }
+
+        if !root.confirming-delete: Button {
+            height: 24px;
+            text: "Copy";
+            accessible-label: "Copy " + root.item.label;
+            clicked => {
+                Vault.copy-secret(root.item.id);
+            }
+        }
+        if !root.confirming-delete: IconButton {
+            icon: Icons.delete;
+            icon-size: 14px;
+            rest-color: Theme.text-3;
+            danger: true;
+            label: "Delete " + root.item.label;
+            clicked => {
+                root.confirming-delete = true;
+            }
+        }
+        if root.confirming-delete: Button {
+            height: 24px;
+            text: "Delete";
+            kind: 2;
+            clicked => {
+                root.confirming-delete = false;
+                Vault.delete-secret(root.item.id);
+            }
+        }
+        if root.confirming-delete: Button {
+            height: 24px;
+            text: "Keep";
+            clicked => {
+                root.confirming-delete = false;
+            }
+        }
+    }
+
+    Hairline {
+        y: parent.height - 1px;
+    }
+}
+
+component UnlockedView inherits VerticalLayout {
+    spacing: 14px;
+
+    if Vault.error != "": ErrorBanner {
+        text: Vault.error;
+    }
+    if Vault.add-secret-open: AddSecretForm { }
+    if Vault.add-secret-open: Hairline { }
+    if Vault.keygen-open: KeygenForm { }
+    if Vault.keygen-open: Hairline { }
+    if Vault.items.length == 0: Label {
+        height: 48px;
+        text: "No saved secrets";
+        color: Theme.text-2;
+        horizontal-alignment: center;
+    }
+    if Vault.items.length > 0: VerticalLayout {
+        for item in Vault.items: SecretRow {
+            item: item;
+        }
+    }
+}
+
+export component VaultModal inherits Card {
+    // The host window passes its height less the margins; the body scrolls past it.
+    in property <length> available-height: 720px;
+    property <length> header-height: 52px;
+
+    width: 580px;
+    height: min(root.available-height, root.header-height + body.preferred-height);
+
+    HorizontalLayout {
+        y: 0;
+        height: root.header-height - 1px;
+        padding-left: 20px;
+        padding-right: 12px;
+        spacing: 8px;
+        cross-axis-alignment: center;
+        Label {
+            horizontal-stretch: 1;
+            text: !Vault.initialized ? "Create encrypted vault" : !Vault.unlocked ? "Unlock vault" : "Vault";
+            font-size: 15px;
+            font-weight: 600;
+        }
+
+        if Vault.initialized && Vault.unlocked: Button {
+            height: 26px;
+            text: "+ Add secret";
+            clicked => {
+                Vault.add-secret-open = !Vault.add-secret-open;
+                Vault.keygen-open = false;
+            }
+        }
+        if Vault.initialized && Vault.unlocked: Button {
+            height: 26px;
+            text: "Generate SSH key";
+            clicked => {
+                Vault.keygen-open = !Vault.keygen-open;
+                Vault.add-secret-open = false;
+            }
+        }
+        if Vault.initialized && Vault.unlocked: Button {
+            height: 26px;
+            text: "Lock";
+            clicked => {
+                Vault.lock-vault();
+            }
+        }
+        IconButton {
+            icon: Icons.close;
+            label: "Close vault";
+            clicked => {
+                Shell.hide-overlay();
+            }
+        }
+    }
+
+    Hairline {
+        y: root.header-height - 1px;
+    }
+
+    scroll := ScrollView {
+        x: 0;
+        y: root.header-height;
+        width: parent.width;
+        height: parent.height - root.header-height;
+        content-width: self.visible-width;
+        content-height: body.preferred-height;
+        body := VerticalLayout {
+            width: scroll.visible-width;
+            padding: 20px;
+            alignment: start;
+            if !Vault.initialized: SetupView { }
+            if Vault.initialized && !Vault.unlocked: UnlockView { }
+            if Vault.initialized && Vault.unlocked: UnlockedView { }
+        }
+    }
+}

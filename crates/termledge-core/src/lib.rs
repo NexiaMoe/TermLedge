@@ -1,4 +1,5 @@
 pub mod model;
+pub mod snippets;
 pub mod ssh_config;
 pub mod store;
 pub mod terminal;

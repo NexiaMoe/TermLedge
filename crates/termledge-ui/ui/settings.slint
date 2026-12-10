@@ -2,7 +2,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { ThemeSwatch } from "types.slint";
-import { Button, Card, IconButton, Label, SegmentedControl, Select, SliderBar, Stepper, Switch, TextField } from "controls.slint";
+import { Button, Card, IconButton, Keycap, Label, SegmentedControl, Select, SliderBar, Stepper, Switch, TextField } from "controls.slint";
 import { Shell } from "chrome.slint";
 import { Workspace } from "workspace.slint";
 
@@ -56,6 +56,11 @@ export global Settings {
     // Tunnels
     in-out property <string> default-bind-addr: "127.0.0.1";
 
+    // Vault
+    // Minutes without input before the vault locks. 0: never.
+    in-out property <int> vault-auto-lock-mins: 15;
+    in-out property <bool> vault-use-keychain: false;
+
     callback set-theme-mode(int);
     callback set-layout-mode(int);
     callback set-tool-panels-mode(int);
@@ -82,6 +87,8 @@ export global Settings {
     callback set-default-local-dir(string);
     callback set-transfer-concurrency(int);
     callback set-default-bind-addr(string);
+    callback set-vault-auto-lock-mins(int);
+    callback set-vault-use-keychain(bool);
 }
 
 component SettingRow inherits Rectangle {
@@ -619,6 +626,157 @@ component TunnelsSettingsPage inherits VerticalLayout {
     }
 }
 
+component VaultSettingsPage inherits VerticalLayout {
+    SettingRow {
+        label: "Auto-lock";
+        Stepper {
+            label: "auto-lock minutes";
+            text: Settings.vault-auto-lock-mins;
+            decrement => {
+                Settings.vault-auto-lock-mins = max(0, Settings.vault-auto-lock-mins - 5);
+                Settings.set-vault-auto-lock-mins(Settings.vault-auto-lock-mins);
+            }
+            increment => {
+                Settings.vault-auto-lock-mins = min(120, Settings.vault-auto-lock-mins + 5);
+                Settings.set-vault-auto-lock-mins(Settings.vault-auto-lock-mins);
+            }
+        }
+
+        Label {
+            text: Settings.vault-auto-lock-mins == 0 ? "Never locks on its own" : "minutes without input";
+            color: Theme.text-2;
+        }
+    }
+
+    SettingRow {
+        label: "Use system keychain";
+        Switch {
+            label: "Use system keychain";
+            checked: Settings.vault-use-keychain;
+            toggled(on) => {
+                Settings.vault-use-keychain = on;
+                Settings.set-vault-use-keychain(on);
+            }
+        }
+
+        Label {
+            text: "Unlock without typing the master password";
+            color: Theme.text-2;
+        }
+    }
+
+    Rule { }
+
+    SettingRow {
+        label: "Secrets and keys";
+        Button {
+            text: "Open Vault";
+            clicked => {
+                Shell.vault-clicked();
+            }
+        }
+    }
+}
+
+component ShortcutRow inherits Rectangle {
+    in property <string> action;
+    in property <string> mac-keys;
+    in property <string> other-keys;
+    height: 36px;
+
+    HorizontalLayout {
+        spacing: 12px;
+        cross-axis-alignment: center;
+        Label {
+            width: 220px;
+            text: root.action;
+            font-size: 14px;
+        }
+
+        Keycap {
+            text: Shell.platform == 0 ? root.mac-keys : root.other-keys;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+    }
+
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.hairline;
+    }
+}
+
+component KeyboardSettingsPage inherits VerticalLayout {
+    ShortcutRow {
+        action: "Command Palette";
+        mac-keys: "⌘K";
+        other-keys: "Ctrl+Shift+K";
+    }
+
+    ShortcutRow {
+        action: "New Tab";
+        mac-keys: "⌘T";
+        other-keys: "Ctrl+Shift+T";
+    }
+
+    ShortcutRow {
+        action: "Close Pane";
+        mac-keys: "⌘W";
+        other-keys: "Ctrl+Shift+W";
+    }
+
+    ShortcutRow {
+        action: "Split Right";
+        mac-keys: "⌘D";
+        other-keys: "Ctrl+Shift+D";
+    }
+
+    ShortcutRow {
+        action: "Split Down";
+        mac-keys: "⇧⌘D";
+        other-keys: "Ctrl+Shift+E";
+    }
+
+    ShortcutRow {
+        action: "Toggle Sidebar";
+        mac-keys: "⌘B";
+        other-keys: "Ctrl+Shift+B";
+    }
+
+    ShortcutRow {
+        action: "Find in Terminal";
+        mac-keys: "⌘F";
+        other-keys: "Ctrl+Shift+F";
+    }
+
+    ShortcutRow {
+        action: "Toggle Broadcast";
+        mac-keys: "⇧⌘I";
+        other-keys: "Ctrl+Shift+I";
+    }
+
+    ShortcutRow {
+        action: "Copy";
+        mac-keys: "⌘C";
+        other-keys: "Ctrl+Shift+C";
+    }
+
+    ShortcutRow {
+        action: "Paste";
+        mac-keys: "⌘V";
+        other-keys: "Ctrl+Shift+V";
+    }
+
+    ShortcutRow {
+        action: "Settings";
+        mac-keys: "⌘,";
+        other-keys: "Ctrl+Shift+,";
+    }
+}
+
 export component SettingsModal inherits Card {
     property <[string]> categories: ["General", "Appearance", "Terminal", "Hosts", "File Transfer", "Tunnels", "Vault", "Sync", "Keyboard"];
     property <length> rail-width: 200px;
@@ -706,7 +864,9 @@ export component SettingsModal inherits Card {
                 if Settings.category == 3: HostsPage { }
                 if Settings.category == 4: FileTransferSettingsPage { }
                 if Settings.category == 5: TunnelsSettingsPage { }
-                if Settings.category > 5: Label {
+                if Settings.category == 6: VaultSettingsPage { }
+                if Settings.category == 8: KeyboardSettingsPage { }
+                if Settings.category == 7: Label {
                     height: 48px;
                     text: "No settings here yet.";
                     color: Theme.text-2;

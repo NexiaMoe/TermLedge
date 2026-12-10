@@ -14,8 +14,10 @@ use termledge_core::store::Store;
 use termledge_ssh::client::SshConnectConfig;
 use termledge_ssh::dialer::parse_user_host_port;
 use termledge_ui::{
-    AppWindow, FileTransfer, Overlays, Settings, Shell, SidebarState, Tunnels, Workspace,
+    AppWindow, FileTransfer, Overlays, Settings, Shell, SidebarState, Snippets, Tunnels,
+    Vault as VaultUi, Workspace,
 };
+use termledge_vault::{Vault, keychain};
 
 thread_local! {
     static MAIN_CTRL: RefCell<Option<Rc<RefCell<AppController>>>> = const { RefCell::new(None) };
@@ -46,11 +48,13 @@ fn main() -> anyhow::Result<()> {
 
     configure_platform_backend();
 
-    let db_path = dirs::data_local_dir()
+    let data_dir = dirs::data_local_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("termledge")
-        .join("termledge.db");
+        .join("termledge");
+    let db_path = data_dir.join("termledge.db");
+    let vault_db_path = data_dir.join("vault.db");
     let store = Arc::new(Mutex::new(Store::open(&db_path)?));
+    let vault = Vault::open(&vault_db_path)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("termledge-io")
@@ -66,10 +70,18 @@ fn main() -> anyhow::Result<()> {
     };
     app.global::<Shell>().set_platform(platform);
 
-    let ctrl = Rc::new(RefCell::new(AppController::new(store, runtime)));
+    let ctrl = Rc::new(RefCell::new(AppController::new_with_vault(
+        store, vault, runtime,
+    )));
     MAIN_CTRL.with(|slot| *slot.borrow_mut() = Some(ctrl.clone()));
     {
         let mut c = ctrl.borrow_mut();
+        if c.settings.vault_use_keychain
+            && c.vault.is_initialized().unwrap_or(false)
+            && let Ok(Some(key)) = keychain::load_key_hex()
+        {
+            let _ = c.vault.unlock_with_raw_key(*key);
+        }
         app.global::<Workspace>()
             .set_panes(ModelRc::from(c.pane_model.clone()));
         let wake_weak = app.as_weak();
@@ -103,6 +115,8 @@ fn main() -> anyhow::Result<()> {
     wire_overlays(&app, ctrl.clone());
     wire_file_transfer(&app, ctrl.clone());
     wire_tunnels(&app, ctrl.clone());
+    wire_snippets(&app, ctrl.clone());
+    wire_vault(&app, ctrl.clone());
 
     // Low-frequency housekeeping timer for 50ms resize debounce & reconnect countdowns.
     // Terminal output wakes `tick` immediately via `invoke_from_event_loop`.
@@ -170,11 +184,48 @@ fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                 "d" => {
                     if !overlay_open {
                         let mut st = c.borrow_mut();
-                        // Cmd+D splits right (vertical divider = true), Cmd+Shift+D splits down (false).
+                        // macOS: Cmd+D splits right (vertical=true), Cmd+Shift+D splits down (false).
+                        // Win/Linux: Ctrl+Shift+D splits right (vertical=true); Ctrl+Shift+E splits down.
+                        #[cfg(target_os = "macos")]
                         let vertical = !shift;
+                        #[cfg(not(target_os = "macos"))]
+                        let vertical = true;
                         st.open_local_tab(None, Some(vertical));
                         st.sync_ui(&a);
                         return true;
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                "e" => {
+                    if !overlay_open {
+                        let mut st = c.borrow_mut();
+                        st.open_local_tab(None, Some(false));
+                        st.sync_ui(&a);
+                        return true;
+                    }
+                }
+                "i" if shift => {
+                    if !overlay_open {
+                        c.borrow_mut().request_toggle_broadcast(&a);
+                        return true;
+                    }
+                }
+                "c" if !shift || cfg!(not(target_os = "macos")) => {
+                    if !overlay_open {
+                        let st = c.borrow();
+                        if !st.active_pane_find_open() || st.active_pane_has_selection() {
+                            st.copy_active_selection();
+                            return true;
+                        }
+                    }
+                }
+                "v" if !shift || cfg!(not(target_os = "macos")) => {
+                    if !overlay_open {
+                        let st = c.borrow();
+                        if !st.active_pane_find_open() {
+                            st.paste_to_active_pane();
+                            return true;
+                        }
                     }
                 }
                 "b" => {
@@ -280,6 +331,12 @@ fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                     }
                     st.sync_file_transfer_ui(&a);
                     st.sync_tunnels_ui(&a);
+                    st.sync_snippets_ui(&a);
+                }
+                7 => {
+                    let st = c.borrow();
+                    st.sync_vault_ui(&a);
+                    a.global::<VaultUi>().set_error(String::new().into());
                 }
                 _ => {}
             }
@@ -291,6 +348,14 @@ fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     shell.on_open_tool_panel(move |idx| {
         if let Some(a) = w.upgrade() {
             c.borrow_mut().open_tool_panel(&a, idx);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    shell.on_vault_clicked(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow().open_vault_modal(&a);
         }
     });
 
@@ -456,6 +521,16 @@ fn wire_workspace(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
         }
     });
 
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ws.on_term_pointer(move |pane_id, kind, x, y| {
+        if let Some(a) = w.upgrade() {
+            let scale = a.window().scale_factor().max(1.0);
+            c.borrow_mut()
+                .handle_term_pointer(pane_id as u64, kind, x, y, scale);
+        }
+    });
+
     let c = ctrl.clone();
     ws.on_reconnect_now(move |pane_id| {
         let mut st = c.borrow_mut();
@@ -522,6 +597,34 @@ fn wire_workspace(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
             st.ui_dirty = true;
         }
     });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ws.on_toggle_broadcast(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().request_toggle_broadcast(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ws.on_confirm_broadcast_prod(move |confirmed| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.confirm_broadcast_prod(confirmed);
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ws.on_toggle_session_log(move |pane_id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.toggle_session_log(pane_id as u64, None);
+            st.sync_ui(&a);
+        }
+    });
 }
 
 fn wire_sidebar(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
@@ -576,6 +679,8 @@ fn wire_sidebar(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                 st.open_file_transfer_panel(&a, Some(pid));
             } else if id.as_str().starts_with("tunnel:") {
                 st.open_tunnels_panel(&a, false);
+            } else if let Some(snippet_id) = id.as_str().strip_prefix("snippet:") {
+                st.run_snippet_ui(&a, snippet_id);
             }
         }
     });
@@ -606,6 +711,9 @@ fn wire_sidebar(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                 }
                 2 => {
                     c.borrow_mut().open_tunnels_panel(&a, true);
+                }
+                3 => {
+                    c.borrow_mut().open_snippets_panel(&a, true);
                 }
                 _ => {}
             }
@@ -893,6 +1001,29 @@ fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
         st.settings.default_bind_addr = addr.to_string();
         st.save_settings();
     });
+
+    let c = ctrl.clone();
+    s.on_set_vault_auto_lock_mins(move |mins| {
+        let mut st = c.borrow_mut();
+        let clamped = mins.clamp(0, 120) as u16;
+        st.settings.vault_auto_lock_mins = clamped;
+        st.vault.set_auto_lock_mins(clamped);
+        st.save_settings();
+    });
+
+    let c = ctrl.clone();
+    s.on_set_vault_use_keychain(move |on| {
+        let mut st = c.borrow_mut();
+        st.settings.vault_use_keychain = on;
+        st.save_settings();
+        if on {
+            if let Some(raw) = st.vault.export_raw_key() {
+                let _ = keychain::store_key_hex(&raw);
+            }
+        } else {
+            let _ = keychain::delete_key();
+        }
+    });
 }
 
 fn wire_overlays(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
@@ -952,6 +1083,20 @@ fn wire_overlays(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                     }
                     "act:tunnels" => {
                         st.open_tunnels_panel(&a, false);
+                    }
+                    "act:snippets" => {
+                        st.open_snippets_panel(&a, false);
+                    }
+                    "act:vault" => {
+                        st.open_vault_modal(&a);
+                    }
+                    "act:broadcast" => {
+                        st.request_toggle_broadcast(&a);
+                    }
+                    "act:toggle-log" => {
+                        if let Some(pid) = st.active_focused_pane_id() {
+                            st.toggle_session_log(pid, None);
+                        }
                     }
                     "act:split-right" => {
                         st.open_local_tab(None, Some(true));
@@ -1294,6 +1439,119 @@ fn wire_tunnels(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
             let mut st = c.borrow_mut();
             st.delete_tunnel(tunnel_id.as_str());
             st.sync_ui(&a);
+        }
+    });
+}
+
+fn wire_snippets(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
+    let sg = app.global::<Snippets>();
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    sg.on_save_snippet(move || {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.save_snippet_from_modal(&a);
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    sg.on_delete_snippet(move |id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.delete_snippet(id.as_str());
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    sg.on_run_snippet(move |id| {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().run_snippet_ui(&a, id.as_str());
+        }
+    });
+
+    let c = ctrl.clone();
+    sg.on_set_prompt_var(move |idx, val| {
+        c.borrow_mut().set_prompt_snippet_var(idx, val.as_str());
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    sg.on_submit_snippet_vars(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().submit_snippet_vars(&a);
+        }
+    });
+}
+
+fn wire_vault(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
+    let vg = app.global::<VaultUi>();
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    vg.on_create_vault(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().vault_create_from_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    vg.on_unlock_vault(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().vault_unlock_from_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    vg.on_lock_vault(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().vault_lock_from_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    vg.on_save_secret(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().vault_save_secret_from_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    vg.on_delete_secret(move |id| {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().vault_delete_secret_from_ui(&a, id.as_str());
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    vg.on_copy_secret(move |id| {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().vault_copy_secret_from_ui(&a, id.as_str());
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    vg.on_generate_keypair(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().vault_generate_keypair_from_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    vg.on_copy_public_key(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow().vault_copy_public_key_from_ui(&a);
         }
     });
 }

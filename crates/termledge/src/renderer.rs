@@ -5,7 +5,7 @@ use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use termledge_core::model::CursorStyle;
-use termledge_core::terminal::{RenderCell, TerminalSnapshot};
+use termledge_core::terminal::{RenderCell, TerminalSnapshot, TextSelection};
 use termledge_core::theme::{Rgb, TerminalTheme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,6 +35,7 @@ pub struct PaneSurface {
     last_theme_bg: Rgb,
     last_bg_alpha: u8,
     last_cursor_row: Option<usize>,
+    last_selection: Option<TextSelection>,
 }
 
 impl Default for PaneSurface {
@@ -49,6 +50,7 @@ impl Default for PaneSurface {
             last_theme_bg: Rgb(0, 0, 0),
             last_bg_alpha: 255,
             last_cursor_row: None,
+            last_selection: None,
         }
     }
 }
@@ -58,6 +60,7 @@ impl PaneSurface {
         self.row_hashes.clear();
         self.last_cols = 0;
         self.last_rows = 0;
+        self.last_selection = None;
     }
 
     pub fn buffer_clone(&self) -> SharedPixelBuffer<Rgba8Pixel> {
@@ -162,6 +165,7 @@ impl TerminalRasterizer {
         default_bg_alpha: u8,
         find_matches: &[(usize, usize, usize)],
         active_match: Option<usize>,
+        selection: Option<TextSelection>,
     ) -> SharedPixelBuffer<Rgba8Pixel> {
         let width = (snap.cols as u32 * self.cell_w).max(1);
         let height = (snap.rows as u32 * self.cell_h).max(1);
@@ -173,6 +177,7 @@ impl TerminalRasterizer {
             || surface.last_cell_h != self.cell_h
             || surface.last_theme_bg != theme.bg
             || surface.last_bg_alpha != default_bg_alpha
+            || surface.last_selection != selection
             || !find_matches.is_empty();
 
         if full_redraw || surface.buffer.width() != width || surface.buffer.height() != height {
@@ -186,6 +191,7 @@ impl TerminalRasterizer {
             surface.last_cell_h = self.cell_h;
             surface.last_theme_bg = theme.bg;
             surface.last_bg_alpha = default_bg_alpha;
+            surface.last_selection = selection;
         }
 
         let new_cursor_row = (snap.cursor_visible && snap.display_offset == 0).then_some(snap.cursor_row);
@@ -263,6 +269,17 @@ impl TerminalRasterizer {
                             break;
                         }
                     }
+                }
+
+                if let Some(sel) = selection
+                    && sel.contains(row, col)
+                {
+                    cell_bg = Some(Rgba8Pixel::new(
+                        theme.selection_bg.0,
+                        theme.selection_bg.1,
+                        theme.selection_bg.2,
+                        255,
+                    ));
                 }
 
                 if let Some(bg_p) = cell_bg {

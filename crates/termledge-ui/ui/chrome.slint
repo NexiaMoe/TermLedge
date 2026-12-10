@@ -9,7 +9,8 @@ export global Shell {
     in property <int> platform: 0;
     in-out property <bool> sidebar-visible: true;
     in-out property <length> sidebar-width: 248px;
-    // 0=none, 1=palette, 2=quick-connect, 3=settings, 4=workspace-menu, 5=workspace-settings, 6=tool-modal
+    // 0=none, 1=palette, 2=quick-connect, 3=settings, 4=workspace-menu, 5=workspace-settings, 6=tool-modal,
+    // 7=vault, 8=snippet-variables, 9=broadcast-production-warning
     in-out property <int> overlay: 0;
     // Panel shown by overlay 6. 0=File Transfer, 1=Tunnels, 2=Snippets
     in-out property <int> active-tool-panel: 0;
@@ -21,6 +22,8 @@ export global Shell {
     in property <bool> vault-locked;
     in property <int> tunnels-active;
     in property <int> broadcast-count;
+    // Body text of overlay 9, naming the production hosts a broadcast would reach.
+    in property <string> broadcast-prod-warning;
 
     // (key text, control, alt, shift, meta) -> handled
     callback route-key(string, bool, bool, bool, bool) -> bool;
@@ -361,6 +364,9 @@ export component TopBar inherits Rectangle {
                 count: Shell.broadcast-count;
                 accent: true;
                 label: "Broadcasting input to " + Shell.broadcast-count + " panes";
+                clicked => {
+                    Workspace.toggle-broadcast();
+                }
             }
             IconButton {
                 icon: Shell.vault-locked ? Icons.vault-locked : Icons.vault-unlocked;
@@ -389,6 +395,15 @@ export component TopBar inherits Rectangle {
                 enabled: Workspace.can-split;
                 clicked => {
                     Workspace.split-pane(true);
+                }
+            }
+
+            IconButton {
+                icon: Icons.broadcast;
+                label: Shell.broadcast-count > 0 ? "Stop broadcasting input" : "Broadcast input";
+                active: Shell.broadcast-count > 0;
+                clicked => {
+                    Workspace.toggle-broadcast();
                 }
             }
 

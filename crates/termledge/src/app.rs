@@ -9,12 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use termledge_core::model::{
     AppSettings, BackgroundFit, CursorStyle, EnvTag, Host, LayoutMode, Protocol, ProxyConfig,
-    SerialConfig, SerialFlowControl, SerialParity, ThemeMode, ToolPanelPlacement, TunnelConfig,
-    TunnelKind, WindowTint, WorkspaceProfile,
+    SerialConfig, SerialFlowControl, SerialParity, Snippet, ThemeMode, ToolPanelPlacement,
+    TunnelConfig, TunnelKind, WindowTint, WorkspaceProfile,
 };
+use termledge_core::snippets::{extract_variables, render_snippet, snippet_preview};
 use termledge_core::ssh_config::{export_ssh_config, import_ssh_config};
 use termledge_core::store::Store;
-use termledge_core::terminal::TerminalEngine;
+use termledge_core::terminal::{CellPoint, TerminalEngine, TextSelection};
 use termledge_core::theme::{TerminalTheme, builtin_themes, theme_by_id};
 use termledge_core::transport::{
     LocalPtySession, SerialSession, SessionEvent, SessionTransport, list_serial_ports,
@@ -32,9 +33,11 @@ use termledge_ssh::reconnect::ReconnectBackoff;
 use termledge_ssh::tunnels::TunnelManager;
 use termledge_ui::{
     AppWindow, DividerItem, FileEntry, FileTransfer, HostOption, Icons, Overlays, PaletteItem,
-    PaneItem, Settings, Shell, SidebarRow, SidebarState, TabItem, Theme, ThemeSwatch, TransferItem,
-    TunnelItem, Tunnels, Workspace, WorkspaceItem,
+    PaneItem, Settings, Shell, SidebarRow, SidebarState, SnippetItem, SnippetVarItem, Snippets,
+    TabItem, Theme, ThemeSwatch, TransferItem, TunnelItem, Tunnels, Vault as VaultUi,
+    VaultSecretItem, Workspace, WorkspaceItem,
 };
+use termledge_vault::{KeypairAlgo, Vault, VaultSecretKind, keychain, keygen};
 use tokio::sync::{mpsc, oneshot};
 
 pub type TabId = u64;
@@ -116,6 +119,8 @@ pub struct PaneState {
     pub find_matches: Vec<(usize, usize, usize)>,
     pub find_current: usize,
     pub pending_host_key: Option<(HostKeyVerificationRequest, oneshot::Sender<bool>)>,
+    pub selection: Option<TextSelection>,
+    pub selecting: bool,
     pub surface: PaneSurface,
     pub frame: Image,
     pub frame_w: f32,
@@ -131,15 +136,21 @@ pub struct TabState {
     pub workspace_id: String,
     pub tree: SplitTree,
     pub focused_pane: PaneId,
+    pub broadcast_enabled: bool,
 }
 
 pub struct AppController {
     pub store: Arc<Mutex<Store>>,
+    pub vault: Vault,
     pub runtime: tokio::runtime::Runtime,
     pub settings: AppSettings,
     pub workspaces: Vec<WorkspaceProfile>,
     pub hosts: Vec<Host>,
     pub tunnels: Vec<TunnelConfig>,
+    pub snippets: Vec<Snippet>,
+    pub pending_snippet_id: Option<String>,
+    pub pending_snippet_vars: Vec<(String, String)>,
+    pub pending_broadcast_confirm: bool,
     pub tunnel_manager: TunnelManager,
     pub tunnel_errors: HashMap<String, String>,
     pub sftp_clients: HashMap<PaneId, SftpClient>,
@@ -177,6 +188,15 @@ pub struct AppController {
 
 impl AppController {
     pub fn new(store: Arc<Mutex<Store>>, runtime: tokio::runtime::Runtime) -> Self {
+        let vault = Vault::open_in_memory().expect("in-memory vault");
+        Self::new_with_vault(store, vault, runtime)
+    }
+
+    pub fn new_with_vault(
+        store: Arc<Mutex<Store>>,
+        mut vault: Vault,
+        runtime: tokio::runtime::Runtime,
+    ) -> Self {
         let (settings, workspaces) = {
             let guard = store.lock().expect("store lock");
             let s = guard.load_settings().unwrap_or_default();
@@ -191,14 +211,16 @@ impl AppController {
             .unwrap_or_else(|| "ws-work".to_string());
         let mut settings = settings;
         settings.active_workspace_id = active_ws.clone();
+        vault.set_auto_lock_mins(settings.vault_auto_lock_mins);
 
-        let (hosts, tunnels) = store
+        let (hosts, tunnels, snippets) = store
             .lock()
             .ok()
             .map(|s| {
                 (
                     s.list_hosts(&active_ws).unwrap_or_default(),
                     s.list_tunnels_for_workspace(&active_ws).unwrap_or_default(),
+                    s.list_snippets(&active_ws).unwrap_or_default(),
                 )
             })
             .unwrap_or_default();
@@ -243,11 +265,16 @@ impl AppController {
 
         Self {
             store,
+            vault,
             runtime,
             settings,
             workspaces,
             hosts,
             tunnels,
+            snippets,
+            pending_snippet_id: None,
+            pending_snippet_vars: Vec::new(),
+            pending_broadcast_confirm: false,
             tunnel_manager: TunnelManager::new(),
             tunnel_errors: HashMap::new(),
             sftp_clients: HashMap::new(),
@@ -390,6 +417,8 @@ impl AppController {
             find_matches: Vec::new(),
             find_current: 0,
             pending_host_key: None,
+            selection: None,
+            selecting: false,
             surface: PaneSurface::default(),
             frame: Image::default(),
             frame_w: 0.0,
@@ -459,6 +488,8 @@ impl AppController {
             find_matches: Vec::new(),
             find_current: 0,
             pending_host_key: None,
+            selection: None,
+            selecting: false,
             surface: PaneSurface::default(),
             frame: Image::default(),
             frame_w: 0.0,
@@ -516,6 +547,8 @@ impl AppController {
             find_matches: Vec::new(),
             find_current: 0,
             pending_host_key: None,
+            selection: None,
+            selecting: false,
             surface: PaneSurface::default(),
             frame: Image::default(),
             frame_w: 0.0,
@@ -604,6 +637,7 @@ impl AppController {
             workspace_id: ws_id.clone(),
             tree: SplitTree::single(pane_id),
             focused_pane: pane_id,
+            broadcast_enabled: false,
         });
         self.active_tab_by_ws.insert(ws_id, tab_id);
         self.ui_dirty = true;
@@ -704,7 +738,7 @@ impl AppController {
         }
         self.settings.active_workspace_id = workspace_id.to_string();
         self.save_settings();
-        let (hosts, tunnels) = self
+        let (hosts, tunnels, snippets) = self
             .store
             .lock()
             .ok()
@@ -712,11 +746,13 @@ impl AppController {
                 (
                     s.list_hosts(workspace_id).unwrap_or_default(),
                     s.list_tunnels_for_workspace(workspace_id).unwrap_or_default(),
+                    s.list_snippets(workspace_id).unwrap_or_default(),
                 )
             })
             .unwrap_or_default();
         self.hosts = hosts;
         self.tunnels = tunnels;
+        self.snippets = snippets;
         if self.active_tab_id().is_none() {
             self.open_local_tab(None, None);
         }
@@ -1041,6 +1077,9 @@ impl AppController {
     pub fn tick(&mut self, app: &AppWindow) {
         self.wake_pending.store(false, Ordering::Release);
         let _had_msgs = self.drain_runtime_messages();
+        if self.vault.check_auto_lock() {
+            self.ui_dirty = true;
+        }
         let now = Instant::now();
         let scale = app.window().scale_factor().max(1.0);
 
@@ -1131,6 +1170,7 @@ impl AppController {
                     bg_alpha,
                     &pane.find_matches,
                     active_match,
+                    pane.selection,
                 );
                 let pw = pix.width() as f32 / scale;
                 let ph = pix.height() as f32 / scale;
@@ -1193,6 +1233,14 @@ impl AppController {
             ToolPanelPlacement::Modal => 1,
         });
         shell.set_tunnels_active(self.tunnel_manager.active_count() as i32);
+        shell.set_vault_locked(!self.vault.is_unlocked());
+        let active_tab_id = self.active_tab_id();
+        let broadcast_count = active_tab_id
+            .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
+            .filter(|t| t.broadcast_enabled)
+            .map(|t| t.tree.pane_count() as i32)
+            .unwrap_or(0);
+        shell.set_broadcast_count(broadcast_count);
         if let Some(ws) = self.active_workspace() {
             shell.set_active_workspace_name(ws.name.clone().into());
             shell.set_active_workspace_color(parse_hex_color(&ws.badge_color));
@@ -1221,7 +1269,6 @@ impl AppController {
         shell.set_workspaces(ModelRc::new(VecModel::from(ws_items)));
 
         // 2. Tabs & Active Tab Panes/Dividers
-        let active_tab_id = self.active_tab_id();
         let tab_items: Vec<TabItem> = self
             .tabs
             .iter()
@@ -1273,7 +1320,9 @@ impl AppController {
                     let p = self.panes.get(&r.pane_id)?;
                     let env_label = p.env_tag.label().to_string();
                     let env_tint = env_color(&p.env_tag, self.effective_is_dark());
-                    let show_header = multi_pane || !env_label.is_empty();
+                    let logging = p.engine.is_logging();
+                    let show_header =
+                        multi_pane || !env_label.is_empty() || tab.broadcast_enabled || logging;
                     let reconnecting = p.conn_state == PaneConnState::Reconnecting;
                     let reconnect_text = if reconnecting {
                         let secs = p
@@ -1327,7 +1376,7 @@ impl AppController {
                         height: r.height,
                         focused: p.id == tab.focused_pane,
                         show_header,
-                        broadcasting: false,
+                        broadcasting: tab.broadcast_enabled,
                         frame: p.frame.clone(),
                         frame_width: p.frame_w,
                         frame_height: p.frame_h,
@@ -1342,6 +1391,7 @@ impl AppController {
                         host_key_fp: hk_fp.into(),
                         host_key_saved_fp: hk_saved_fp.into(),
                         host_key_saved_on: hk_saved_on.into(),
+                        logging,
                     })
                 })
                 .collect();
@@ -1379,10 +1429,14 @@ impl AppController {
             ws_g.set_dividers(ModelRc::new(VecModel::from(Vec::<DividerItem>::new())));
         }
 
-        // 3. Flattened Sidebar rows & Phase 2 tool panels
+        // 3. Flattened Sidebar rows & Phase 2/3 tool panels
         self.sync_sidebar(app);
         self.sync_file_transfer_ui(app);
         self.sync_tunnels_ui(app);
+        self.sync_snippets_ui(app);
+        if app.global::<Shell>().get_overlay() == 7 {
+            self.sync_vault_ui(app);
+        }
     }
 
     pub fn sync_sidebar(&self, app: &AppWindow) {
@@ -1577,6 +1631,30 @@ impl AppController {
                 has_switch: false,
                 switch_on: false,
             });
+
+            for s in &self.snippets {
+                if !filter.is_empty()
+                    && !s.name.to_ascii_lowercase().contains(&filter)
+                    && !s.body.to_ascii_lowercase().contains(&filter)
+                {
+                    continue;
+                }
+                let rid = format!("snippet:{}", s.id);
+                rows.push(SidebarRow {
+                    id: rid.clone().into(),
+                    kind: 6,
+                    depth: 0,
+                    label: s.name.clone().into(),
+                    detail: snippet_preview(&s.body, 28).into(),
+                    icon: icons.get_snippet(),
+                    has_icon: true,
+                    expandable: false,
+                    expanded: false,
+                    selected: self.selected_sidebar_id.as_deref() == Some(rid.as_str()),
+                    has_switch: false,
+                    switch_on: false,
+                });
+            }
         }
 
         app.global::<SidebarState>()
@@ -1633,6 +1711,8 @@ impl AppController {
         s.set_default_local_dir(self.settings.default_local_dir.clone().into());
         s.set_transfer_concurrency(i32::from(self.settings.transfer_concurrency));
         s.set_default_bind_addr(self.settings.default_bind_addr.clone().into());
+        s.set_vault_auto_lock_mins(i32::from(self.settings.vault_auto_lock_mins));
+        s.set_vault_use_keychain(self.settings.vault_use_keychain);
         self.apply_bg_image_to_ui(app);
 
         let is_dark = self.effective_is_dark();
@@ -1692,6 +1772,10 @@ impl AppController {
             ("act:quick-connect", "New connection", "Connect via SSH, Serial, or Local", "Action", "", icons.get_plus()),
             ("act:file-transfer", "Open File Transfer", "Dual-panel SFTP browser and queue", "Tool", "", icons.get_file_transfer()),
             ("act:tunnels", "Open Tunnels", "Manage -L / -R / -D port forwarding", "Tool", "", icons.get_tunnel()),
+            ("act:snippets", "Open Snippets", "Run or edit saved command snippets", "Tool", "", icons.get_snippet()),
+            ("act:vault", "Open Vault", "Manage encrypted credentials and SSH keys", "Tool", "", icons.get_vault_locked()),
+            ("act:broadcast", "Toggle broadcast input", "Send keystrokes to all panes in the active tab", "Action", "⇧⌘I", icons.get_broadcast()),
+            ("act:toggle-log", "Toggle session logging", "Start or stop logging active pane output to a file", "Action", "", icons.get_file()),
             ("act:split-right", "Split right", "Split active pane vertically", "Action", "⌘D", icons.get_split_right()),
             ("act:split-down", "Split down", "Split active pane horizontally", "Action", "⇧⌘D", icons.get_split_down()),
             ("act:toggle-layout", "Toggle Flush / Islands layout", "Switch workspace layout style", "Action", "", icons.get_layout_mode()),
@@ -1744,11 +1828,11 @@ impl AppController {
         shift: bool,
         meta: bool,
     ) -> bool {
-        let Some(pane) = self.panes.get(&pane_id) else {
+        let Some(src_pane) = self.panes.get(&pane_id) else {
             return false;
         };
         // Safety rule: drop keystrokes while offline/reconnecting or awaiting host-key approval.
-        if pane.conn_state != PaneConnState::Connected || pane.pending_host_key.is_some() {
+        if src_pane.conn_state != PaneConnState::Connected || src_pane.pending_host_key.is_some() {
             return true;
         }
         // On macOS, Slint reports physical Ctrl as `meta` and Cmd as `control`.
@@ -1757,14 +1841,41 @@ impl AppController {
         #[cfg(not(target_os = "macos"))]
         let (pty_ctrl, pty_meta) = (ctrl, meta);
 
-        let app_cursor = pane.engine.app_cursor_mode();
-        if let Some(bytes) = encode_terminal_key(text, pty_ctrl, alt, shift, pty_meta, app_cursor) {
-            if let Some(ref transport) = pane.transport {
-                let _ = transport.write(&bytes);
+        let src_app_cursor = src_pane.engine.app_cursor_mode();
+        let Some(primary_bytes) =
+            encode_terminal_key(text, pty_ctrl, alt, shift, pty_meta, src_app_cursor)
+        else {
+            return false;
+        };
+
+        let targets = self.target_panes_for_input(pane_id);
+        for pid in targets {
+            if let Some(p) = self.panes.get_mut(&pid) {
+                if p.conn_state != PaneConnState::Connected || p.pending_host_key.is_some() {
+                    continue;
+                }
+                if p.selection.take().is_some() {
+                    p.engine.mark_dirty();
+                }
+                let bytes = if pid == pane_id {
+                    primary_bytes.clone()
+                } else {
+                    encode_terminal_key(
+                        text,
+                        pty_ctrl,
+                        alt,
+                        shift,
+                        pty_meta,
+                        p.engine.app_cursor_mode(),
+                    )
+                    .unwrap_or_else(|| primary_bytes.clone())
+                };
+                if let Some(ref transport) = p.transport {
+                    let _ = transport.write(&bytes);
+                }
             }
-            return true;
         }
-        false
+        true
     }
 
     pub fn handle_pane_resized(&mut self, pane_id: PaneId, grid_w: f32, grid_h: f32, scale: f32) {
@@ -2449,12 +2560,7 @@ impl AppController {
         match clamped {
             0 => self.open_file_transfer_panel(app, None),
             1 => self.open_tunnels_panel(app, false),
-            _ => {
-                app.global::<Shell>().set_active_tool_panel(clamped);
-                self.sync_file_transfer_ui(app);
-                self.sync_tunnels_ui(app);
-                app.global::<Shell>().set_overlay(6);
-            }
+            _ => self.open_snippets_panel(app, false),
         }
     }
 
@@ -3500,6 +3606,743 @@ impl AppController {
         let sorted: Vec<TunnelItem> = items.into_iter().map(|(_, _, _, _, item)| item).collect();
         tg.set_items(ModelRc::new(VecModel::from(sorted)));
     }
+
+    // -----------------------------------------------------------------------
+    // Phase 3: Session Logging, Mouse Selection / Clipboard, Broadcast, Snippets, Vault
+    // -----------------------------------------------------------------------
+
+    pub fn active_focused_pane_id(&self) -> Option<PaneId> {
+        self.active_tab_id()
+            .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
+            .map(|t| t.focused_pane)
+    }
+
+    pub fn active_pane_find_open(&self) -> bool {
+        self.active_focused_pane_id()
+            .and_then(|pid| self.panes.get(&pid))
+            .map(|p| p.find_open)
+            .unwrap_or(false)
+    }
+
+    pub fn active_pane_has_selection(&self) -> bool {
+        self.active_focused_pane_id()
+            .and_then(|pid| self.panes.get(&pid))
+            .and_then(|p| p.selection)
+            .is_some()
+    }
+
+    /// Toggles session output logging on `pane_id`.
+    /// Returns `Some(path)` when logging is started, or `None` when stopped or failed.
+    pub fn toggle_session_log(
+        &mut self,
+        pane_id: PaneId,
+        custom_path: Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        let pane = self.panes.get(&pane_id)?;
+        if pane.engine.is_logging() {
+            pane.engine.disable_session_log();
+            self.ui_dirty = true;
+            return None;
+        }
+        let path = custom_path.unwrap_or_else(|| default_session_log_path(&pane.title));
+        match pane.engine.enable_session_log(&path) {
+            Ok(()) => {
+                self.ui_dirty = true;
+                Some(path)
+            }
+            Err(e) => {
+                tracing::warn!("Failed to start session log at {}: {e}", path.display());
+                None
+            }
+        }
+    }
+
+    /// Returns all panes that should receive input targeted at `pane_id`:
+    /// all panes in the containing tab when broadcast is enabled, or just `[pane_id]`.
+    pub fn target_panes_for_input(&self, pane_id: PaneId) -> Vec<PaneId> {
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|t| t.tree.pane_ids().contains(&pane_id))
+            && tab.broadcast_enabled
+        {
+            return tab.tree.pane_ids();
+        }
+        vec![pane_id]
+    }
+
+    /// Handles pointer interactions in a terminal grid area.
+    /// `kind`: 0=left press, 1=left release, 2=drag, 3=right press, 4=middle press, 5=double click.
+    pub fn handle_term_pointer(
+        &mut self,
+        pane_id: PaneId,
+        kind: i32,
+        x: f32,
+        y: f32,
+        scale_factor: f32,
+    ) {
+        if kind == 3 || kind == 4 {
+            self.paste_to_pane(pane_id);
+            return;
+        }
+
+        let Some((cols, rows)) = self.panes.get(&pane_id).map(|p| p.engine.dimensions()) else {
+            return;
+        };
+        if cols == 0 || rows == 0 {
+            return;
+        }
+
+        let scale = scale_factor.max(1.0);
+        let cell_w = self.rasterizer.cell_w.max(1) as f32;
+        let cell_h = self.rasterizer.cell_h.max(1) as f32;
+        let col = ((x.max(0.0) * scale) / cell_w).floor() as usize;
+        let row = ((y.max(0.0) * scale) / cell_h).floor() as usize;
+        let pt = CellPoint {
+            row: row.min(rows - 1),
+            col: col.min(cols - 1),
+        };
+
+        let copy_on_select = self.settings.copy_on_select;
+        let theme = self.active_terminal_theme();
+
+        match kind {
+            0 => {
+                // Left press: focus pane and start selection anchor.
+                if let Some(tid) = self.active_tab_id()
+                    && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tid)
+                    && tab.tree.pane_ids().contains(&pane_id)
+                {
+                    tab.focused_pane = pane_id;
+                }
+                if let Some(pane) = self.panes.get_mut(&pane_id) {
+                    pane.selecting = true;
+                    pane.selection = Some(TextSelection {
+                        anchor: pt,
+                        focus: pt,
+                    });
+                    pane.engine.mark_dirty();
+                }
+            }
+            2 => {
+                // Drag: extend active selection focus.
+                if let Some(pane) = self.panes.get_mut(&pane_id)
+                    && pane.selecting
+                {
+                    if let Some(ref mut sel) = pane.selection {
+                        sel.focus = pt;
+                    } else {
+                        pane.selection = Some(TextSelection {
+                            anchor: pt,
+                            focus: pt,
+                        });
+                    }
+                    pane.engine.mark_dirty();
+                }
+            }
+            1 => {
+                // Left release: finish selection; clear on click without drag; copy if copy_on_select.
+                let mut text_to_copy: Option<String> = None;
+                if let Some(pane) = self.panes.get_mut(&pane_id) {
+                    pane.selecting = false;
+                    if let Some(sel) = pane.selection {
+                        if sel.is_empty() {
+                            pane.selection = None;
+                            pane.engine.mark_dirty();
+                        } else if copy_on_select {
+                            let snap = pane.engine.snapshot(&theme);
+                            let extracted = snap.extract_text(sel);
+                            if !extracted.is_empty() {
+                                text_to_copy = Some(extracted);
+                            }
+                        }
+                    }
+                }
+                if let Some(text) = text_to_copy {
+                    let _ = copy_to_clipboard(&text);
+                }
+            }
+            5 => {
+                // Double click: select word at (row, col) and optionally copy.
+                let mut text_to_copy: Option<String> = None;
+                if let Some(pane) = self.panes.get_mut(&pane_id) {
+                    pane.selecting = false;
+                    let snap = pane.engine.snapshot(&theme);
+                    pane.selection = snap.word_bounds_at(pt.row, pt.col);
+                    if let Some(sel) = pane.selection
+                        && copy_on_select
+                    {
+                        let extracted = snap.extract_text(sel);
+                        if !extracted.is_empty() {
+                            text_to_copy = Some(extracted);
+                        }
+                    }
+                    pane.engine.mark_dirty();
+                }
+                if let Some(text) = text_to_copy {
+                    let _ = copy_to_clipboard(&text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn copy_active_selection(&self) -> bool {
+        let Some(pid) = self.active_focused_pane_id() else {
+            return false;
+        };
+        let Some(pane) = self.panes.get(&pid) else {
+            return false;
+        };
+        let Some(sel) = pane.selection else {
+            return false;
+        };
+        let theme = self.active_terminal_theme();
+        let snap = pane.engine.snapshot(&theme);
+        let text = snap.extract_text(sel);
+        if text.is_empty() {
+            return false;
+        }
+        copy_to_clipboard(&text).is_ok()
+    }
+
+    pub fn paste_text_to_pane(&self, pane_id: PaneId, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        for pid in self.target_panes_for_input(pane_id) {
+            if let Some(pane) = self.panes.get(&pid) {
+                if pane.conn_state != PaneConnState::Connected || pane.pending_host_key.is_some() {
+                    continue;
+                }
+                if let Some(ref transport) = pane.transport {
+                    if pane.engine.bracketed_paste() {
+                        let wrapped = format!("\x1b[200~{text}\x1b[201~");
+                        let _ = transport.write(wrapped.as_bytes());
+                    } else {
+                        let _ = transport.write(text.as_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn paste_to_pane(&self, pane_id: PaneId) {
+        if let Ok(text) = read_from_clipboard()
+            && !text.is_empty()
+        {
+            self.paste_text_to_pane(pane_id, &text);
+        }
+    }
+
+    pub fn paste_to_active_pane(&self) {
+        if let Some(pid) = self.active_focused_pane_id() {
+            self.paste_to_pane(pid);
+        }
+    }
+
+    pub fn active_tab_prod_panes(&self) -> Vec<String> {
+        let Some(tid) = self.active_tab_id() else {
+            return Vec::new();
+        };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tid) else {
+            return Vec::new();
+        };
+        tab.tree
+            .pane_ids()
+            .into_iter()
+            .filter_map(|pid| self.panes.get(&pid))
+            .filter(|p| p.env_tag == EnvTag::Prod)
+            .map(|p| p.title.clone())
+            .collect()
+    }
+
+    pub fn has_prod_pane_in_active_tab(&self) -> bool {
+        !self.active_tab_prod_panes().is_empty()
+    }
+
+    /// Attempts to toggle broadcast input for the active tab.
+    /// Returns `Some(warning_message)` when a `prod` pane requires explicit confirmation first;
+    /// otherwise updates broadcast state immediately and returns `None`.
+    pub fn request_toggle_broadcast_state(&mut self) -> Option<String> {
+        let tid = self.active_tab_id()?;
+        let currently_enabled = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tid)
+            .map(|t| t.broadcast_enabled)
+            .unwrap_or(false);
+        if currently_enabled {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tid) {
+                tab.broadcast_enabled = false;
+            }
+            self.pending_broadcast_confirm = false;
+            self.ui_dirty = true;
+            return None;
+        }
+
+        let prod_names = self.active_tab_prod_panes();
+        if !prod_names.is_empty() {
+            let pane_count = self
+                .tabs
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| t.tree.pane_count())
+                .unwrap_or(0);
+            self.pending_broadcast_confirm = true;
+            return Some(format!(
+                "Keystrokes will be sent to {pane_count} panes, including production host(s): {}.",
+                prod_names.join(", ")
+            ));
+        }
+
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tid) {
+            tab.broadcast_enabled = true;
+        }
+        self.pending_broadcast_confirm = false;
+        self.ui_dirty = true;
+        None
+    }
+
+    pub fn request_toggle_broadcast(&mut self, app: &AppWindow) {
+        if let Some(warning) = self.request_toggle_broadcast_state() {
+            let sh = app.global::<Shell>();
+            sh.set_broadcast_prod_warning(warning.into());
+            sh.set_overlay(9);
+        } else {
+            self.sync_ui(app);
+        }
+    }
+
+    pub fn confirm_broadcast_prod(&mut self, confirmed: bool) {
+        self.pending_broadcast_confirm = false;
+        if confirmed
+            && let Some(tid) = self.active_tab_id()
+            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tid)
+        {
+            tab.broadcast_enabled = true;
+        }
+        self.ui_dirty = true;
+    }
+
+    // --- Snippets ---
+
+    pub fn open_snippets_panel(&mut self, app: &AppWindow, open_new_form: bool) {
+        self.sync_snippets_ui(app);
+        if open_new_form {
+            let sg = app.global::<Snippets>();
+            sg.set_editing_id(String::new().into());
+            sg.set_form_name(String::new().into());
+            sg.set_form_body(String::new().into());
+            sg.set_form_shared(true);
+            sg.set_form_error(String::new().into());
+            sg.set_form_open(true);
+        }
+        let sh = app.global::<Shell>();
+        sh.set_active_tool_panel(2);
+        sh.set_overlay(6);
+    }
+
+    pub fn sync_snippets_ui(&self, app: &AppWindow) {
+        let sg = app.global::<Snippets>();
+        let items: Vec<SnippetItem> = self
+            .snippets
+            .iter()
+            .map(|s| SnippetItem {
+                id: s.id.clone().into(),
+                name: s.name.clone().into(),
+                body: s.body.clone().into(),
+                shared: s.workspace_id.is_none(),
+                preview: snippet_preview(&s.body, 80).into(),
+            })
+            .collect();
+        sg.set_items(ModelRc::new(VecModel::from(items)));
+    }
+
+    pub fn save_snippet_from_modal(&mut self, app: &AppWindow) {
+        let sg = app.global::<Snippets>();
+        let name = sg.get_form_name().trim().to_string();
+        let body = sg.get_form_body().trim().to_string();
+        if name.is_empty() {
+            sg.set_form_error("Snippet name is required".into());
+            return;
+        }
+        if body.is_empty() {
+            sg.set_form_error("Snippet command is required".into());
+            return;
+        }
+
+        let editing_id = sg.get_editing_id().trim().to_string();
+        let id = if editing_id.is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            editing_id
+        };
+        let shared = sg.get_form_shared();
+        let snippet = Snippet {
+            id,
+            workspace_id: if shared {
+                None
+            } else {
+                Some(self.settings.active_workspace_id.clone())
+            },
+            name,
+            body,
+        };
+
+        if let Ok(store) = self.store.lock() {
+            if let Err(e) = store.upsert_snippet(&snippet) {
+                sg.set_form_error(format!("Failed to save snippet: {e}").into());
+                return;
+            }
+            self.snippets = store
+                .list_snippets(&self.settings.active_workspace_id)
+                .unwrap_or_default();
+        }
+
+        sg.set_form_open(false);
+        sg.set_form_error(String::new().into());
+        sg.set_editing_id(String::new().into());
+        sg.set_form_name(String::new().into());
+        sg.set_form_body(String::new().into());
+        self.ui_dirty = true;
+    }
+
+    pub fn delete_snippet(&mut self, snippet_id: &str) {
+        if let Ok(store) = self.store.lock() {
+            let _ = store.delete_snippet(snippet_id);
+        }
+        self.snippets.retain(|s| s.id != snippet_id);
+        self.ui_dirty = true;
+    }
+
+    pub fn send_snippet_text(&self, rendered: &str) {
+        let Some(focused) = self.active_focused_pane_id() else {
+            return;
+        };
+        let payload = if rendered.ends_with('\r') || rendered.ends_with('\n') {
+            rendered.to_string()
+        } else {
+            format!("{rendered}\r")
+        };
+        for pid in self.target_panes_for_input(focused) {
+            if let Some(pane) = self.panes.get(&pid) {
+                if pane.conn_state != PaneConnState::Connected || pane.pending_host_key.is_some() {
+                    continue;
+                }
+                if let Some(ref transport) = pane.transport {
+                    let _ = transport.write(payload.as_bytes());
+                }
+            }
+        }
+    }
+
+    pub fn run_snippet_ui(&mut self, app: &AppWindow, snippet_id: &str) {
+        let Some(snippet) = self.snippets.iter().find(|s| s.id == snippet_id).cloned() else {
+            return;
+        };
+        let vars = extract_variables(&snippet.body);
+        if vars.is_empty() {
+            self.send_snippet_text(&snippet.body);
+            app.global::<Shell>().set_overlay(0);
+            return;
+        }
+
+        self.pending_snippet_id = Some(snippet.id.clone());
+        self.pending_snippet_vars = vars
+            .iter()
+            .map(|v| (v.name.clone(), v.default_value.clone().unwrap_or_default()))
+            .collect();
+
+        let ui_vars: Vec<SnippetVarItem> = vars
+            .into_iter()
+            .map(|v| {
+                let def = v.default_value.unwrap_or_default();
+                SnippetVarItem {
+                    name: v.name.into(),
+                    default_val: def.clone().into(),
+                    value: def.into(),
+                }
+            })
+            .collect();
+
+        let sg = app.global::<Snippets>();
+        sg.set_prompt_snippet_id(snippet.id.into());
+        sg.set_prompt_snippet_name(snippet.name.into());
+        sg.set_prompt_vars(ModelRc::new(VecModel::from(ui_vars)));
+        app.global::<Shell>().set_overlay(8);
+    }
+
+    pub fn set_prompt_snippet_var(&mut self, idx: i32, value: &str) {
+        if idx >= 0
+            && let Some(slot) = self.pending_snippet_vars.get_mut(idx as usize)
+        {
+            slot.1 = value.to_string();
+        }
+    }
+
+    pub fn submit_snippet_vars(&mut self, app: &AppWindow) {
+        let Some(snippet_id) = self.pending_snippet_id.take() else {
+            app.global::<Shell>().set_overlay(0);
+            return;
+        };
+        let vars = std::mem::take(&mut self.pending_snippet_vars);
+        if let Some(snippet) = self.snippets.iter().find(|s| s.id == snippet_id) {
+            let map: HashMap<String, String> = vars.into_iter().collect();
+            let rendered = render_snippet(&snippet.body, &map);
+            self.send_snippet_text(&rendered);
+        }
+        app.global::<Shell>().set_overlay(0);
+    }
+
+    // --- Encrypted Vault & SSH Keypair Generation ---
+
+    pub fn open_vault_modal(&self, app: &AppWindow) {
+        self.sync_vault_ui(app);
+        app.global::<VaultUi>().set_error(String::new().into());
+        app.global::<Shell>().set_overlay(7);
+    }
+
+    pub fn sync_vault_ui(&self, app: &AppWindow) {
+        let vg = app.global::<VaultUi>();
+        let initialized = self.vault.is_initialized().unwrap_or(false);
+        let unlocked = self.vault.is_unlocked();
+        vg.set_initialized(initialized);
+        vg.set_unlocked(unlocked);
+
+        let items: Vec<VaultSecretItem> = self
+            .vault
+            .list_secrets()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| {
+                let (kind, detail) = match m.kind {
+                    VaultSecretKind::Password => (0, "Password"),
+                    VaultSecretKind::SshKey => (1, "SSH Key"),
+                    VaultSecretKind::Passphrase => (2, "Passphrase"),
+                };
+                VaultSecretItem {
+                    id: m.id.into(),
+                    label: m.label.into(),
+                    kind,
+                    detail: detail.into(),
+                }
+            })
+            .collect();
+        vg.set_items(ModelRc::new(VecModel::from(items)));
+        app.global::<Shell>().set_vault_locked(!unlocked);
+    }
+
+    pub fn vault_create_from_ui(&mut self, app: &AppWindow) {
+        let vg = app.global::<VaultUi>();
+        let pw = vg.get_master_password().to_string();
+        let confirm = vg.get_confirm_password().to_string();
+        if pw != confirm {
+            vg.set_error("Passwords do not match".into());
+            return;
+        }
+        match self.vault.create(&pw) {
+            Ok(()) => {
+                if self.settings.vault_use_keychain
+                    && let Some(raw) = self.vault.export_raw_key()
+                {
+                    let _ = keychain::store_key_hex(&raw);
+                }
+                vg.set_master_password(String::new().into());
+                vg.set_confirm_password(String::new().into());
+                vg.set_error(String::new().into());
+                self.sync_vault_ui(app);
+            }
+            Err(e) => {
+                vg.set_error(e.to_string().into());
+            }
+        }
+    }
+
+    pub fn vault_unlock_from_ui(&mut self, app: &AppWindow) {
+        let vg = app.global::<VaultUi>();
+        let pw = vg.get_master_password().to_string();
+        vg.set_master_password(String::new().into());
+        match self.vault.unlock(&pw) {
+            Ok(()) => {
+                if self.settings.vault_use_keychain
+                    && let Some(raw) = self.vault.export_raw_key()
+                {
+                    let _ = keychain::store_key_hex(&raw);
+                }
+                vg.set_error(String::new().into());
+                self.sync_vault_ui(app);
+            }
+            Err(e) => {
+                vg.set_error(e.to_string().into());
+            }
+        }
+    }
+
+    pub fn vault_lock_from_ui(&mut self, app: &AppWindow) {
+        self.vault.lock();
+        let vg = app.global::<VaultUi>();
+        vg.set_error(String::new().into());
+        vg.set_add_secret_open(false);
+        vg.set_keygen_open(false);
+        self.sync_vault_ui(app);
+    }
+
+    pub fn vault_save_secret_from_ui(&mut self, app: &AppWindow) {
+        let vg = app.global::<VaultUi>();
+        let label = vg.get_secret_label().trim().to_string();
+        let value = vg.get_secret_value().to_string();
+        if label.is_empty() {
+            vg.set_error("Secret label is required".into());
+            return;
+        }
+        if value.is_empty() {
+            vg.set_error("Secret value is required".into());
+            return;
+        }
+        let kind = match vg.get_secret_kind() {
+            1 => VaultSecretKind::SshKey,
+            2 => VaultSecretKind::Passphrase,
+            _ => VaultSecretKind::Password,
+        };
+        match self.vault.put_secret(None, &label, kind, value.as_bytes()) {
+            Ok(_) => {
+                vg.set_secret_label(String::new().into());
+                vg.set_secret_value(String::new().into());
+                vg.set_add_secret_open(false);
+                vg.set_error(String::new().into());
+                self.sync_vault_ui(app);
+            }
+            Err(e) => {
+                vg.set_error(e.to_string().into());
+                self.sync_vault_ui(app);
+            }
+        }
+    }
+
+    pub fn vault_delete_secret_from_ui(&mut self, app: &AppWindow, secret_id: &str) {
+        let vg = app.global::<VaultUi>();
+        match self.vault.delete_secret(secret_id) {
+            Ok(()) => {
+                vg.set_error(String::new().into());
+            }
+            Err(e) => {
+                vg.set_error(e.to_string().into());
+            }
+        }
+        self.sync_vault_ui(app);
+    }
+
+    pub fn vault_copy_secret_from_ui(&mut self, app: &AppWindow, secret_id: &str) {
+        let vg = app.global::<VaultUi>();
+        match self.vault.get_secret(secret_id) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                match copy_to_clipboard(&text) {
+                    Ok(()) => vg.set_error(String::new().into()),
+                    Err(err) => vg.set_error(format!("Clipboard error: {err}").into()),
+                }
+            }
+            Err(e) => {
+                vg.set_error(e.to_string().into());
+                self.sync_vault_ui(app);
+            }
+        }
+    }
+
+    pub fn vault_generate_keypair_from_ui(&mut self, app: &AppWindow) {
+        let vg = app.global::<VaultUi>();
+        let algo = if vg.get_keygen_algo() == 1 {
+            KeypairAlgo::Rsa4096
+        } else {
+            KeypairAlgo::Ed25519
+        };
+        let raw_name = vg.get_keygen_name().trim().to_string();
+        let name = if raw_name.is_empty() {
+            if algo == KeypairAlgo::Rsa4096 {
+                "id_rsa".to_string()
+            } else {
+                "id_ed25519".to_string()
+            }
+        } else {
+            raw_name
+        };
+        let comment = vg.get_keygen_comment().trim().to_string();
+        let passphrase = vg.get_keygen_passphrase().to_string();
+        let pass_opt = (!passphrase.is_empty()).then_some(passphrase.as_str());
+        let ssh_dir = dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".ssh");
+
+        vg.set_keygen_passphrase(String::new().into());
+        match keygen::generate_ssh_keypair(algo, &name, &comment, pass_opt, &ssh_dir) {
+            Ok(kp) => {
+                vg.set_generated_pub_key(kp.public_key_openssh.clone().into());
+                vg.set_generated_key_path(kp.private_key_path.to_string_lossy().into_owned().into());
+                vg.set_error(String::new().into());
+                if self.vault.is_unlocked() {
+                    let _ = self.vault.put_secret(
+                        None,
+                        &name,
+                        VaultSecretKind::SshKey,
+                        kp.private_key_pem.as_bytes(),
+                    );
+                }
+                self.sync_vault_ui(app);
+            }
+            Err(e) => {
+                vg.set_error(e.to_string().into());
+            }
+        }
+    }
+
+    pub fn vault_copy_public_key_from_ui(&self, app: &AppWindow) {
+        let vg = app.global::<VaultUi>();
+        let pub_key = vg.get_generated_pub_key().to_string();
+        if !pub_key.is_empty() {
+            match copy_to_clipboard(&pub_key) {
+                Ok(()) => vg.set_error(String::new().into()),
+                Err(err) => vg.set_error(format!("Clipboard error: {err}").into()),
+            }
+        }
+    }
+}
+
+pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    clipboard
+        .set_text(text.to_string())
+        .map_err(|e| e.to_string())
+}
+
+pub fn read_from_clipboard() -> Result<String, String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    clipboard.get_text().map_err(|e| e.to_string())
+}
+
+pub fn default_session_log_path(title: &str) -> PathBuf {
+    let sanitized: String = title
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('_');
+    let stem = if trimmed.is_empty() {
+        "session"
+    } else {
+        trimmed
+    };
+    let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("termledge")
+        .join("logs")
+        .join(format!("{stem}-{timestamp}.log"))
 }
 
 fn expand_local_tilde(raw: &str) -> PathBuf {

@@ -91,6 +91,7 @@ fn e2e_local_pty_terminal_engine_and_rasterizer() {
         255,
         &[],
         None,
+        None,
     );
     assert_eq!(buf1.width(), (snap.cols as u32) * rasterizer.cell_w);
     assert_eq!(buf1.height(), (snap.rows as u32) * rasterizer.cell_h);
@@ -116,6 +117,7 @@ fn e2e_local_pty_terminal_engine_and_rasterizer() {
         true,
         255,
         &[],
+        None,
         None,
     );
     assert_eq!(buf1.as_slice(), buf2.as_slice());
@@ -429,6 +431,7 @@ fn e2e_find_search_and_highlight_render() {
         255,
         &[],
         None,
+        None,
     );
     let highlighted = rasterizer.render_into(
         &mut surface,
@@ -439,6 +442,7 @@ fn e2e_find_search_and_highlight_render() {
         255,
         &ci,
         Some(0),
+        None,
     );
     assert_ne!(
         plain.as_slice(),
@@ -457,16 +461,12 @@ fn e2e_all_phase1_slint_callbacks_are_wired() {
     let main_rs_path = manifest_dir.join("src/main.rs");
     let main_src = std::fs::read_to_string(&main_rs_path).expect("read main.rs");
 
-    // Explicitly documented non-Phase-1/2 or Slint-default callbacks:
+    // Explicitly documented Slint-default / lifecycle-only callbacks:
     let allowed_unwired: BTreeSet<&str> = [
         // Slint provides default implementation in chrome.slint (`toggle-sidebar => { ... }`)
         "Shell.toggle_sidebar",
         // Lifecycle notification after `Shell.hide-overlay()` sets overlay = 0
         "Shell.close_overlay",
-        // Phase 3: Encrypted Vault lock/unlock popover
-        "Shell.vault_clicked",
-        // Phase 3: Mouse text selection & copy/paste
-        "Workspace.term_pointer",
     ]
     .into_iter()
     .collect();
