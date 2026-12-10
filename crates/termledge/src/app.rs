@@ -6702,7 +6702,7 @@ fn apply_windows_backdrop_blur(
     };
     use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use slint::winit_030::winit::window::Theme as WinitTheme;
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void};
 
     #[repr(C)]
     struct AccentPolicy {
@@ -6724,8 +6724,8 @@ fn apply_windows_backdrop_blur(
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
-        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+        fn GetModuleHandleA(lp_module_name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *const c_void;
     }
 
     winit_win.set_theme(Some(if is_dark {
@@ -6743,9 +6743,9 @@ fn apply_windows_backdrop_blur(
     {
         let hwnd = win32.hwnd.get();
         unsafe {
-            let user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
+            let user32 = GetModuleHandleA(c"user32.dll".as_ptr());
             if !user32.is_null() {
-                let proc = GetProcAddress(user32, b"SetWindowCompositionAttribute\0".as_ptr());
+                let proc = GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr());
                 if !proc.is_null() {
                     let set_wca: SetWindowCompositionAttributeFn = std::mem::transmute(proc);
                     // ACCENT_ENABLE_ACRYLICBLURBEHIND (4) requires a non-zero alpha byte in
