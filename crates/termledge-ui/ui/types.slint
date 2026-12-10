@@ -14,7 +14,8 @@ export struct TabItem {
     connecting: bool,
     disconnected: bool,
     attention: bool,
-    // 0=hidden, 1=normal, 2=error, 3=indeterminate, 4=paused
+    // 0=hidden, 1=normal, 2=error (determinate), 3=busy (bounce), 4=paused, 5=question (yellow flash),
+    // 6=error-attention (red slow wave)
     progress-state: int,
     progress-value: float,
 }
@@ -49,7 +50,8 @@ export struct PaneItem {
     host-key-saved-on: string,
     // Output of this pane is being written to a log file.
     logging: bool,
-    // Command progress (OSC 9;4 or busy command). 0=hidden, 1=normal, 2=error, 3=indeterminate, 4=paused
+    // Command progress (OSC 9;4 or busy command) and terminal alerts. 0=hidden, 1=normal,
+    // 2=error (determinate), 3=busy (bounce), 4=paused, 5=question (yellow flash), 6=error-attention (red slow wave)
     progress-state: int,
     // 0.0 to 1.0 for determinate states (1, 2, 4).
     progress-value: float,

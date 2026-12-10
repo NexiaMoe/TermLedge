@@ -257,6 +257,13 @@ impl TerminalProgress {
     }
 }
 
+/// Attention signal detected in terminal output (question waiting for input or error).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalAttention {
+    Question,
+    Error,
+}
+
 /// Target parsed from a standalone shell `cd` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SmartCdTarget {
@@ -291,6 +298,7 @@ struct OscScanner {
     osc_progress: TerminalProgress,
     osc_progress_updated_at: Option<Instant>,
     just_returned_to_prompt: bool,
+    pending_exit_error: bool,
 }
 
 impl Default for OscScanner {
@@ -307,6 +315,7 @@ impl Default for OscScanner {
             osc_progress: TerminalProgress::default(),
             osc_progress_updated_at: None,
             just_returned_to_prompt: false,
+            pending_exit_error: false,
         }
     }
 }
@@ -399,12 +408,26 @@ impl OscScanner {
             }
             "133" => {
                 self.osc133_seen = true;
-                let tag = rest.split(';').next().unwrap_or("");
+                let mut parts = rest.split(';');
+                let tag = parts.next().unwrap_or("");
                 match tag {
-                    "A" | "D" => {
+                    "A" => {
                         self.shell_command_running = false;
                         self.command_started_at = None;
                         self.just_returned_to_prompt = true;
+                    }
+                    "D" => {
+                        self.shell_command_running = false;
+                        self.command_started_at = None;
+                        self.just_returned_to_prompt = true;
+                        // Non-zero exit code (excluding 130 = Ctrl-C interrupt) signals an error.
+                        if let Some(code_str) = parts.next()
+                            && let Ok(code) = code_str.trim().parse::<i32>()
+                            && code != 0
+                            && code != 130
+                        {
+                            self.pending_exit_error = true;
+                        }
                     }
                     "C" => {
                         self.shell_command_running = true;
@@ -759,6 +782,7 @@ struct ProgressScraper {
     in_place: bool,
     percent: Option<u8>,
     updated_at: Option<Instant>,
+    pending_attention: Option<TerminalAttention>,
 }
 
 impl Default for ProgressScraper {
@@ -769,6 +793,7 @@ impl Default for ProgressScraper {
             in_place: false,
             percent: None,
             updated_at: None,
+            pending_attention: None,
         }
     }
 }
@@ -782,6 +807,7 @@ impl ProgressScraper {
     fn feed(&mut self, bytes: &[u8], alt_screen: bool) {
         if alt_screen {
             self.clear();
+            self.pending_attention = None;
             self.line_buf.clear();
             self.in_place = false;
             return;
@@ -791,12 +817,12 @@ impl ProgressScraper {
                 ScrapeState::Ground => match b {
                     0x1b => self.state = ScrapeState::Esc,
                     b'\r' => {
-                        self.inspect_current_line();
+                        self.inspect_current_line(true);
                         self.line_buf.clear();
                         self.in_place = true;
                     }
                     b'\n' => {
-                        self.inspect_current_line();
+                        self.inspect_current_line(true);
                         self.line_buf.clear();
                         self.in_place = false;
                     }
@@ -812,7 +838,7 @@ impl ProgressScraper {
                     b']' => self.state = ScrapeState::Osc,
                     b'7' | b'8' => {
                         // DECSC / DECRC (used by `apt` around bottom progress bar)
-                        self.inspect_current_line();
+                        self.inspect_current_line(true);
                         self.line_buf.clear();
                         self.in_place = true;
                         self.state = ScrapeState::Ground;
@@ -824,7 +850,7 @@ impl ProgressScraper {
                     if (0x40..=0x7e).contains(&b) {
                         // Cursor positioning (`H`, `f`) or erase line (`K`) marks an in-place update.
                         if matches!(b, b'H' | b'f' | b'K') {
-                            self.inspect_current_line();
+                            self.inspect_current_line(true);
                             self.line_buf.clear();
                             self.in_place = true;
                         }
@@ -849,11 +875,12 @@ impl ProgressScraper {
                 }
             }
         }
-        // Also inspect any unterminated in-place line at the end of the chunk (e.g. `\r45% [Working]`).
-        self.inspect_current_line();
+        // Also inspect any unterminated line at the end of the chunk (interactive prompts,
+        // password prompts, and `\r`-overwritten progress lines).
+        self.inspect_current_line(false);
     }
 
-    fn inspect_current_line(&mut self) {
+    fn inspect_current_line(&mut self, terminated: bool) {
         if self.line_buf.is_empty() {
             return;
         }
@@ -861,8 +888,154 @@ impl ProgressScraper {
         if let Some(pct) = extract_inline_progress_percent(&line, self.in_place) {
             self.percent = Some(pct);
             self.updated_at = Some(Instant::now());
+            return;
+        }
+        if looks_like_terminal_error(&line) {
+            self.pending_attention = Some(TerminalAttention::Error);
+        } else if !terminated && looks_like_terminal_question(&line) {
+            // An interactive prompt on the current cursor line takes precedence unless an error
+            // was already raised in this chunk (wait: if a command printed an error and then asked
+            // `[Y/n]`, the user needs to answer the question right now!).
+            self.pending_attention = Some(TerminalAttention::Question);
         }
     }
+}
+
+/// Detects interactive terminal questions / prompts waiting for user input
+/// (e.g. `Do you want to continue? [Y/n]`, `[sudo] password for user:`, `(yes/no/[fingerprint])?`,
+/// `Proceed?`, `Enter passphrase:`).
+pub fn looks_like_terminal_question(raw_line: &str) -> bool {
+    let line = raw_line.trim();
+    if line.is_empty() || line.len() > 220 || is_idle_shell_prompt(line) {
+        return false;
+    }
+    if extract_inline_progress_percent(line, true).is_some() {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+
+    // High-confidence yes/no confirmation prompts
+    for pat in [
+        "[y/n]",
+        "(y/n)",
+        "[yes/no]",
+        "(yes/no)",
+        "(yes/no/[fingerprint])",
+        "do you want to continue",
+        "proceed with installation",
+        "are you sure",
+        "continue?",
+        "proceed?",
+        "confirm?",
+        "press enter to continue",
+        "press any key",
+    ] {
+        if lower.contains(pat) {
+            return true;
+        }
+    }
+
+    // Password / sudo / SSH passphrase / 2FA prompts
+    for pat in [
+        "[sudo] password",
+        "password for ",
+        "password:",
+        "passphrase for ",
+        "enter passphrase",
+        "enter password",
+        "verification code:",
+        "enter pin",
+        "passcode:",
+        "one-time password",
+    ] {
+        if lower.contains(pat) {
+            return true;
+        }
+    }
+
+    // Generic interactive question on an unterminated line ending in `?` (excluding URLs)
+    if line.ends_with('?') && !lower.contains("http://") && !lower.contains("https://") {
+        return true;
+    }
+
+    // Interactive prompt ending with `:` using prompt phrasing
+    if line.ends_with(':') {
+        for lead in [
+            "enter ",
+            "select ",
+            "choose ",
+            "specify ",
+            "input ",
+            "type ",
+            "overwrite ",
+            "replace ",
+        ] {
+            if lower.starts_with(lead) || lower.contains(&format!(" {lead}")) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Detects high-signal CLI / system / build error lines while avoiding false positives on prose.
+pub fn looks_like_terminal_error(raw_line: &str) -> bool {
+    let line = raw_line.trim();
+    if line.is_empty() || line.len() > 300 || is_idle_shell_prompt(line) {
+        return false;
+    }
+
+    // Case-sensitive anchored prefixes (apt `E: `, npm `ERR!`, make `***`, etc.)
+    for prefix in [
+        "E: ",
+        "ERROR:",
+        "ERROR ",
+        "FATAL:",
+        "FATAL ",
+        "fatal:",
+        "error:",
+        "error[",
+        "dpkg: error",
+        "npm ERR!",
+        "ERR!",
+        "make: ***",
+        "Traceback (most recent call last):",
+        "panic:",
+        "FAIL\t",
+        "Segmentation fault",
+    ] {
+        if line.starts_with(prefix) {
+            return true;
+        }
+    }
+
+    // Unmistakable error phrases anywhere in a CLI error line
+    let lower = line.to_ascii_lowercase();
+    for phrase in [
+        ": command not found",
+        ": no such file or directory",
+        ": permission denied",
+        "permission denied (publickey",
+        ": connection refused",
+        ": connection timed out",
+        "host key verification failed",
+        "could not resolve hostname",
+        "unable to locate package",
+        "could not get lock",
+        "returned an error code",
+        "error: could not compile",
+        "error: aborting due to",
+        "build failed",
+        "compilation failed",
+        "panicked at ",
+    ] {
+        if lower.contains(phrase) {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Extracts a `0..=100` progress percentage from a terminal progress line while rejecting
@@ -1303,6 +1476,24 @@ impl TerminalEngine {
     pub fn clear_scraped_progress(&self) {
         if let Ok(mut state) = self.inner.lock() {
             state.scraper.clear();
+        }
+    }
+
+    pub fn take_attention_event(&self) -> Option<TerminalAttention> {
+        let Ok(mut state) = self.inner.lock() else {
+            return None;
+        };
+        if state.term.mode().contains(TermMode::ALT_SCREEN) {
+            state.osc.pending_exit_error = false;
+            state.scraper.pending_attention = None;
+            return None;
+        }
+        let exit_err = std::mem::take(&mut state.osc.pending_exit_error);
+        let scraped = state.scraper.pending_attention.take();
+        if exit_err {
+            Some(TerminalAttention::Error)
+        } else {
+            scraped
         }
     }
 
@@ -1842,5 +2033,54 @@ mod tests {
         assert!(!is_idle_shell_prompt("Progress: [ 45%]"));
         assert!(!is_idle_shell_prompt("Reading package lists... 45%"));
         assert!(!is_idle_shell_prompt("########"));
+    }
+
+    #[test]
+    fn attention_detector_catches_questions_and_errors_without_false_positives() {
+        let engine = TerminalEngine::new(80, 24, 100);
+
+        // apt confirmation question (unterminated interactive line)
+        engine.advance(b"Do you want to continue? [Y/n] ");
+        assert_eq!(
+            engine.take_attention_event(),
+            Some(TerminalAttention::Question)
+        );
+        assert_eq!(engine.take_attention_event(), None);
+
+        // sudo password prompt
+        engine.advance(b"\r\n[sudo] password for nexia: ");
+        assert_eq!(
+            engine.take_attention_event(),
+            Some(TerminalAttention::Question)
+        );
+
+        // SSH host fingerprint question
+        engine.advance(b"\r\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ");
+        assert_eq!(
+            engine.take_attention_event(),
+            Some(TerminalAttention::Question)
+        );
+
+        // apt error line
+        engine.advance(b"\r\nE: Unable to locate package nonexistent-pkg\r\n");
+        assert_eq!(engine.take_attention_event(), Some(TerminalAttention::Error));
+
+        // rustc/cargo error line
+        engine.advance(b"error[E0425]: cannot find value `x` in this scope\r\n");
+        assert_eq!(engine.take_attention_event(), Some(TerminalAttention::Error));
+
+        // OSC 133;D;1 non-zero exit code -> Error; OSC 133;D;130 (Ctrl-C) -> None; OSC 133;D;0 -> None
+        engine.advance(b"\x1b]133;D;1\x07");
+        assert_eq!(engine.take_attention_event(), Some(TerminalAttention::Error));
+        engine.advance(b"\x1b]133;D;130\x07");
+        assert_eq!(engine.take_attention_event(), None);
+        engine.advance(b"\x1b]133;D;0\x07");
+        assert_eq!(engine.take_attention_event(), None);
+
+        // Normal output & URLs with `?` must NOT trigger Question or Error
+        engine.advance(b"Fetched https://example.com/pkg?version=1\r\n");
+        assert_eq!(engine.take_attention_event(), None);
+        engine.advance(b"All 42 packages are up to date.\r\n");
+        assert_eq!(engine.take_attention_event(), None);
     }
 }

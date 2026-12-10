@@ -1,5 +1,6 @@
 use crate::keymap::encode_terminal_key;
 use crate::renderer::{PaneSurface, TerminalRasterizer};
+use slint::winit_030::WinitWindowAccessor;
 use slint::{Color, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use termledge_core::snippets::{extract_variables, render_snippet, snippet_previe
 use termledge_core::ssh_config::{export_ssh_config, import_ssh_config};
 use termledge_core::store::Store;
 use termledge_core::terminal::{
-    CellPoint, ProgressKind, SmartCdTarget, TerminalEngine, TextSelection,
+    CellPoint, ProgressKind, SmartCdTarget, TerminalAttention, TerminalEngine, TextSelection,
     extract_command_from_prompt_line, is_idle_shell_prompt, parse_smart_cd_command,
     resolve_smart_cd_path,
 };
@@ -160,6 +161,7 @@ pub struct PaneState {
     pub last_output_at: Option<Instant>,
     pub output_chunks_since_enter: u32,
     pub pending_cd_sync: Option<(SmartCdTarget, Instant)>,
+    pub attention: Option<(TerminalAttention, Instant)>,
     pub last_progress_ui: (i32, f32),
 }
 
@@ -243,6 +245,7 @@ pub struct AppController {
     pub wake_pending: Arc<AtomicBool>,
     next_tab_id: TabId,
     next_pane_id: PaneId,
+    pub last_applied_blur: Option<bool>,
     pub ui_dirty: bool,
 }
 
@@ -387,6 +390,7 @@ impl AppController {
             wake_pending,
             next_tab_id: 1,
             next_pane_id: 1,
+            last_applied_blur: None,
             ui_dirty: true,
         }
     }
@@ -564,6 +568,7 @@ impl AppController {
             last_output_at: None,
             output_chunks_since_enter: 0,
             pending_cd_sync: None,
+            attention: None,
             last_progress_ui: (0, 0.0),
         };
         self.panes.insert(pane_id, pane);
@@ -642,6 +647,7 @@ impl AppController {
             last_output_at: None,
             output_chunks_since_enter: 0,
             pending_cd_sync: None,
+            attention: None,
             last_progress_ui: (0, 0.0),
         };
         self.panes.insert(pane_id, pane);
@@ -708,6 +714,7 @@ impl AppController {
             last_output_at: None,
             output_chunks_since_enter: 0,
             pending_cd_sync: None,
+            attention: None,
             last_progress_ui: (0, 0.0),
         };
         self.panes.insert(pane_id, pane);
@@ -1030,6 +1037,20 @@ impl AppController {
                                 {
                                     pane.title = new_title;
                                     self.ui_dirty = true;
+                                }
+                                if let Some(attn) = pane.engine.take_attention_event() {
+                                    let allow = match attn {
+                                        TerminalAttention::Question => {
+                                            self.settings.terminal_alert_question
+                                        }
+                                        TerminalAttention::Error => {
+                                            self.settings.terminal_alert_error
+                                        }
+                                    };
+                                    if allow {
+                                        pane.attention = Some((attn, Instant::now()));
+                                        self.ui_dirty = true;
+                                    }
                                 }
                                 if let Some(cwd) = pane.engine.take_cwd_update() {
                                     // OSC 7 / 9;9 / 1337 is authoritative; cancel heuristic cd sync
@@ -1456,9 +1477,10 @@ impl AppController {
 
         // Trigger scheduled auto-reconnects, flush debounced PTY resizes (50ms),
         // settle heuristic `cd` syncs, and update pane command progress state.
+        self.sync_window_blur(app);
         let mut to_reconnect: Vec<(PaneId, SshConnectConfig)> = Vec::new();
         let mut ready_cd_syncs: Vec<(PaneId, SmartCdTarget)> = Vec::new();
-        let show_progress = self.settings.show_terminal_progress;
+        let alert_settings = self.settings.clone();
         for pane in self.panes.values_mut() {
             if pane.conn_state == PaneConnState::Reconnecting
                 && let Some(due) = pane.reconnect_at
@@ -1507,6 +1529,7 @@ impl AppController {
                 pane.last_cmd_enter_at = None;
                 pane.last_cmd_had_prompt = false;
                 pane.output_chunks_since_enter = 0;
+                pane.attention = None;
                 pane.engine.clear_scraped_progress();
             } else if let Some(enter_at) = pane.last_cmd_enter_at {
                 let output_since_enter = pane.last_output_at.is_some_and(|t| t >= enter_at);
@@ -1559,7 +1582,28 @@ impl AppController {
                 pane.engine.clear_osc_progress();
             }
 
-            let next_prog = compute_pane_progress(pane, show_progress, now);
+            // Expire Question / Error attention alerts according to configured seconds (0 = until input).
+            if let Some((attn, started_at)) = pane.attention {
+                let (enabled, secs) = match attn {
+                    TerminalAttention::Question => (
+                        alert_settings.terminal_alert_question,
+                        alert_settings.terminal_alert_question_secs,
+                    ),
+                    TerminalAttention::Error => (
+                        alert_settings.terminal_alert_error,
+                        alert_settings.terminal_alert_error_secs,
+                    ),
+                };
+                if !enabled
+                    || (secs > 0
+                        && now.saturating_duration_since(started_at)
+                            >= Duration::from_secs(u64::from(secs)))
+                {
+                    pane.attention = None;
+                }
+            }
+
+            let next_prog = compute_pane_progress(pane, &alert_settings, now);
             if pane.last_progress_ui != next_prog {
                 pane.last_progress_ui = next_prog;
                 self.ui_dirty = true;
@@ -1601,11 +1645,11 @@ impl AppController {
             }
         }
         let theme = self.active_terminal_theme();
-        let bg_alpha = if self.settings.bg_image_path.is_some() {
-            ((1.0 - self.settings.bg_image_opacity.clamp(0.0, 0.85)) * 255.0) as u8
-        } else {
-            (self.settings.window_opacity.clamp(0.5, 1.0) * 255.0) as u8
-        };
+        // Keep default terminal cells transparent (`bg_alpha = 0`) because `PaneHost` already
+        // paints `Theme.canvas` (at `Theme.window-opacity`) and any background image behind the
+        // terminal grid. Drawing non-zero alpha here would double-composite window opacity and
+        // create a darker inner rectangle inside translucent panes.
+        let bg_alpha: u8 = 0;
 
         let mut updated_pane_ids = Vec::new();
         for (pid, focused) in active_panes {
@@ -1897,7 +1941,7 @@ impl AppController {
                             ),
                         };
                     let (progress_state, progress_value) =
-                        compute_pane_progress(p, self.settings.show_terminal_progress, now);
+                        compute_pane_progress(p, &self.settings, now);
                     Some(PaneItem {
                         id: p.id as i32,
                         title: p.title.clone().into(),
@@ -2860,6 +2904,13 @@ impl AppController {
         s.set_scrollback_lines(self.settings.scrollback_lines as i32);
         s.set_copy_on_select(self.settings.copy_on_select);
         s.set_show_terminal_progress(self.settings.show_terminal_progress);
+        s.set_terminal_alert_question(self.settings.terminal_alert_question);
+        s.set_terminal_alert_error(self.settings.terminal_alert_error);
+        s.set_terminal_alert_speed(i32::from(self.settings.terminal_alert_speed.min(2)));
+        s.set_terminal_alert_question_secs(i32::from(self.settings.terminal_alert_question_secs));
+        s.set_terminal_alert_error_secs(i32::from(self.settings.terminal_alert_error_secs));
+        app.global::<Shell>()
+            .set_alert_speed(i32::from(self.settings.terminal_alert_speed.min(2)));
         s.set_keepalive_seconds(i32::from(self.settings.default_keepalive_secs));
         s.set_auto_reconnect(self.settings.auto_reconnect);
         s.set_default_local_dir(self.settings.default_local_dir.clone().into());
@@ -3010,6 +3061,19 @@ impl AppController {
                     )
                     .unwrap_or_else(|| primary_bytes.clone())
                 };
+                // Typing any key in a pane acknowledges an active Question prompt immediately,
+                // and acknowledges an Error wave as soon as the user starts a new command / interrupts.
+                if let Some((attn, _)) = p.attention
+                    && (attn == TerminalAttention::Question
+                        || bytes == b"\r"
+                        || bytes == b"\n"
+                        || bytes == b"\x03"
+                        || bytes == b"\x04"
+                        || bytes.iter().any(|b| *b >= 0x20 && *b != 0x7f))
+                {
+                    p.attention = None;
+                    self.ui_dirty = true;
+                }
                 if bytes == b"\r" || bytes == b"\n" {
                     if !p.engine.is_alt_screen() {
                         let grid_line = p.engine.cursor_line_text();
@@ -4172,11 +4236,29 @@ impl AppController {
         }
     }
 
+    /// Applies native OS window backdrop blur (macOS `CGSSetWindowBackgroundBlurRadius`,
+    /// Windows/Wayland blur via winit `Window::set_blur`) whenever blur or opacity changes.
+    pub fn sync_window_blur(&mut self, app: &AppWindow) {
+        let want_blur = self.settings.window_blur && self.settings.window_opacity < 0.999;
+        if self.last_applied_blur == Some(want_blur) {
+            return;
+        }
+        let applied = app
+            .window()
+            .with_winit_window(|winit_win| {
+                winit_win.set_blur(want_blur);
+            })
+            .is_some();
+        if applied {
+            self.last_applied_blur = Some(want_blur);
+        }
+    }
+
     pub fn effective_pane_progress(&self, pane_id: PaneId, now: Instant) -> (i32, f32) {
         let Some(pane) = self.panes.get(&pane_id) else {
             return (0, 0.0);
         };
-        compute_pane_progress(pane, self.settings.show_terminal_progress, now)
+        compute_pane_progress(pane, &self.settings, now)
     }
 
     fn aggregate_tab_progress(&self, tab: &TabState, now: Instant) -> (i32, f32) {
@@ -4189,10 +4271,12 @@ impl AppController {
         }
         let rank = |state: i32| -> u8 {
             match state {
-                2 => 4, // error
+                5 => 6, // question waiting for user input
+                6 => 5, // error slow wave needs attention
+                2 => 4, // OSC 9;4 error
                 1 => 3, // normal determinate
                 4 => 2, // paused
-                3 => 1, // indeterminate
+                3 => 1, // busy bounce
                 _ => 0,
             }
         };
@@ -6521,11 +6605,34 @@ pub fn color_to_hex(c: Color) -> String {
     format!("#{:02X}{:02X}{:02X}", c.red(), c.green(), c.blue())
 }
 
-fn compute_pane_progress(pane: &PaneState, enabled: bool, now: Instant) -> (i32, f32) {
-    if !enabled || pane.conn_state != PaneConnState::Connected {
+fn compute_pane_progress(pane: &PaneState, settings: &AppSettings, now: Instant) -> (i32, f32) {
+    if !settings.show_terminal_progress || pane.conn_state != PaneConnState::Connected {
         return (0, 0.0);
     }
-    // 1. Explicit OSC 9;4 always takes highest priority.
+    if !pane.engine.is_alt_screen()
+        && let Some((attn, started_at)) = pane.attention
+    {
+        match attn {
+            TerminalAttention::Question if settings.terminal_alert_question => {
+                let secs = settings.terminal_alert_question_secs;
+                if secs == 0
+                    || now.saturating_duration_since(started_at) < Duration::from_secs(u64::from(secs))
+                {
+                    return (5, 0.0);
+                }
+            }
+            TerminalAttention::Error if settings.terminal_alert_error => {
+                let secs = settings.terminal_alert_error_secs;
+                if secs == 0
+                    || now.saturating_duration_since(started_at) < Duration::from_secs(u64::from(secs))
+                {
+                    return (6, 0.0);
+                }
+            }
+            _ => {}
+        }
+    }
+    // 1. Explicit OSC 9;4 takes priority over scraped/busy states.
     let osc = pane.engine.osc_progress();
     if osc.kind != ProgressKind::Hidden {
         return osc.to_ui();

@@ -274,6 +274,14 @@ pub struct AppSettings {
     pub hosts_grid_view: bool,
     pub explorer_follow_cwd: bool,
     pub show_terminal_progress: bool,
+    pub terminal_alert_question: bool,
+    pub terminal_alert_error: bool,
+    /// 0 = Slow, 1 = Normal, 2 = Fast
+    pub terminal_alert_speed: u8,
+    /// Seconds to display the yellow question flash (0 = until user input).
+    pub terminal_alert_question_secs: u16,
+    /// Seconds to display the red error wave (0 = until user input).
+    pub terminal_alert_error_secs: u16,
 }
 
 impl Default for AppSettings {
@@ -313,6 +321,11 @@ impl Default for AppSettings {
             hosts_grid_view: false,
             explorer_follow_cwd: true,
             show_terminal_progress: true,
+            terminal_alert_question: true,
+            terminal_alert_error: true,
+            terminal_alert_speed: 1,
+            terminal_alert_question_secs: 10,
+            terminal_alert_error_secs: 10,
         }
     }
 }

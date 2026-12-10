@@ -532,13 +532,28 @@ fn blit_glyph(
                 pixels[idx] = Rgba8Pixel::new(fg.0, fg.1, fg.2, 255);
             } else {
                 let dst = pixels[idx];
-                let ia = 255u16 - u16::from(a);
-                let a16 = u16::from(a);
-                let r = ((u16::from(fg.0) * a16 + u16::from(dst.r) * ia) / 255) as u8;
-                let g = ((u16::from(fg.1) * a16 + u16::from(dst.g) * ia) / 255) as u8;
-                let b = ((u16::from(fg.2) * a16 + u16::from(dst.b) * ia) / 255) as u8;
-                let out_a = dst.a.saturating_add(a);
-                pixels[idx] = Rgba8Pixel::new(r, g, b, out_a);
+                if dst.a == 0 {
+                    // Transparent default canvas pixel: keep true foreground RGB with glyph
+                    // coverage alpha so Slint/GPU composites crisp text with zero dark fringes.
+                    pixels[idx] = Rgba8Pixel::new(fg.0, fg.1, fg.2, a);
+                } else if dst.a == 255 {
+                    let ia = 255u16 - u16::from(a);
+                    let a16 = u16::from(a);
+                    let r = ((u16::from(fg.0) * a16 + u16::from(dst.r) * ia) / 255) as u8;
+                    let g = ((u16::from(fg.1) * a16 + u16::from(dst.g) * ia) / 255) as u8;
+                    let b = ((u16::from(fg.2) * a16 + u16::from(dst.b) * ia) / 255) as u8;
+                    pixels[idx] = Rgba8Pixel::new(r, g, b, 255);
+                } else {
+                    // Straight-alpha Porter-Duff src-over (`sa >= 1`, so `out_a >= 1`).
+                    let sa = u32::from(a);
+                    let da = u32::from(dst.a);
+                    let da_scaled = (da * (255 - sa)) / 255;
+                    let out_a = (sa + da_scaled).clamp(1, 255);
+                    let r = ((u32::from(fg.0) * sa + u32::from(dst.r) * da_scaled) / out_a) as u8;
+                    let g = ((u32::from(fg.1) * sa + u32::from(dst.g) * da_scaled) / out_a) as u8;
+                    let b = ((u32::from(fg.2) * sa + u32::from(dst.b) * da_scaled) / out_a) as u8;
+                    pixels[idx] = Rgba8Pixel::new(r, g, b, out_a as u8);
+                }
             }
         }
     }

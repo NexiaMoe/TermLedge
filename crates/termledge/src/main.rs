@@ -1001,21 +1001,29 @@ fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
         st.save_settings();
     });
 
+    let w = app.as_weak();
     let c = ctrl.clone();
     s.on_set_window_opacity(move |pct| {
         let mut st = c.borrow_mut();
-        st.settings.window_opacity = (pct.clamp(50, 100) as f32) / 100.0;
+        st.settings.window_opacity = (pct.clamp(30, 100) as f32) / 100.0;
         st.save_settings();
+        if let Some(a) = w.upgrade() {
+            st.sync_window_blur(&a);
+        }
         for p in st.panes.values() {
             p.engine.mark_dirty();
         }
     });
 
+    let w = app.as_weak();
     let c = ctrl.clone();
     s.on_set_window_blur(move |blur| {
         let mut st = c.borrow_mut();
         st.settings.window_blur = blur;
         st.save_settings();
+        if let Some(a) = w.upgrade() {
+            st.sync_window_blur(&a);
+        }
     });
 
     let w = app.as_weak();
@@ -1112,6 +1120,54 @@ fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
         if let Some(a) = w.upgrade() {
             st.sync_ui(&a);
         }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    s.on_set_terminal_alert_question(move |on| {
+        let mut st = c.borrow_mut();
+        st.settings.terminal_alert_question = on;
+        st.save_settings();
+        if let Some(a) = w.upgrade() {
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    s.on_set_terminal_alert_error(move |on| {
+        let mut st = c.borrow_mut();
+        st.settings.terminal_alert_error = on;
+        st.save_settings();
+        if let Some(a) = w.upgrade() {
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    s.on_set_terminal_alert_speed(move |speed| {
+        let clamped = speed.clamp(0, 2);
+        let mut st = c.borrow_mut();
+        st.settings.terminal_alert_speed = clamped as u8;
+        st.save_settings();
+        if let Some(a) = w.upgrade() {
+            a.global::<Shell>().set_alert_speed(clamped);
+        }
+    });
+
+    let c = ctrl.clone();
+    s.on_set_terminal_alert_question_secs(move |secs| {
+        let mut st = c.borrow_mut();
+        st.settings.terminal_alert_question_secs = secs.clamp(0, 120) as u16;
+        st.save_settings();
+    });
+
+    let c = ctrl.clone();
+    s.on_set_terminal_alert_error_secs(move |secs| {
+        let mut st = c.borrow_mut();
+        st.settings.terminal_alert_error_secs = secs.clamp(0, 120) as u16;
+        st.save_settings();
     });
 
     let c = ctrl.clone();

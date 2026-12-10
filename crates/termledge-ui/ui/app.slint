@@ -62,6 +62,25 @@ component ToolModal inherits Card {
     }
 }
 
+// Dims the window behind an overlay, fading in over one tick after it appears
+// (see Card for why the switch waits a tick). The workspace popover keeps it clear.
+component Scrim inherits Rectangle {
+    in property <bool> clear;
+    property <bool> entered;
+    background: root.clear ? transparent : Theme.scrim;
+    opacity: root.entered ? 1 : 0;
+    animate opacity { duration: 130ms; easing: ease-out; }
+    animate background { duration: 130ms; easing: ease-out; }
+
+    Timer {
+        interval: 1ms;
+        running: !root.entered;
+        triggered => {
+            root.entered = true;
+        }
+    }
+}
+
 component WorkspaceArea inherits Rectangle {
     init => {
         Workspace.workspace-resized(self.width, self.height);
@@ -138,7 +157,8 @@ export component AppWindow inherits Window {
     default-font-size: 13px;
     no-frame: Shell.platform != 0;
     resize-border-width: Shell.platform != 0 ? 4px : 0px;
-    background: Theme.window-opacity < 1 ? transparent : Theme.islands ? Theme.backdrop-solid : Theme.chrome-solid;
+    // A translucent window stays clear; the shell surfaces below carry the single tint layer.
+    background: Theme.translucent ? transparent : Theme.islands ? Theme.backdrop-solid : Theme.chrome-solid;
     forward-focus: keys;
 
     // Keyboard focus returns to the terminal whenever an overlay closes.
@@ -175,8 +195,10 @@ export component AppWindow inherits Window {
             return Shell.route-key(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta) ? accept : reject;
         }
 
-        if Theme.islands && Theme.window-opacity < 1: Rectangle {
-            background: Theme.backdrop;
+        // Islands on a translucent window: a faint frame tint behind the top bar and the gaps.
+        // The cards compensate their own alpha for it (see Theme.surface-alpha).
+        if Theme.gutter-alpha > 0: Rectangle {
+            background: Theme.gutter;
         }
 
         top-bar := TopBar {
@@ -227,13 +249,17 @@ export component AppWindow inherits Window {
             }
 
             ExplorerContextMenu {
+                entrance: 2;
                 x: clamp(FileExplorer.menu-x, 8px, max(8px, parent.width - self.width - 8px));
-                y: clamp(FileExplorer.menu-y, 8px, max(8px, parent.height - self.height - 8px));
+                y: clamp(FileExplorer.menu-y, 8px, max(8px, parent.height - self.height - 8px)) + self.entrance-offset;
             }
         }
 
         if Shell.overlay != 0: Rectangle {
-            background: Shell.overlay == 4 ? transparent : Theme.scrim;
+            Scrim {
+                clear: Shell.overlay == 4;
+            }
+
             TouchArea {
                 clicked => {
                     root.dismiss-overlay();
@@ -244,37 +270,53 @@ export component AppWindow inherits Window {
             }
 
             if Shell.overlay == 1: CommandPalette {
-                y: max(16px, min(96px, parent.height * 0.12));
+                entrance: 1;
+                y: max(16px, min(96px, parent.height * 0.12)) + self.entrance-offset;
                 width: min(600px, parent.width - 32px);
             }
             if Shell.overlay == 2: QuickConnectModal {
+                entrance: 1;
+                y: (parent.height - self.height) / 2 + self.entrance-offset;
                 width: min(520px, parent.width - 32px);
                 available-height: parent.height - 64px;
             }
             if Shell.overlay == 3: SettingsModal {
+                entrance: 1;
+                y: (parent.height - self.height) / 2 + self.entrance-offset;
                 width: min(880px, parent.width - 48px);
                 height: min(740px, parent.height - 48px);
             }
             if Shell.overlay == 4: WorkspacePopover {
+                entrance: 2;
                 x: top-bar.pill-x;
-                y: top-bar.height - 2px;
+                y: top-bar.height - 2px + self.entrance-offset;
             }
             if Shell.overlay == 5: WorkspaceSettingsModal {
+                entrance: 1;
+                y: (parent.height - self.height) / 2 + self.entrance-offset;
                 width: min(480px, parent.width - 32px);
             }
             if Shell.overlay == 6: ToolModal {
+                entrance: 1;
+                y: (parent.height - self.height) / 2 + self.entrance-offset;
                 width: min(parent.width - 64px, 1020px);
                 height: min(parent.height - 64px, 680px);
             }
             if Shell.overlay == 7: VaultModal {
+                entrance: 1;
+                y: (parent.height - self.height) / 2 + self.entrance-offset;
                 width: min(580px, parent.width - 32px);
                 available-height: parent.height - 64px;
             }
             if Shell.overlay == 8: SnippetVarModal {
+                entrance: 1;
+                y: (parent.height - self.height) / 2 + self.entrance-offset;
                 width: min(460px, parent.width - 32px);
                 available-height: parent.height - 64px;
             }
             if Shell.overlay == 9: BroadcastProdModal {
+                entrance: 1;
+                y: (parent.height - self.height) / 2 + self.entrance-offset;
                 width: min(460px, parent.width - 32px);
             }
         }

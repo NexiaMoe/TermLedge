@@ -44,6 +44,14 @@ export global Settings {
     in-out property <bool> copy-on-select: false;
     // Thin progress bar at the top of a pane (and tab) while a command runs or reports OSC 9;4 progress.
     in-out property <bool> show-terminal-progress: true;
+    // Alerts shown on that bar: a yellow pulse when the terminal waits for input and a red
+    // wave when a command fails. Durations are seconds; 0 keeps the alert until the next input.
+    in-out property <bool> terminal-alert-question: true;
+    in-out property <bool> terminal-alert-error: true;
+    // 0=Slow, 1=Normal, 2=Fast. Also written to Shell.alert-speed for the tab bar.
+    in-out property <int> terminal-alert-speed: 1;
+    in-out property <int> terminal-alert-question-secs: 10;
+    in-out property <int> terminal-alert-error-secs: 10;
 
     // Hosts
     in-out property <int> keepalive-seconds: 30;
@@ -89,6 +97,11 @@ export global Settings {
     callback set-scrollback-lines(int);
     callback set-copy-on-select(bool);
     callback set-show-terminal-progress(bool);
+    callback set-terminal-alert-question(bool);
+    callback set-terminal-alert-error(bool);
+    callback set-terminal-alert-speed(int);
+    callback set-terminal-alert-question-secs(int);
+    callback set-terminal-alert-error-secs(int);
     callback set-keepalive-seconds(int);
     callback set-auto-reconnect(bool);
     callback import-ssh-config();
@@ -441,6 +454,22 @@ component GeneralPage inherits VerticalLayout {
     }
 }
 
+// Alert duration in seconds: 0 means until input, then 1s steps up to 10s and 5s steps up to 120s.
+component AlertDuration inherits Stepper {
+    in property <int> seconds;
+    callback changed(int);
+    // Fixed so the row never shifts while stepping: 2 x 30px buttons plus a 72px value slot,
+    // which fits "Until input" in 13px semibold with room to spare.
+    width: 136px;
+    text: root.seconds == 0 ? "Until input" : root.seconds + "s";
+    decrement => {
+        root.changed(root.seconds <= 10 ? max(0, root.seconds - 1) : max(10, root.seconds - 5));
+    }
+    increment => {
+        root.changed(root.seconds < 10 ? root.seconds + 1 : min(120, root.seconds + 5));
+    }
+}
+
 component TerminalPage inherits VerticalLayout {
     SettingRow {
         label: "Default shell";
@@ -504,6 +533,72 @@ component TerminalPage inherits VerticalLayout {
         Label {
             text: "Show a progress bar at the top when a command is running or reports progress";
             color: Theme.text-2;
+        }
+    }
+
+    // The alerts draw on the progress bar, so they are only offered while it is shown.
+    if Settings.show-terminal-progress: SettingRow {
+        label: "Question alert";
+        Switch {
+            label: "Question alert";
+            checked: Settings.terminal-alert-question;
+            toggled(on) => {
+                Settings.terminal-alert-question = on;
+                Settings.set-terminal-alert-question(on);
+            }
+        }
+
+        if Settings.terminal-alert-question: AlertDuration {
+            label: "question alert duration";
+            seconds: Settings.terminal-alert-question-secs;
+            changed(secs) => {
+                Settings.terminal-alert-question-secs = secs;
+                Settings.set-terminal-alert-question-secs(secs);
+            }
+        }
+
+        Label {
+            text: "Yellow pulse while a prompt waits for input";
+            color: Theme.text-2;
+        }
+    }
+
+    if Settings.show-terminal-progress: SettingRow {
+        label: "Error alert";
+        Switch {
+            label: "Error alert";
+            checked: Settings.terminal-alert-error;
+            toggled(on) => {
+                Settings.terminal-alert-error = on;
+                Settings.set-terminal-alert-error(on);
+            }
+        }
+
+        if Settings.terminal-alert-error: AlertDuration {
+            label: "error alert duration";
+            seconds: Settings.terminal-alert-error-secs;
+            changed(secs) => {
+                Settings.terminal-alert-error-secs = secs;
+                Settings.set-terminal-alert-error-secs(secs);
+            }
+        }
+
+        Label {
+            text: "Red wave when a command fails";
+            color: Theme.text-2;
+        }
+    }
+
+    if Settings.show-terminal-progress && (Settings.terminal-alert-question || Settings.terminal-alert-error): SettingRow {
+        label: "Alert speed";
+        SegmentedControl {
+            options: ["Slow", "Normal", "Fast"];
+            current: Settings.terminal-alert-speed;
+            selected(index) => {
+                Settings.terminal-alert-speed = index;
+                Shell.alert-speed = index;
+                Settings.set-terminal-alert-speed(index);
+            }
         }
     }
 }

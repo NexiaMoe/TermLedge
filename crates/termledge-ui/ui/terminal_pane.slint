@@ -9,7 +9,9 @@ import { Settings } from "settings.slint";
 component PaneHeader inherits Rectangle {
     in property <PaneItem> pane;
     height: 26px;
-    background: Theme.chrome;
+    // Sits on the pane's own canvas, so a translucent window gets a light overlay here
+    // instead of a second tinted surface.
+    background: Theme.translucent ? Theme.selected : Theme.chrome;
 
     HorizontalLayout {
         padding-left: 10px;
@@ -639,6 +641,7 @@ export component PaneHost inherits Rectangle {
         height: 3px;
         state: root.pane.progress-state;
         value: root.pane.progress-value;
+        speed: Settings.terminal-alert-speed;
     }
     if root.pane.find-open && !root.pane.host-key-active: FindBar {
         x: max(8px, parent.width - self.width - 12px);
@@ -655,7 +658,8 @@ export component PaneHost inherits Rectangle {
         TouchArea { }
 
         HostKeySheet {
-            y: min(48px, max(8px, (parent.height - self.height) / 2));
+            entrance: 1;
+            y: min(48px, max(8px, (parent.height - self.height) / 2)) + self.entrance-offset;
             width: min(460px, parent.width - 24px);
             pane: root.pane;
         }

@@ -37,31 +37,40 @@ export component Spinner inherits Rectangle {
     }
 }
 
-// Thin progress line for command progress (OSC 9;4 or a busy command).
-// state: 0=hidden, 1=normal, 2=error, 3=indeterminate, 4=paused. value: 0.0 to 1.0 for 1, 2 and 4.
-// Size it from outside; it never affects layout. The indeterminate glide is the only animation,
-// and it exists (and ticks) only while state == 3.
+// Thin progress line for command progress (OSC 9;4 or a busy command) and terminal alerts.
+// state: 0=hidden, 1=normal, 2=error (determinate), 3=busy (bounce), 4=paused,
+// 5=question (yellow pulse), 6=error-attention (red slow wave).
+// value: 0.0 to 1.0 for 1, 2 and 4. speed paces the alerts: 0=Slow, 1=Normal, 2=Fast.
+// Size it from outside; it never affects layout. animation-tick() is read only inside the
+// branches for states 3, 5 and 6, so every other state costs nothing while idle.
 export component ProgressStrip inherits Rectangle {
     in property <int> state;
     in property <float> value;
+    in property <int> speed: 1;
     in property <color> track: Theme.hairline;
     property <float> fraction: clamp(root.value, 0, 1);
+    property <bool> determinate: root.state == 1 || root.state == 2 || root.state == 4;
     property <color> fill-color: root.state == 2 ? Theme.danger : root.state == 4 ? Theme.warning : Theme.accent;
     // Error and paused without a reported value fill the whole track so the state still reads.
     // Any non-zero value shows at least a sliver.
-    property <length> fill-width: root.state == 3 ? 0px
-        : (root.state == 2 || root.state == 4) && root.fraction <= 0 ? root.width
+    property <length> fill-width: (root.state == 2 || root.state == 4) && root.fraction <= 0 ? root.width
         : root.fraction <= 0 ? 0px
         : max(root.height, root.width * root.fraction);
+    property <duration> question-period: root.speed == 0 ? 1800ms : root.speed == 2 ? 650ms : 1100ms;
+    property <duration> error-period: root.speed == 0 ? 3400ms : root.speed == 2 ? 1300ms : 2200ms;
 
     visible: root.state != 0;
-    background: root.track;
+    background: root.state == 6 ? Theme.danger.with-alpha(0.28) : root.track;
     clip: true;
     accessible-role: progress-indicator;
-    accessible-label: root.state == 2 ? "Command failed" : root.state == 4 ? "Command paused" : "Command progress";
-    accessible-value: root.state == 3 ? "" : round(root.fraction * 100) + "%";
+    accessible-label: root.state == 2 ? "Command failed"
+        : root.state == 4 ? "Command paused"
+        : root.state == 5 ? "Terminal waiting for input"
+        : root.state == 6 ? "Command error"
+        : "Command progress";
+    accessible-value: root.determinate ? round(root.fraction * 100) + "%" : "";
 
-    if root.state != 3: Rectangle {
+    if root.determinate: Rectangle {
         x: 0;
         width: root.fill-width;
         height: parent.height;
@@ -71,10 +80,9 @@ export component ProgressStrip inherits Rectangle {
         animate background { duration: 160ms; }
     }
 
-    // Indeterminate: a pill ping-pongs between the track edges. Position follows
+    // Busy: a pill ping-pongs between the track edges. Position follows
     // (1 - cos θ) / 2 over one 2000ms cycle, so it eases out of and into each
-    // turnaround and never leaves the track. animation-tick() only lives while
-    // this branch exists (state == 3), keeping idle cost at zero.
+    // turnaround and never leaves the track.
     if root.state == 3: Rectangle {
         property <float> phase: mod(animation-tick(), 2000ms) / 2000ms;
         property <float> sweep: (1 - cos(self.phase * 360deg)) / 2;
@@ -83,6 +91,28 @@ export component ProgressStrip inherits Rectangle {
         x: (parent.width - self.width) * self.sweep;
         border-radius: parent.border-radius;
         background: @linear-gradient(90deg, Theme.accent.with-alpha(0.55) 0%, Theme.accent 28%, Theme.accent 72%, Theme.accent.with-alpha(0.55) 100%);
+    }
+
+    // Question: the whole strip breathes in yellow on a cosine, starting bright and
+    // never dropping below a soft floor, so it reads as a pulse rather than a blink.
+    if root.state == 5: Rectangle {
+        property <float> phase: mod(animation-tick(), root.question-period) / root.question-period;
+        width: parent.width;
+        height: parent.height;
+        border-radius: parent.border-radius;
+        background: Theme.warning;
+        opacity: 0.22 + 0.78 * (1 + cos(self.phase * 360deg)) / 2;
+    }
+
+    // Error needing attention: a luminous crest glides across the soft red base,
+    // starting and ending fully off the track so each pass enters and leaves cleanly.
+    if root.state == 6: Rectangle {
+        property <float> phase: mod(animation-tick(), root.error-period) / root.error-period;
+        property <float> glide: (1 - cos(self.phase * 180deg)) / 2;
+        width: clamp(parent.width * 0.35, min(parent.width, 32px), 260px);
+        height: parent.height;
+        x: -self.width + (parent.width + self.width) * self.glide;
+        background: @linear-gradient(90deg, Theme.danger.with-alpha(0) 0%, Theme.danger.with-alpha(0.85) 35%, Theme.danger 50%, Theme.danger.with-alpha(0.85) 65%, Theme.danger.with-alpha(0) 100%);
     }
 }
 
@@ -679,7 +709,29 @@ export component Select inherits Rectangle {
 }
 
 // Opaque floating surface shared by modals, popovers and sheets.
+// entrance: 0=none, 1=modal (fades in while settling 6px upward), 2=popover (fades in while
+// dropping 4px). The placement site adds `entrance-offset` to the card's y. Only opacity and
+// position animate, so focus taken in a child's `init` and clicks work from the first frame.
 export component Card inherits Rectangle {
+    in property <int> entrance;
+    out property <length> entrance-offset: root.entrance == 0 || root.entered ? 0px : root.entrance == 2 ? -4px : 6px;
+    // Flipped one tick after creation: a value changed before the first frame would snap
+    // to its end state instead of animating.
+    property <bool> entered;
+    property <duration> entrance-duration: root.entrance == 2 ? 130ms : 150ms;
+
+    opacity: root.entrance == 0 || root.entered ? 1 : 0;
+    animate opacity { duration: root.entrance-duration; easing: ease-out; }
+    animate entrance-offset { duration: root.entrance-duration; easing: ease-out; }
+
+    Timer {
+        interval: 1ms;
+        running: root.entrance != 0 && !root.entered;
+        triggered => {
+            root.entered = true;
+        }
+    }
+
     background: Theme.raised;
     border-radius: 10px;
     border-width: 1px;

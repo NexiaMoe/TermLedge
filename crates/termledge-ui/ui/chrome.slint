@@ -24,6 +24,9 @@ export global Shell {
     in property <int> broadcast-count;
     // Body text of overlay 9, naming the production hosts a broadcast would reach.
     in property <string> broadcast-prod-warning;
+    // Pace of the question and error alerts on tab progress lines. 0=Slow, 1=Normal, 2=Fast.
+    // Mirrors Settings.terminal-alert-speed, which this file cannot import.
+    in-out property <int> alert-speed: 1;
 
     // (key text, control, alt, shift, meta) -> handled
     callback route-key(string, bool, bool, bool, bool) -> bool;
@@ -150,6 +153,7 @@ component Tab inherits Rectangle {
         border-radius: 1px;
         state: root.tab.progress-state;
         value: root.tab.progress-value;
+        speed: Shell.alert-speed;
     }
 
     // Inactive tabs show their close button over the title on hover so the tab strip does not reflow.

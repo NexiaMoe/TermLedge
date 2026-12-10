@@ -41,10 +41,18 @@ export global Theme {
     out property <color> raised: use-custom-palette ? palette-raised : dark ? tint-raised(window-tint) : #FFFFFF;
     out property <color> backdrop-solid: use-custom-palette ? palette-backdrop : dark ? tint-backdrop(window-tint) : #E2E4E8;
 
-    // Shell surfaces follow the window opacity setting.
-    out property <color> chrome: chrome-solid.with-alpha(window-opacity);
-    out property <color> canvas: canvas-solid.with-alpha(window-opacity);
-    out property <color> backdrop: backdrop-solid.with-alpha(window-opacity);
+    // Shell surfaces follow the window opacity setting. Every pixel of a translucent window
+    // gets exactly one tinted layer at `window-opacity`, so the OS blur reads as frosted glass:
+    // - Flush: the window is clear and the top bar, sidebar and panes each paint one surface.
+    // - Islands: a faint `gutter` tint spans the whole window (top bar and gaps between cards),
+    //   and the cards' own alpha is reduced so card over gutter still totals `window-opacity`:
+    //   1 - (1 - gutter)(1 - surface) = window-opacity.
+    out property <bool> translucent: window-opacity < 1;
+    out property <float> gutter-alpha: translucent && islands ? window-opacity * 0.25 : 0;
+    out property <float> surface-alpha: gutter-alpha > 0 ? 1 - (1 - window-opacity) / (1 - gutter-alpha) : window-opacity;
+    out property <color> chrome: chrome-solid.with-alpha(surface-alpha);
+    out property <color> canvas: canvas-solid.with-alpha(surface-alpha);
+    out property <color> gutter: backdrop-solid.with-alpha(gutter-alpha);
 
     out property <color> text: use-custom-palette ? palette-text : dark ? #E6E7EA : #1F2328;
     out property <color> text-2: use-custom-palette ? palette-text-2 : dark ? #A9ADB5 : #59606B;

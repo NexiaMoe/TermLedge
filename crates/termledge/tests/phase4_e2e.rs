@@ -566,6 +566,11 @@ fn e2e_all_four_phases_slint_callback_and_a11y_audit() {
         "Settings.set_sftp_open_in_tab",
         "Settings.set_explorer_follow_cwd",
         "Settings.set_show_terminal_progress",
+        "Settings.set_terminal_alert_question",
+        "Settings.set_terminal_alert_error",
+        "Settings.set_terminal_alert_speed",
+        "Settings.set_terminal_alert_question_secs",
+        "Settings.set_terminal_alert_error_secs",
         "FileTransfer.toggle_display_mode",
         "HostsHome.filter_changed",
         "HostsHome.connect_host",
@@ -1075,6 +1080,32 @@ fn regression_explorer_cwd_sync_smart_filter_and_terminal_progress() {
         ctrl.effective_pane_progress(pid, std::time::Instant::now()),
         (0, 0.0)
     );
+
+    // 10. Question (yellow flash, state 5) and Error (red slow wave, state 6) respect settings & expiry
+    let t0 = std::time::Instant::now();
+    ctrl.panes.get_mut(&pid).unwrap().attention =
+        Some((termledge_core::terminal::TerminalAttention::Question, t0));
+    ctrl.settings.terminal_alert_question_secs = 5;
+    assert_eq!(ctrl.effective_pane_progress(pid, t0), (5, 0.0));
+    assert_eq!(
+        ctrl.effective_pane_progress(pid, t0 + std::time::Duration::from_secs(6)),
+        (0, 0.0)
+    );
+    // Disabling Question alert hides it immediately
+    ctrl.settings.terminal_alert_question = false;
+    assert_eq!(ctrl.effective_pane_progress(pid, t0), (0, 0.0));
+    ctrl.settings.terminal_alert_question = true;
+
+    // Error wave (state 6) with `0` = until input stays visible indefinitely until cleared
+    ctrl.panes.get_mut(&pid).unwrap().attention =
+        Some((termledge_core::terminal::TerminalAttention::Error, t0));
+    ctrl.settings.terminal_alert_error_secs = 0;
+    assert_eq!(
+        ctrl.effective_pane_progress(pid, t0 + std::time::Duration::from_secs(999)),
+        (6, 0.0)
+    );
+    ctrl.settings.terminal_alert_error = false;
+    assert_eq!(ctrl.effective_pane_progress(pid, t0), (0, 0.0));
 
     ctrl.close_pane(pid);
     let _ = std::fs::remove_dir_all(&root);
