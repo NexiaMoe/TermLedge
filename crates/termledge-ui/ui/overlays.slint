@@ -1,7 +1,7 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { PaletteItem } from "types.slint";
+import { PaletteItem, ThemeSwatch } from "types.slint";
 import { Button, Card, Checkbox, Icon, IconButton, Keycap, Label, SegmentedControl, TextField } from "controls.slint";
 import { Shell } from "chrome.slint";
 import { Settings } from "settings.slint";
@@ -30,6 +30,9 @@ export global Overlays {
     in-out property <string> qc-user;
     // Seconds between keep-alive packets.
     in-out property <string> qc-keepalive: "30";
+    // 0=Key / Agent, 1=Password. Only the field of the selected mode is shown;
+    // the host ignores the other one.
+    in-out property <int> qc-auth-mode: 0;
     in-out property <string> qc-password;
     in-out property <string> qc-identity;
     // 0=None, 1=Jump host, 2=HTTP, 3=SOCKS5
@@ -64,11 +67,18 @@ export global Overlays {
     // Workspace settings. The host fills these before showing overlay 5.
     in-out property <string> ws-id;
     in-out property <string> ws-name;
+    // Kept for hosts that still store a tint. The modal no longer edits it.
     in-out property <int> ws-tint;
+    // Theme of this workspace. Empty: follow the global theme. Otherwise a theme id such as "nord".
+    in-out property <string> ws-theme-id;
+    // The same themes as Settings > Appearance.
+    in property <[ThemeSwatch]> ws-theme-swatches;
     in-out property <color> ws-badge;
     in property <bool> ws-can-delete: true;
     callback ws-rename(string, string);
     callback ws-set-tint(string, int);
+    // (workspace id, theme id). The theme id is empty for "Follow global theme".
+    callback ws-set-theme(string, string);
     callback ws-set-badge(string, color);
     callback ws-delete(string);
 }
@@ -321,6 +331,18 @@ component SshFields inherits VerticalLayout {
         host.focus-input();
     }
 
+    LabeledField {
+        label: "Name (optional)";
+        TextField {
+            text <=> Overlays.qc-name;
+            label: "Name";
+            placeholder: "Optional — defaults to host";
+            accepted => {
+                Overlays.quick-connect();
+            }
+        }
+    }
+
     HorizontalLayout {
         spacing: 8px;
         LabeledField {
@@ -386,19 +408,20 @@ component SshFields inherits VerticalLayout {
     }
 
     LabeledField {
-        label: "Password";
-        TextField {
-            text <=> Overlays.qc-password;
-            label: "Password";
-            placeholder: "Leave empty to use a key or agent";
-            password: true;
-            accepted => {
-                Overlays.quick-connect();
+        label: "Authentication";
+        HorizontalLayout {
+            alignment: start;
+            SegmentedControl {
+                options: ["Key / Agent", "Password"];
+                current: Overlays.qc-auth-mode;
+                selected(index) => {
+                    Overlays.qc-auth-mode = index;
+                }
             }
         }
     }
 
-    LabeledField {
+    if Overlays.qc-auth-mode == 0: LabeledField {
         label: "Identity file";
         HorizontalLayout {
             spacing: 8px;
@@ -406,7 +429,7 @@ component SshFields inherits VerticalLayout {
                 horizontal-stretch: 1;
                 text <=> Overlays.qc-identity;
                 label: "Identity file";
-                placeholder: "~/.ssh/id_ed25519";
+                placeholder: "~/.ssh/id_ed25519 (leave empty for SSH agent)";
                 icon: Icons.ssh-key;
                 has-icon: true;
                 font-family: Settings.font-family;
@@ -420,6 +443,18 @@ component SshFields inherits VerticalLayout {
                 clicked => {
                     Overlays.qc-choose-identity();
                 }
+            }
+        }
+    }
+
+    if Overlays.qc-auth-mode == 1: LabeledField {
+        label: "Password";
+        TextField {
+            text <=> Overlays.qc-password;
+            label: "Password";
+            password: true;
+            accepted => {
+                Overlays.quick-connect();
             }
         }
     }
@@ -522,6 +557,18 @@ component SerialFields inherits VerticalLayout {
 
     init => {
         port.focus-input();
+    }
+
+    LabeledField {
+        label: "Name (optional)";
+        TextField {
+            text <=> Overlays.qc-name;
+            label: "Name";
+            placeholder: "Optional — defaults to port";
+            accepted => {
+                Overlays.quick-connect();
+            }
+        }
     }
 
     LabeledField {
@@ -646,26 +693,14 @@ component OrganizationFields inherits VerticalLayout {
     in property <bool> show-environment;
     spacing: 12px;
 
-    HorizontalLayout {
-        spacing: 8px;
-        HalfField {
-            label: "Name";
-            TextField {
-                text <=> Overlays.qc-name;
-                label: "Name";
-                placeholder: "e.g. prod-db-1";
-            }
-        }
-
-        HalfField {
+    LabeledField {
+        label: "Folder";
+        TextField {
+            text <=> Overlays.qc-folder;
             label: "Folder";
-            TextField {
-                text <=> Overlays.qc-folder;
-                label: "Folder";
-                placeholder: "e.g. Production";
-                icon: Icons.folder;
-                has-icon: true;
-            }
+            placeholder: "e.g. Production";
+            icon: Icons.folder;
+            has-icon: true;
         }
     }
 
@@ -694,7 +729,7 @@ export component QuickConnectModal inherits Card {
     property <bool> show-org: Overlays.qc-protocol != 2 && (Overlays.qc-save || root.editing);
     property <bool> has-advanced: Overlays.qc-protocol == 0 || root.show-org;
     property <string> proxy-summary: Overlays.qc-proxy-mode == 1 ? "Jump Host" : Overlays.qc-proxy-mode == 2 ? "HTTP" : Overlays.qc-proxy-mode == 3 ? "SOCKS5" : "";
-    property <string> advanced-summary: Overlays.qc-protocol == 0 ? (root.proxy-summary != "" && Overlays.qc-folder != "" ? root.proxy-summary + " · " + Overlays.qc-folder : root.proxy-summary != "" ? root.proxy-summary : Overlays.qc-folder != "" ? Overlays.qc-folder : root.show-org ? "Proxy, name, folder" : "Proxy or jump host") : (Overlays.qc-folder != "" ? Overlays.qc-folder : "Name, folder");
+    property <string> advanced-summary: Overlays.qc-protocol == 0 ? (root.proxy-summary != "" && Overlays.qc-folder != "" ? root.proxy-summary + " · " + Overlays.qc-folder : root.proxy-summary != "" ? root.proxy-summary : Overlays.qc-folder != "" ? Overlays.qc-folder : root.show-org ? "Proxy, folder, env" : "Proxy or jump host") : (Overlays.qc-folder != "" ? Overlays.qc-folder : "Folder");
     property <length> header-height: 52px;
     property <length> footer-height: 55px;
 
@@ -1008,13 +1043,13 @@ export component WorkspacePopover inherits Card {
     }
 }
 
-component TintSwatch inherits Rectangle {
-    in property <int> tint;
+component WsThemeSwatch inherits Rectangle {
+    in property <ThemeSwatch> swatch;
     in property <bool> active;
     callback clicked;
 
     accessible-role: button;
-    accessible-label: Theme.tint-name(root.tint) + " window tint";
+    accessible-label: root.swatch.name + " theme";
     accessible-checkable: true;
     accessible-checked: root.active;
     accessible-action-default => {
@@ -1023,26 +1058,42 @@ component TintSwatch inherits Rectangle {
 
     Rectangle {
         y: 0;
-        height: 40px;
+        height: 34px;
         border-radius: 6px;
         border-width: root.active ? 2px : 1px;
         border-color: root.active ? Theme.accent : touch.has-hover ? Theme.text-3 : Theme.border;
-        background: Theme.tint-canvas(root.tint);
-        clip: true;
-        Rectangle {
-            y: 0;
-            height: 12px;
-            background: Theme.tint-chrome(root.tint);
+        background: root.swatch.bg;
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 8px;
+            spacing: 4px;
+            cross-axis-alignment: center;
+            Text {
+                text: "Aa";
+                color: root.swatch.fg;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+
+            for dot in [root.swatch.c1, root.swatch.c2, root.swatch.c3, root.swatch.c4]: Rectangle {
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: dot;
+            }
         }
     }
 
     Label {
-        y: 48px;
+        y: 38px;
         height: 18px;
         width: parent.width;
-        text: Theme.tint-name(root.tint);
+        text: root.swatch.name;
         font-size: 12px;
         color: root.active ? Theme.text : Theme.text-2;
+        font-weight: root.active ? 600 : 400;
     }
 
     touch := TouchArea {
@@ -1085,27 +1136,65 @@ export component WorkspaceSettingsModal inherits Card {
             }
 
             FieldLabel {
-                text: "Window tint";
+                text: "Theme";
             }
 
-            HorizontalLayout {
-                spacing: 10px;
-                for tint in [0, 1, 2, 3, 4, 5]: TintSwatch {
-                    height: 66px;
-                    tint: tint;
-                    active: Overlays.ws-tint == tint;
+            Rectangle {
+                height: 32px;
+                border-radius: 6px;
+                border-width: Overlays.ws-theme-id == "" ? 2px : 1px;
+                border-color: Overlays.ws-theme-id == "" ? Theme.accent : follow-touch.has-hover ? Theme.text-3 : Theme.border;
+                background: follow-touch.has-hover ? Theme.control-hover : Theme.control;
+                accessible-role: button;
+                accessible-label: "Follow global theme";
+                accessible-checkable: true;
+                accessible-checked: Overlays.ws-theme-id == "";
+                accessible-action-default => {
+                    follow-touch.clicked();
+                }
+
+                follow-touch := TouchArea {
                     clicked => {
-                        Overlays.ws-tint = tint;
-                        Theme.window-tint = tint;
-                        Overlays.ws-set-tint(Overlays.ws-id, tint);
+                        Overlays.ws-theme-id = "";
+                        Overlays.ws-set-theme(Overlays.ws-id, "");
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    Label {
+                        text: "Follow global theme";
+                        font-weight: Overlays.ws-theme-id == "" ? 600 : 400;
+                    }
+
+                    Label {
+                        horizontal-stretch: 1;
+                        horizontal-alignment: right;
+                        text: "Set in Settings > Appearance";
+                        font-size: 12px;
+                        color: Theme.text-3;
                     }
                 }
             }
 
-            if !Theme.dark: Label {
-                text: "Tints apply in dark mode.";
-                color: Theme.text-2;
-                font-size: 12px;
+            theme-grid := Rectangle {
+                property <length> tile-width: (self.width - 30px) / 4;
+                height: Math.ceil(Overlays.ws-theme-swatches.length / 4) * 64px;
+                for sw[i] in Overlays.ws-theme-swatches: WsThemeSwatch {
+                    x: Math.mod(i, 4) * (theme-grid.tile-width + 10px);
+                    y: Math.floor(i / 4) * 64px + 4px;
+                    width: theme-grid.tile-width;
+                    height: 56px;
+                    swatch: sw;
+                    active: Overlays.ws-theme-id == sw.id;
+                    clicked => {
+                        Overlays.ws-theme-id = sw.id;
+                        Overlays.ws-set-theme(Overlays.ws-id, sw.id);
+                    }
+                }
             }
 
             Rectangle {

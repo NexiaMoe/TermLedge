@@ -71,17 +71,29 @@ component WorkspaceArea inherits Rectangle {
         Workspace.workspace-resized(self.width, self.height);
     }
 
-    for pane in Workspace.panes: PaneHost {
-        pane: pane;
-        area-width: root.width;
-        area-height: root.height;
+    if !Workspace.active-tab-is-sftp: Rectangle {
+        for pane in Workspace.panes: PaneHost {
+            pane: pane;
+            area-width: root.width;
+            area-height: root.height;
+        }
+
+        for divider in Workspace.dividers: Divider {
+            item: divider;
+        }
     }
 
-    for divider in Workspace.dividers: Divider {
-        item: divider;
+    // A File Transfer tab fills the area the panes would take.
+    if Workspace.active-tab-is-sftp: Rectangle {
+        background: Theme.canvas-solid;
+        border-radius: Theme.islands ? 10px : 0px;
+        border-width: Theme.islands ? 1px : 0px;
+        border-color: Theme.hairline;
+        clip: true;
+        FileTransferPanel { }
     }
 
-    if Workspace.panes.length == 0: Rectangle {
+    if Workspace.panes.length == 0 && !Workspace.active-tab-is-sftp: Rectangle {
         background: Theme.islands ? transparent : Theme.canvas;
         VerticalLayout {
             alignment: center;

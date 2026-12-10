@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use termledge::app::AppController;
 use termledge_core::model::{
-    AppSettings, EnvTag, Host, Protocol, ProxyConfig, TunnelConfig, TunnelKind,
+    AppSettings, EnvTag, Host, Protocol, ProxyConfig, TunnelConfig, TunnelKind, WindowTint,
+    WorkspaceProfile,
 };
 use termledge_core::store::Store;
 use termledge_core::transport::SessionEvent;
@@ -50,16 +51,32 @@ fn make_ssh_host(workspace_id: &str, name: &str, hostname: &str, username: &str)
 fn e2e_tunnel_crud_and_workspace_scoping() {
     let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
     let workspaces = store.lock().unwrap().list_workspaces().unwrap();
-    assert!(workspaces.len() >= 2);
-    let ws_work = workspaces[0].id.clone();
-    let ws_personal = workspaces[1].id.clone();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0].id, "ws-personal");
+    let ws_personal = workspaces[0].id.clone();
 
-    let host_work = make_ssh_host(&ws_work, "prod-app", "10.0.1.10", "deploy");
-    let host_personal = make_ssh_host(&ws_personal, "homelab", "192.168.10.250", "nexia");
+    let ws_work = "ws-work".to_string();
+    store
+        .lock()
+        .unwrap()
+        .upsert_workspace(&WorkspaceProfile {
+            id: ws_work.clone(),
+            name: "Work".into(),
+            badge_color: "#D4845A".into(),
+            window_tint: WindowTint::Midnight,
+            theme_override: None,
+            bg_image_override: None,
+            sync_target: None,
+            sort_order: 1,
+        })
+        .unwrap();
+
+    let host_primary = make_ssh_host(&ws_personal, "prod-app", "10.0.1.10", "deploy");
+    let host_secondary = make_ssh_host(&ws_work, "homelab", "192.168.10.250", "nexia");
 
     let t_local = TunnelConfig {
         id: "tun-local-1".into(),
-        host_id: host_work.id.clone(),
+        host_id: host_primary.id.clone(),
         kind: TunnelKind::Local,
         bind_addr: "127.0.0.1".into(),
         bind_port: 15432,
@@ -69,7 +86,7 @@ fn e2e_tunnel_crud_and_workspace_scoping() {
     };
     let t_remote = TunnelConfig {
         id: "tun-remote-1".into(),
-        host_id: host_work.id.clone(),
+        host_id: host_primary.id.clone(),
         kind: TunnelKind::Remote,
         bind_addr: "127.0.0.1".into(),
         bind_port: 9000,
@@ -79,7 +96,7 @@ fn e2e_tunnel_crud_and_workspace_scoping() {
     };
     let t_dynamic = TunnelConfig {
         id: "tun-dyn-1".into(),
-        host_id: host_personal.id.clone(),
+        host_id: host_secondary.id.clone(),
         kind: TunnelKind::Dynamic,
         bind_addr: "127.0.0.1".into(),
         bind_port: 1080,
@@ -90,23 +107,23 @@ fn e2e_tunnel_crud_and_workspace_scoping() {
 
     {
         let s = store.lock().unwrap();
-        s.upsert_host(&host_work).unwrap();
-        s.upsert_host(&host_personal).unwrap();
+        s.upsert_host(&host_primary).unwrap();
+        s.upsert_host(&host_secondary).unwrap();
         s.upsert_tunnel(&t_local).unwrap();
         s.upsert_tunnel(&t_remote).unwrap();
         s.upsert_tunnel(&t_dynamic).unwrap();
 
-        let work_tunnels = s.list_tunnels_for_workspace(&ws_work).unwrap();
-        assert_eq!(work_tunnels.len(), 2);
-        assert!(work_tunnels.iter().all(|t| t.host_id == host_work.id));
+        let primary_tunnels = s.list_tunnels_for_workspace(&ws_personal).unwrap();
+        assert_eq!(primary_tunnels.len(), 2);
+        assert!(primary_tunnels.iter().all(|t| t.host_id == host_primary.id));
 
-        let personal_tunnels = s.list_tunnels_for_workspace(&ws_personal).unwrap();
-        assert_eq!(personal_tunnels.len(), 1);
-        assert_eq!(personal_tunnels[0].id, "tun-dyn-1");
-        assert_eq!(personal_tunnels[0].kind, TunnelKind::Dynamic);
+        let secondary_tunnels = s.list_tunnels_for_workspace(&ws_work).unwrap();
+        assert_eq!(secondary_tunnels.len(), 1);
+        assert_eq!(secondary_tunnels[0].id, "tun-dyn-1");
+        assert_eq!(secondary_tunnels[0].kind, TunnelKind::Dynamic);
     }
 
-    // Verify AppController loads active workspace tunnels and switches cleanly.
+    // Verify AppController loads active workspace (Personal) tunnels and switches cleanly.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -150,23 +167,23 @@ fn e2e_tunnel_crud_and_workspace_scoping() {
         store
             .lock()
             .unwrap()
-            .list_tunnels_for_workspace(&ws_work)
+            .list_tunnels_for_workspace(&ws_personal)
             .unwrap()
             .len(),
         1
     );
 
-    // Switching workspace loads personal workspace tunnels.
-    ctrl.select_workspace(&ws_personal);
+    // Switching workspace loads secondary workspace tunnels.
+    ctrl.select_workspace(&ws_work);
     assert_eq!(ctrl.tunnels.len(), 1);
     assert_eq!(ctrl.tunnels[0].id, "tun-dyn-1");
 
-    // Cascade delete: deleting host_work removes remaining tunnel `tun-remote-1`.
+    // Cascade delete: deleting host_primary removes remaining tunnel `tun-remote-1`.
     {
         let s = store.lock().unwrap();
-        s.delete_host(&host_work.id).unwrap();
-        assert!(s.list_tunnels_for_workspace(&ws_work).unwrap().is_empty());
-        assert_eq!(s.list_tunnels_for_workspace(&ws_personal).unwrap().len(), 1);
+        s.delete_host(&host_primary.id).unwrap();
+        assert!(s.list_tunnels_for_workspace(&ws_personal).unwrap().is_empty());
+        assert_eq!(s.list_tunnels_for_workspace(&ws_work).unwrap().len(), 1);
     }
 }
 

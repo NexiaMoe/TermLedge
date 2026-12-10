@@ -270,12 +270,13 @@ pub struct AppSettings {
     pub default_bind_addr: String,
     pub vault_auto_lock_mins: u16,
     pub vault_use_keychain: bool,
+    pub sftp_open_in_tab: bool,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            active_workspace_id: "ws-work".to_string(),
+            active_workspace_id: "ws-personal".to_string(),
             theme_mode: ThemeMode::Dark,
             dark_theme_id: "dark-copper".to_string(),
             light_theme_id: "light-copper".to_string(),
@@ -305,6 +306,7 @@ impl Default for AppSettings {
             default_bind_addr: "127.0.0.1".to_string(),
             vault_auto_lock_mins: 15,
             vault_use_keychain: false,
+            sftp_open_in_tab: false,
         }
     }
 }

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use termledge::app::AppController;
 use termledge::renderer::{PaneSurface, TerminalRasterizer};
-use termledge_core::model::{AppSettings, CursorStyle, EnvTag, Snippet};
+use termledge_core::model::{AppSettings, CursorStyle, EnvTag, Snippet, WindowTint, WorkspaceProfile};
 use termledge_core::snippets::{SnippetVariable, extract_variables, render_snippet};
 use termledge_core::store::Store;
 use termledge_core::terminal::{CellPoint, TerminalEngine, TextSelection};
@@ -168,9 +168,25 @@ fn e2e_vault_lifecycle_encryption_and_keygen() {
 fn e2e_snippets_crud_and_variable_substitution() {
     let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
     let workspaces = store.lock().unwrap().list_workspaces().unwrap();
-    assert!(workspaces.len() >= 2);
-    let ws_work = workspaces[0].id.clone();
-    let ws_personal = workspaces[1].id.clone();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0].id, "ws-personal");
+    let ws_personal = workspaces[0].id.clone();
+
+    let ws_work = "ws-work".to_string();
+    store
+        .lock()
+        .unwrap()
+        .upsert_workspace(&WorkspaceProfile {
+            id: ws_work.clone(),
+            name: "Work".into(),
+            badge_color: "#D4845A".into(),
+            window_tint: WindowTint::Midnight,
+            theme_override: None,
+            bg_image_override: None,
+            sync_target: None,
+            sort_order: 1,
+        })
+        .unwrap();
 
     let shared_snip = Snippet {
         id: "snip-shared".into(),
@@ -204,21 +220,21 @@ fn e2e_snippets_crud_and_variable_substitution() {
         .unwrap();
     let mut ctrl = AppController::new(store.clone(), runtime);
 
-    // Active workspace is Work -> sees shared + work, NOT personal.
-    assert!(ctrl.snippets.iter().any(|s| s.id == "snip-shared"));
-    assert!(ctrl.snippets.iter().any(|s| s.id == "snip-work"));
-    assert!(!ctrl.snippets.iter().any(|s| s.id == "snip-personal"));
-
-    // Switch to Personal -> sees shared + personal, NOT work.
-    ctrl.select_workspace(&ws_personal);
+    // Active workspace is Personal -> sees shared + personal, NOT work.
     assert!(ctrl.snippets.iter().any(|s| s.id == "snip-shared"));
     assert!(ctrl.snippets.iter().any(|s| s.id == "snip-personal"));
     assert!(!ctrl.snippets.iter().any(|s| s.id == "snip-work"));
 
-    // Delete personal snippet and verify persistence.
-    ctrl.delete_snippet("snip-personal");
+    // Switch to Work -> sees shared + work, NOT personal.
+    ctrl.select_workspace(&ws_work);
+    assert!(ctrl.snippets.iter().any(|s| s.id == "snip-shared"));
+    assert!(ctrl.snippets.iter().any(|s| s.id == "snip-work"));
     assert!(!ctrl.snippets.iter().any(|s| s.id == "snip-personal"));
-    assert_eq!(store.lock().unwrap().list_snippets(&ws_personal).unwrap().len(), 1);
+
+    // Delete work snippet and verify persistence.
+    ctrl.delete_snippet("snip-work");
+    assert!(!ctrl.snippets.iter().any(|s| s.id == "snip-work"));
+    assert_eq!(store.lock().unwrap().list_snippets(&ws_work).unwrap().len(), 1);
 
     // Variable extraction & rendering with overrides + defaults.
     let vars = extract_variables(&shared_snip.body);

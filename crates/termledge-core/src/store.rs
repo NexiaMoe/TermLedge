@@ -125,9 +125,9 @@ impl Store {
         }
 
         self.upsert_workspace(&WorkspaceProfile {
-            id: "ws-work".to_string(),
-            name: "Work".to_string(),
-            badge_color: "#D4845A".to_string(),
+            id: "ws-personal".to_string(),
+            name: "Personal".to_string(),
+            badge_color: "#5B9BF8".to_string(),
             window_tint: WindowTint::Slate,
             theme_override: None,
             bg_image_override: None,
@@ -135,41 +135,7 @@ impl Store {
             sort_order: 0,
         })?;
 
-        self.upsert_workspace(&WorkspaceProfile {
-            id: "ws-personal".to_string(),
-            name: "Personal".to_string(),
-            badge_color: "#5E9EFF".to_string(),
-            window_tint: WindowTint::Midnight,
-            theme_override: None,
-            bg_image_override: None,
-            sync_target: None,
-            sort_order: 1,
-        })?;
-
         let now = Utc::now().timestamp();
-        self.upsert_host(&Host {
-            id: "host-local-work".to_string(),
-            workspace_id: "ws-work".to_string(),
-            folder: None,
-            name: "local-shell".to_string(),
-            protocol: Protocol::Local,
-            hostname: "localhost".to_string(),
-            port: 0,
-            username: std::env::var("USER").unwrap_or_default(),
-            identity_file: None,
-            proxy: ProxyConfig::None,
-            keepalive_secs: 0,
-            serial: None,
-            env_tag: EnvTag::None,
-            os_id: None,
-            os_pretty_name: None,
-            icon_override: None,
-            last_remote_dir: None,
-            last_local_dir: None,
-            created_at: now,
-            updated_at: now,
-        })?;
-
         self.upsert_host(&Host {
             id: "host-local-personal".to_string(),
             workspace_id: "ws-personal".to_string(),
@@ -638,18 +604,18 @@ mod tests {
     fn seeds_workspaces_and_persists_hosts_and_known_hosts() {
         let store = Store::open_in_memory().unwrap();
         let workspaces = store.list_workspaces().unwrap();
-        assert_eq!(workspaces.len(), 2);
-        assert_eq!(workspaces[0].name, "Work");
-        assert_eq!(workspaces[1].name, "Personal");
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0].id, "ws-personal");
+        assert_eq!(workspaces[0].name, "Personal");
 
-        let work_hosts = store.list_hosts("ws-work").unwrap();
-        assert_eq!(work_hosts.len(), 1);
-        assert_eq!(work_hosts[0].protocol, Protocol::Local);
+        let personal_hosts = store.list_hosts("ws-personal").unwrap();
+        assert_eq!(personal_hosts.len(), 1);
+        assert_eq!(personal_hosts[0].protocol, Protocol::Local);
 
         store
-            .update_host_os(&work_hosts[0].id, "ubuntu", Some("Ubuntu 24.04 LTS"))
+            .update_host_os(&personal_hosts[0].id, "ubuntu", Some("Ubuntu 24.04 LTS"))
             .unwrap();
-        let updated = store.list_hosts("ws-work").unwrap();
+        let updated = store.list_hosts("ws-personal").unwrap();
         assert_eq!(updated[0].os_id.as_deref(), Some("ubuntu"));
 
         let kh = KnownHostEntry {

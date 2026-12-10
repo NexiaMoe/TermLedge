@@ -5,6 +5,20 @@ export global Theme {
     in-out property <bool> islands: false;
     in-out property <float> window-opacity: 1.0;
 
+    // Set by the host to drive every surface, text and accent color from the selected theme.
+    // While false, the built-in palette below is used. `dark` still picks the overlay colors
+    // (hairlines, hover, scrim), so the host sets it to match the palette.
+    in-out property <bool> use-custom-palette: false;
+    in-out property <color> palette-chrome: #2B2D31;
+    in-out property <color> palette-canvas: #222428;
+    in-out property <color> palette-raised: #2E3136;
+    in-out property <color> palette-backdrop: #17191C;
+    in-out property <color> palette-text: #E6E7EA;
+    in-out property <color> palette-text-2: #A9ADB5;
+    in-out property <color> palette-text-3: #71767F;
+    in-out property <color> palette-accent: #D4845A;
+    in-out property <color> palette-accent-text: #1B1210;
+
     pure public function tint-name(t: int) -> string {
         return t == 1 ? "Midnight" : t == 2 ? "Forest" : t == 3 ? "Charcoal" : t == 4 ? "Espresso" : t == 5 ? "Plum" : "Slate";
     }
@@ -22,19 +36,19 @@ export global Theme {
     }
 
     // Opaque surfaces. Modals, popovers and sheets always use these.
-    out property <color> chrome-solid: dark ? tint-chrome(window-tint) : #ECEDEF;
-    out property <color> canvas-solid: dark ? tint-canvas(window-tint) : #F7F7F8;
-    out property <color> raised: dark ? tint-raised(window-tint) : #FFFFFF;
-    out property <color> backdrop-solid: dark ? tint-backdrop(window-tint) : #E2E4E8;
+    out property <color> chrome-solid: use-custom-palette ? palette-chrome : dark ? tint-chrome(window-tint) : #ECEDEF;
+    out property <color> canvas-solid: use-custom-palette ? palette-canvas : dark ? tint-canvas(window-tint) : #F7F7F8;
+    out property <color> raised: use-custom-palette ? palette-raised : dark ? tint-raised(window-tint) : #FFFFFF;
+    out property <color> backdrop-solid: use-custom-palette ? palette-backdrop : dark ? tint-backdrop(window-tint) : #E2E4E8;
 
     // Shell surfaces follow the window opacity setting.
     out property <color> chrome: chrome-solid.with-alpha(window-opacity);
     out property <color> canvas: canvas-solid.with-alpha(window-opacity);
     out property <color> backdrop: backdrop-solid.with-alpha(window-opacity);
 
-    out property <color> text: dark ? #E6E7EA : #1F2328;
-    out property <color> text-2: dark ? #A9ADB5 : #59606B;
-    out property <color> text-3: dark ? #71767F : #8A919C;
+    out property <color> text: use-custom-palette ? palette-text : dark ? #E6E7EA : #1F2328;
+    out property <color> text-2: use-custom-palette ? palette-text-2 : dark ? #A9ADB5 : #59606B;
+    out property <color> text-3: use-custom-palette ? palette-text-3 : dark ? #71767F : #8A919C;
 
     out property <color> hairline: dark ? #FFFFFF14 : #0000001A;
     out property <color> border: dark ? #FFFFFF24 : #00000026;
@@ -47,8 +61,8 @@ export global Theme {
     out property <color> switch-off: dark ? #4A4E56 : #C4C8CF;
     out property <color> knob: #FFFFFF;
 
-    out property <color> accent: dark ? #D4845A : #A95B34;
-    out property <color> accent-text: dark ? #1B1210 : #FFFFFF;
+    out property <color> accent: use-custom-palette ? palette-accent : dark ? #D4845A : #A95B34;
+    out property <color> accent-text: use-custom-palette ? palette-accent-text : dark ? #1B1210 : #FFFFFF;
     out property <color> accent-soft: accent.with-alpha(0.22);
     out property <color> danger: dark ? #E5484D : #CE2C31;
     out property <color> danger-soft: danger.with-alpha(0.16);

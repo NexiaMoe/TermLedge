@@ -1,9 +1,16 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use termledge::app::AppController;
-use termledge_core::model::{EnvTag, Host, Protocol, ProxyConfig, Snippet, TunnelConfig, TunnelKind};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use termledge::app::{AppController, PaneConnState, RuntimeMessage, normalize_identity_path};
+use termledge_core::model::{
+    EnvTag, Host, Protocol, ProxyConfig, Snippet, TunnelConfig, TunnelKind, WindowTint,
+    WorkspaceProfile,
+};
 use termledge_core::store::Store;
+use termledge_core::theme::builtin_themes;
+use termledge_ssh::client::SshConnectConfig;
 use termledge_sync::{SyncKeyMaterial, SyncTargetConfig, sync_workspace};
 use termledge_vault::Vault;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -358,14 +365,20 @@ fn e2e_per_workspace_sync_target_isolation() {
     {
         let s = store.lock().unwrap();
         let mut workspaces = s.list_workspaces().unwrap();
-        assert!(workspaces.len() >= 2);
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0].id, "ws-personal");
 
-        let work = workspaces
-            .iter_mut()
-            .find(|w| w.id == "ws-work")
-            .expect("ws-work exists");
-        work.sync_target = s3_cfg.to_json_opt();
-        let work_clone = work.clone();
+        let work_ws = WorkspaceProfile {
+            id: "ws-work".into(),
+            name: "Work".into(),
+            badge_color: "#D4845A".into(),
+            window_tint: WindowTint::Midnight,
+            theme_override: None,
+            bg_image_override: None,
+            sync_target: s3_cfg.to_json_opt(),
+            sort_order: 1,
+        };
+        s.upsert_workspace(&work_ws).unwrap();
 
         let personal = workspaces
             .iter_mut()
@@ -373,8 +386,6 @@ fn e2e_per_workspace_sync_target_isolation() {
             .expect("ws-personal exists");
         personal.sync_target = webdav_cfg.to_json_opt();
         let personal_clone = personal.clone();
-
-        s.upsert_workspace(&work_clone).unwrap();
         s.upsert_workspace(&personal_clone).unwrap();
     }
 
@@ -384,20 +395,20 @@ fn e2e_per_workspace_sync_target_isolation() {
         .unwrap();
     let mut ctrl = AppController::new(store.clone(), rt);
 
-    // Active workspace is Work -> sees S3 config.
-    let loaded_work = SyncTargetConfig::from_json_opt(
-        ctrl.active_workspace()
-            .and_then(|w| w.sync_target.as_deref()),
-    );
-    assert_eq!(loaded_work, s3_cfg);
-
-    // Switch to Personal -> sees WebDAV config (completely isolated from Work).
-    ctrl.select_workspace("ws-personal");
+    // Active workspace is Personal -> sees WebDAV config.
     let loaded_personal = SyncTargetConfig::from_json_opt(
         ctrl.active_workspace()
             .and_then(|w| w.sync_target.as_deref()),
     );
     assert_eq!(loaded_personal, webdav_cfg);
+
+    // Switch to Work -> sees S3 config (completely isolated from Personal).
+    ctrl.select_workspace("ws-work");
+    let loaded_work = SyncTargetConfig::from_json_opt(
+        ctrl.active_workspace()
+            .and_then(|w| w.sync_target.as_deref()),
+    );
+    assert_eq!(loaded_work, s3_cfg);
 
     // Disable sync on Personal (`Off` -> NULL in SQLite) and verify Work remains S3!
     {
@@ -547,6 +558,9 @@ fn e2e_all_four_phases_slint_callback_and_a11y_audit() {
         "SyncState.google_sign_in",
         "SyncState.google_sign_out",
         "Shell.start_window_drag",
+        "Overlays.ws_set_theme",
+        "Settings.set_sftp_open_in_tab",
+        "FileTransfer.toggle_display_mode",
     ] {
         assert!(
             discovered_set.contains(required),
@@ -580,4 +594,133 @@ fn e2e_all_four_phases_slint_callback_and_a11y_audit() {
         missing_a11y.is_empty(),
         "Interactive UI .slint files missing accessible-role/accessible-label: {missing_a11y:?}"
     );
+}
+
+/// Regression 1: Workspace `theme_override` takes precedence in `active_terminal_theme()`,
+/// falls back cleanly when cleared, and all 12 built-in themes provide full UI palette colors.
+#[test]
+fn regression_workspace_theme_override_and_full_ui_palettes() {
+    let themes = builtin_themes();
+    assert_eq!(themes.len(), 12, "expected 12 built-in themes");
+    for t in &themes {
+        assert_ne!(t.bg, t.fg, "theme '{}' bg and fg must differ", t.id);
+        assert_ne!(
+            t.accent, t.accent_text,
+            "theme '{}' accent and accent_text must differ",
+            t.id
+        );
+        assert_ne!(
+            t.chrome, t.fg,
+            "theme '{}' chrome and text must differ",
+            t.id
+        );
+        assert_ne!(
+            t.raised, t.text_3,
+            "theme '{}' raised and text_3 must differ",
+            t.id
+        );
+        assert_ne!(
+            t.backdrop, t.text_2,
+            "theme '{}' backdrop and text_2 must differ",
+            t.id
+        );
+    }
+
+    let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut ctrl = AppController::new(store, rt);
+
+    // Default active workspace is Personal with no override -> follows settings.dark_theme_id.
+    assert_eq!(ctrl.settings.active_workspace_id, "ws-personal");
+    assert_eq!(ctrl.active_terminal_theme().id, ctrl.settings.dark_theme_id);
+
+    // Setting workspace theme_override switches active_terminal_theme() immediately.
+    ctrl.workspaces[0].theme_override = Some("nord".into());
+    assert_eq!(ctrl.active_terminal_theme().id, "nord");
+
+    // Clearing workspace theme_override falls back to global theme.
+    ctrl.workspaces[0].theme_override = None;
+    assert_eq!(ctrl.active_terminal_theme().id, ctrl.settings.dark_theme_id);
+}
+
+/// Regression 2: `normalize_identity_path` strips `.pub` when matching private key exists on disk.
+#[test]
+fn regression_normalize_identity_path_strips_pub_when_private_key_exists() {
+    let tmp = TempDir::new().expect("tempdir");
+    let priv_key = tmp.path().join("id_ed25519");
+    let pub_key = tmp.path().join("id_ed25519.pub");
+    std::fs::write(&priv_key, b"PRIVATE KEY").unwrap();
+    std::fs::write(&pub_key, b"ssh-ed25519 AAAA...").unwrap();
+
+    assert_eq!(
+        normalize_identity_path(&format!("  {}  ", pub_key.display())),
+        priv_key.to_string_lossy()
+    );
+    assert_eq!(
+        normalize_identity_path(&priv_key.to_string_lossy()),
+        priv_key.to_string_lossy()
+    );
+
+    // When no corresponding private key exists on disk, keep the trimmed path as-is.
+    let orphan_pub = tmp.path().join("orphan_key.pub");
+    std::fs::write(&orphan_pub, b"ssh-ed25519 BBBB...").unwrap();
+    assert_eq!(
+        normalize_identity_path(&orphan_pub.to_string_lossy()),
+        orphan_pub.to_string_lossy()
+    );
+}
+
+/// Regression 3: Closing a reconnecting SSH tab removes it cleanly without panics or dangling state,
+/// and late async errors for the closed pane are safely discarded.
+#[test]
+fn regression_close_reconnecting_ssh_tab_cleans_up_state() {
+    let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut ctrl = AppController::new(store, rt);
+
+    let cfg = SshConnectConfig {
+        host_label: "unreachable-host".into(),
+        hostname: "127.0.0.1".into(),
+        port: 1,
+        username: "test".into(),
+        password: None,
+        identity_file: None,
+        key_passphrase: None,
+        proxy: ProxyConfig::None,
+        keepalive_secs: 30,
+        cols: 80,
+        rows: 24,
+    };
+    let pane_id = ctrl.open_ssh_pane(None, cfg, "server".into(), EnvTag::None, None);
+    let tab_id = ctrl.active_tab_id().expect("ssh tab created");
+
+    // Simulate pane entering Reconnecting state after an SSH error.
+    {
+        let pane = ctrl.panes.get_mut(&pane_id).expect("pane exists");
+        pane.conn_state = PaneConnState::Reconnecting;
+        pane.reconnect_attempt = 1;
+        pane.reconnect_at = Some(Instant::now() + Duration::from_secs(10));
+        pane.last_error = Some("connection refused".into());
+    }
+
+    // Close the reconnecting tab immediately.
+    ctrl.close_tab(tab_id);
+    assert!(ctrl.tabs.is_empty(), "tab must be removed");
+    assert!(!ctrl.panes.contains_key(&pane_id), "pane must be removed");
+    assert!(ctrl.active_tab_id().is_none(), "active tab must be cleared");
+
+    // Simulate late SshConnectFailed arriving after close — must be cleanly ignored.
+    let _ = ctrl.msg_tx.send(RuntimeMessage::SshConnectFailed {
+        pane_id,
+        error: "late failure".into(),
+    });
+    ctrl.drain_runtime_messages();
+    assert!(ctrl.tabs.is_empty());
+    assert!(ctrl.panes.is_empty());
 }

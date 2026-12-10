@@ -53,6 +53,8 @@ export global Settings {
     // Folder the local pane opens in. Empty: the home folder.
     in-out property <string> default-local-dir;
     in-out property <int> transfer-concurrency: 2;
+    // false: File Transfer opens as a modal or sidebar panel. true: it opens as a tab in the main window.
+    in-out property <bool> sftp-open-in-tab: false;
 
     // Tunnels
     in-out property <string> default-bind-addr: "127.0.0.1";
@@ -87,6 +89,7 @@ export global Settings {
     callback import-ssh-config();
     callback set-default-local-dir(string);
     callback set-transfer-concurrency(int);
+    callback set-sftp-open-in-tab(bool);
     callback set-default-bind-addr(string);
     callback set-vault-auto-lock-mins(int);
     callback set-vault-use-keychain(bool);
@@ -540,6 +543,23 @@ component HostsPage inherits VerticalLayout {
 }
 
 component FileTransferSettingsPage inherits VerticalLayout {
+    SettingRow {
+        label: "Open in";
+        SegmentedControl {
+            options: ["Modal", "Tab"];
+            current: Settings.sftp-open-in-tab ? 1 : 0;
+            selected(index) => {
+                Settings.sftp-open-in-tab = index == 1;
+                Settings.set-sftp-open-in-tab(index == 1);
+            }
+        }
+
+        Label {
+            text: Settings.sftp-open-in-tab ? "File Transfer opens as a tab in the main window" : "File Transfer opens over the terminal";
+            color: Theme.text-2;
+        }
+    }
+
     SettingRow {
         label: "Local folder";
         TextField {

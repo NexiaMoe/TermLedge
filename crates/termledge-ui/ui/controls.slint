@@ -17,11 +17,16 @@ export component Icon inherits Image {
     accessible-role: none;
 }
 
+// Occupies a fixed box of at least 16px x 16px and never stretches, so showing, hiding or
+// animating it cannot move its siblings. Only the glyph inside rotates.
 export component Spinner inherits Rectangle {
+    // Glyph size. The box around it stays 16px unless the glyph is larger.
     in property <length> size: 14px;
     in property <brush> colorize: Theme.text-2;
-    width: self.size;
-    height: self.size;
+    width: max(16px, self.size);
+    height: max(16px, self.size);
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
     Image {
         width: root.size;
         height: root.size;

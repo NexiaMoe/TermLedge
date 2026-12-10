@@ -274,7 +274,7 @@ fn solve_node(
                 let avail = (w - gap).max(0.0);
                 let w1 = snap(avail * *ratio, scale);
                 let w2 = (avail - w1).max(0.0);
-                let div_x = snap(x + w1, scale);
+                let div_x = snap(x + w1 + gap * 0.5, scale);
                 dividers.push(DividerRect {
                     divider_id: *divider_id,
                     vertical: true,
@@ -290,7 +290,7 @@ fn solve_node(
                 let avail = (h - gap).max(0.0);
                 let h1 = snap(avail * *ratio, scale);
                 let h2 = (avail - h1).max(0.0);
-                let div_y = snap(y + h1, scale);
+                let div_y = snap(y + h1 + gap * 0.5, scale);
                 dividers.push(DividerRect {
                     divider_id: *divider_id,
                     vertical: false,
@@ -326,10 +326,14 @@ mod tests {
         assert_eq!(panes[1].height, 300.0);
         assert_eq!(panes[2].y, 301.0);
 
-        let (island_panes, _) = tree.solve(1008.0, 608.0, 2.0, LayoutMode::Islands);
+        let (island_panes, island_divs) = tree.solve(1008.0, 608.0, 2.0, LayoutMode::Islands);
         assert_eq!(island_panes[0].width, 500.0);
         assert_eq!(island_panes[1].x, 508.0);
         assert_eq!(island_panes[2].y, 308.0);
+        let expected_div_x = (island_panes[0].x + island_panes[0].width + island_panes[1].x) * 0.5;
+        assert!((island_divs[0].x - expected_div_x).abs() <= 0.5);
+        let expected_div_y = (island_panes[1].y + island_panes[1].height + island_panes[2].y) * 0.5;
+        assert!((island_divs[1].y - expected_div_y).abs() <= 0.5);
 
         assert_eq!(tree.close_pane(2), Some(1));
         assert_eq!(tree.pane_count(), 2);

@@ -1,4 +1,4 @@
-use slint::{ComponentHandle, ModelRc, Timer, TimerMode};
+use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -83,7 +83,11 @@ fn main() -> anyhow::Result<()> {
             let _ = c.vault.unlock_with_raw_key(*key);
         }
         app.global::<Workspace>()
+            .set_tabs(ModelRc::from(c.tab_model.clone()));
+        app.global::<Workspace>()
             .set_panes(ModelRc::from(c.pane_model.clone()));
+        app.global::<SidebarState>()
+            .set_rows(ModelRc::from(c.sidebar_model.clone()));
         app.global::<Workspace>()
             .set_ime_preedit(String::new().into());
         let wake_weak = app.as_weak();
@@ -176,10 +180,17 @@ fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                     if !overlay_open {
                         let mut st = c.borrow_mut();
                         if let Some(tid) = st.active_tab_id()
-                            && let Some(pid) =
-                                st.tabs.iter().find(|t| t.id == tid).map(|t| t.focused_pane)
+                            && let Some((is_sftp, pid)) = st
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == tid)
+                                .map(|t| (t.is_sftp, t.focused_pane))
                         {
-                            st.close_pane(pid);
+                            if is_sftp {
+                                st.close_tab(tid);
+                            } else {
+                                st.close_pane(pid);
+                            }
                             st.sync_ui(&a);
                         }
                         return true;
@@ -273,6 +284,7 @@ fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
         if let Some(a) = w.upgrade() {
             let mut st = c.borrow_mut();
             st.select_workspace(ws_id.as_str());
+            st.sync_settings_ui(&a);
             st.sync_ui(&a);
         }
     });
@@ -310,9 +322,13 @@ fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
             let st = c.borrow();
             if let Some(ws) = st.active_workspace() {
                 let ov = a.global::<Overlays>();
+                let ws_theme_id = ws.theme_override.clone().unwrap_or_default();
+                let swatches = st.theme_swatches_for_mode(st.effective_is_dark(), &ws_theme_id);
                 ov.set_ws_id(ws.id.clone().into());
                 ov.set_ws_name(ws.name.clone().into());
                 ov.set_ws_tint(tint_to_int(ws.window_tint));
+                ov.set_ws_theme_id(ws_theme_id.into());
+                ov.set_ws_theme_swatches(ModelRc::new(VecModel::from(swatches)));
                 ov.set_ws_badge(parse_hex_color(&ws.badge_color));
                 ov.set_ws_can_delete(st.workspaces.len() > 1);
             }
@@ -553,6 +569,7 @@ fn wire_workspace(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
         let mut st = c.borrow_mut();
         let cfg = st.panes.get_mut(&(pane_id as u64)).and_then(|p| {
             p.reconnect_at = None;
+            p.last_reconnect_secs = None;
             p.conn_state = app::PaneConnState::Connecting;
             p.ssh_config.clone()
         });
@@ -671,7 +688,7 @@ fn wire_sidebar(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                 && let Ok(pid) = pid_s.parse::<u64>()
             {
                 st.selected_sidebar_id = Some(id_s);
-                st.open_file_transfer_panel(&a, Some(pid));
+                st.open_file_transfer(&a, Some(pid));
                 st.sync_sidebar(&a);
                 return;
             }
@@ -693,7 +710,7 @@ fn wire_sidebar(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
             } else if let Some(pid_s) = id.as_str().strip_prefix("sftp-pane:")
                 && let Ok(pid) = pid_s.parse::<u64>()
             {
-                st.open_file_transfer_panel(&a, Some(pid));
+                st.open_file_transfer(&a, Some(pid));
             } else if id.as_str().starts_with("tunnel:") {
                 st.open_tunnels_panel(&a, false);
             } else if let Some(snippet_id) = id.as_str().strip_prefix("snippet:") {
@@ -724,7 +741,7 @@ fn wire_sidebar(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                     a.global::<Shell>().set_overlay(2);
                 }
                 1 => {
-                    c.borrow_mut().open_file_transfer_panel(&a, None);
+                    c.borrow_mut().open_file_transfer(&a, None);
                 }
                 2 => {
                     c.borrow_mut().open_tunnels_panel(&a, true);
@@ -762,10 +779,21 @@ fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                 1 => ThemeMode::Light,
                 _ => ThemeMode::Dark,
             };
-            st.save_settings();
-            for p in st.panes.values() {
-                p.engine.mark_dirty();
+            let is_dark = st.effective_is_dark();
+            let active_ws_id = st.settings.active_workspace_id.clone();
+            if let Some(ws) = st.workspaces.iter_mut().find(|w| w.id == active_ws_id)
+                && let Some(ref ov_id) = ws.theme_override
+                && !ov_id.is_empty()
+                && termledge_core::theme::theme_by_id(ov_id).is_dark != is_dark
+            {
+                ws.theme_override = None;
+                let clone = ws.clone();
+                if let Ok(store) = st.store.lock() {
+                    let _ = store.upsert_workspace(&clone);
+                }
             }
+            st.save_settings();
+            st.invalidate_all_panes();
             st.sync_settings_ui(&a);
             st.sync_ui(&a);
         }
@@ -806,17 +834,26 @@ fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     s.on_set_theme(move |theme_id| {
         if let Some(a) = w.upgrade() {
             let mut st = c.borrow_mut();
-            if st.effective_is_dark() {
+            let chosen = termledge_core::theme::theme_by_id(theme_id.as_str());
+            if chosen.is_dark {
                 st.settings.dark_theme_id = theme_id.to_string();
             } else {
                 st.settings.light_theme_id = theme_id.to_string();
             }
-            st.save_settings();
-            for p in st.panes.values() {
-                p.engine.mark_dirty();
+            let active_ws_id = st.settings.active_workspace_id.clone();
+            if let Some(ws) = st.workspaces.iter_mut().find(|w| w.id == active_ws_id)
+                && ws.theme_override.as_deref().is_some_and(|s| !s.is_empty())
+            {
+                ws.theme_override = Some(theme_id.to_string());
+                let clone = ws.clone();
+                if let Ok(store) = st.store.lock() {
+                    let _ = store.upsert_workspace(&clone);
+                }
             }
+            st.save_settings();
+            st.invalidate_all_panes();
             st.sync_settings_ui(&a);
-            st.ui_dirty = true;
+            st.sync_ui(&a);
         }
     });
 
@@ -1013,6 +1050,13 @@ fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     });
 
     let c = ctrl.clone();
+    s.on_set_sftp_open_in_tab(move |open_in_tab| {
+        let mut st = c.borrow_mut();
+        st.settings.sftp_open_in_tab = open_in_tab;
+        st.save_settings();
+    });
+
+    let c = ctrl.clone();
     s.on_set_default_bind_addr(move |addr| {
         let mut st = c.borrow_mut();
         st.settings.default_bind_addr = addr.to_string();
@@ -1096,7 +1140,7 @@ fn wire_overlays(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                         a.global::<Shell>().set_overlay(2);
                     }
                     "act:file-transfer" => {
-                        st.open_file_transfer_panel(&a, None);
+                        st.open_file_transfer(&a, None);
                     }
                     "act:tunnels" => {
                         st.open_tunnels_panel(&a, false);
@@ -1220,6 +1264,25 @@ fn wire_overlays(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
 
     let w = app.as_weak();
     let c = ctrl.clone();
+    ov.on_ws_set_theme(move |ws_id, theme_id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            let next = (!theme_id.trim().is_empty()).then(|| theme_id.trim().to_string());
+            if let Some(ws) = st.workspaces.iter_mut().find(|w| w.id == ws_id.as_str()) {
+                ws.theme_override = next;
+                let clone = ws.clone();
+                if let Ok(store) = st.store.lock() {
+                    let _ = store.upsert_workspace(&clone);
+                }
+            }
+            st.invalidate_all_panes();
+            st.sync_settings_ui(&a);
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
     ov.on_ws_set_badge(move |ws_id, color| {
         if let Some(a) = w.upgrade() {
             let mut st = c.borrow_mut();
@@ -1273,7 +1336,7 @@ fn wire_file_transfer(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
         if let Some(a) = w.upgrade() {
             let mut st = c.borrow_mut();
             st.ft_select_session(session_id.as_str());
-            st.sync_file_transfer_ui(&a);
+            st.sync_ui(&a);
         }
     });
 
@@ -1418,6 +1481,14 @@ fn wire_file_transfer(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
             let mut st = c.borrow_mut();
             st.ft_clear_completed_transfers();
             st.sync_file_transfer_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ft.on_toggle_display_mode(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().toggle_sftp_display_mode(&a);
         }
     });
 }

@@ -8,6 +8,8 @@ export global Workspace {
     // Bump to move keyboard focus to the pane whose `focused` flag is set.
     in-out property <int> focus-epoch;
     in property <bool> can-split: true;
+    // The active tab is a File Transfer tab: the workspace area shows the file panes instead of terminals.
+    in property <bool> active-tab-is-sftp: false;
     in property <image> bg-image;
     in property <bool> has-bg-image;
     in-out property <float> bg-image-opacity: 0.3;

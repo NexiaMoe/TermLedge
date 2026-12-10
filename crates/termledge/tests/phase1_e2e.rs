@@ -180,11 +180,25 @@ fn e2e_split_tree_flush_and_islands() {
 fn e2e_workspaces_isolation_and_persistence() {
     let store = Store::open_in_memory().expect("open in-memory store");
     let workspaces = store.list_workspaces().expect("default workspaces");
-    assert_eq!(workspaces.len(), 2);
-    let work_id = workspaces[0].id.clone();
-    let personal_id = workspaces[1].id.clone();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0].id, "ws-personal");
+    assert_eq!(workspaces[0].name, "Personal");
+    let personal_id = workspaces[0].id.clone();
 
-    // Custom 3rd workspace
+    // Explicitly create a 2nd workspace ("Work") and a 3rd workspace ("Acme Corp")
+    let work_ws = WorkspaceProfile {
+        id: "ws-work".into(),
+        name: "Work".into(),
+        badge_color: "#D4845A".into(),
+        window_tint: WindowTint::Midnight,
+        theme_override: None,
+        bg_image_override: None,
+        sync_target: None,
+        sort_order: 1,
+    };
+    store.upsert_workspace(&work_ws).unwrap();
+    let work_id = work_ws.id.clone();
+
     let client_ws = WorkspaceProfile {
         id: "ws-acme".into(),
         name: "Acme Corp".into(),
@@ -382,7 +396,7 @@ Host prod-api
     User deploy
     ProxyJump bastion
 "#;
-    let imported = import_ssh_config(raw, "ws-work");
+    let imported = import_ssh_config(raw, "ws-personal");
     assert_eq!(imported.len(), 2);
     let b = imported.iter().find(|h| h.name == "bastion").unwrap();
     assert_eq!(b.username, "defaultops");
@@ -400,7 +414,7 @@ Host prod-api
     );
 
     let exported = export_ssh_config(&imported);
-    let reimported = import_ssh_config(&exported, "ws-work");
+    let reimported = import_ssh_config(&exported, "ws-personal");
     assert_eq!(reimported.len(), 2);
     let p2 = reimported.iter().find(|h| h.name == "prod-api").unwrap();
     assert_eq!(p2.hostname, "10.0.4.50");

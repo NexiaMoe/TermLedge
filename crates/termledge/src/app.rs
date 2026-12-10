@@ -37,7 +37,7 @@ use termledge_sync::{
 };
 use termledge_ui::{
     AppWindow, DividerItem, FileEntry, FileTransfer, HostOption, Icons, Overlays, PaletteItem,
-    PaneItem, Settings, Shell, SidebarRow, SidebarState, SnippetItem, SnippetVarItem, Snippets,
+    PaneItem, Settings, Shell, SidebarRow, SnippetItem, SnippetVarItem, Snippets,
     SyncState, TabItem, Theme, ThemeSwatch, TransferItem, TunnelItem, Tunnels, Vault as VaultUi,
     VaultSecretItem, Workspace, WorkspaceItem,
 };
@@ -132,6 +132,7 @@ pub struct PaneState {
     pub conn_state: PaneConnState,
     pub reconnect_backoff: ReconnectBackoff,
     pub reconnect_at: Option<Instant>,
+    pub last_reconnect_secs: Option<u64>,
     pub reconnect_attempt: u32,
     pub last_error: Option<String>,
     pub find_open: bool,
@@ -158,6 +159,7 @@ pub struct TabState {
     pub tree: SplitTree,
     pub focused_pane: PaneId,
     pub broadcast_enabled: bool,
+    pub is_sftp: bool,
 }
 
 pub struct AppController {
@@ -205,6 +207,8 @@ pub struct AppController {
     pub sidebar_filter: String,
     pub workspace_area: (f32, f32),
     pub last_dividers: Vec<DividerRect>,
+    pub tab_model: Rc<VecModel<TabItem>>,
+    pub sidebar_model: Rc<VecModel<SidebarRow>>,
     pub pane_model: Rc<VecModel<PaneItem>>,
     pub rasterizer: TerminalRasterizer,
     pub msg_tx: mpsc::UnboundedSender<RuntimeMessage>,
@@ -238,7 +242,7 @@ impl AppController {
             .find(|w| w.id == settings.active_workspace_id)
             .or_else(|| workspaces.first())
             .map(|w| w.id.clone())
-            .unwrap_or_else(|| "ws-work".to_string());
+            .unwrap_or_else(|| "ws-personal".to_string());
         let mut settings = settings;
         settings.active_workspace_id = active_ws.clone();
         vault.set_auto_lock_mins(settings.vault_auto_lock_mins);
@@ -338,6 +342,8 @@ impl AppController {
             sidebar_filter: String::new(),
             workspace_area: (1024.0, 720.0),
             last_dividers: Vec::new(),
+            tab_model: Rc::new(VecModel::default()),
+            sidebar_model: Rc::new(VecModel::default()),
             pane_model: Rc::new(VecModel::default()),
             rasterizer,
             msg_tx,
@@ -369,12 +375,63 @@ impl AppController {
     }
 
     pub fn active_terminal_theme(&self) -> TerminalTheme {
+        if let Some(id) = self
+            .active_workspace()
+            .and_then(|w| w.theme_override.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            return theme_by_id(id);
+        }
         let id = if self.effective_is_dark() {
             &self.settings.dark_theme_id
         } else {
             &self.settings.light_theme_id
         };
         theme_by_id(id)
+    }
+
+    pub fn sync_theme_to_ui(&self, app: &AppWindow) {
+        let theme = self.active_terminal_theme();
+        let t = app.global::<Theme>();
+        t.set_dark(theme.is_dark);
+        t.set_use_custom_palette(true);
+        t.set_palette_chrome(rgb_to_color(theme.chrome));
+        t.set_palette_canvas(rgb_to_color(theme.bg));
+        t.set_palette_raised(rgb_to_color(theme.raised));
+        t.set_palette_backdrop(rgb_to_color(theme.backdrop));
+        t.set_palette_text(rgb_to_color(theme.fg));
+        t.set_palette_text_2(rgb_to_color(theme.text_2));
+        t.set_palette_text_3(rgb_to_color(theme.text_3));
+        t.set_palette_accent(rgb_to_color(theme.accent));
+        t.set_palette_accent_text(rgb_to_color(theme.accent_text));
+    }
+
+    pub fn theme_swatches_for_mode(&self, is_dark: bool, active_id: &str) -> Vec<ThemeSwatch> {
+        builtin_themes()
+            .into_iter()
+            .filter(|t| t.is_dark == is_dark)
+            .map(|t| ThemeSwatch {
+                id: t.id.into(),
+                name: t.name.into(),
+                bg: rgb_to_color(t.bg),
+                fg: rgb_to_color(t.fg),
+                c1: rgb_to_color(t.ansi[1]),
+                c2: rgb_to_color(t.ansi[2]),
+                c3: rgb_to_color(t.ansi[3]),
+                c4: rgb_to_color(t.ansi[4]),
+                c5: rgb_to_color(t.ansi[5]),
+                c6: rgb_to_color(t.ansi[6]),
+                c7: rgb_to_color(t.ansi[7]),
+                active: t.id == active_id,
+            })
+            .collect()
+    }
+
+    pub fn invalidate_all_panes(&mut self) {
+        for p in self.panes.values_mut() {
+            p.surface.invalidate();
+            p.engine.mark_dirty();
+        }
     }
 
     pub fn save_settings(&self) {
@@ -448,6 +505,7 @@ impl AppController {
             conn_state,
             reconnect_backoff: ReconnectBackoff::new(),
             reconnect_at: None,
+            last_reconnect_secs: None,
             reconnect_attempt: 0,
             last_error,
             find_open: false,
@@ -519,6 +577,7 @@ impl AppController {
             conn_state,
             reconnect_backoff: ReconnectBackoff::new(),
             reconnect_at: None,
+            last_reconnect_secs: None,
             reconnect_attempt: 0,
             last_error,
             find_open: false,
@@ -578,6 +637,7 @@ impl AppController {
             conn_state: PaneConnState::Connecting,
             reconnect_backoff: ReconnectBackoff::new(),
             reconnect_at: None,
+            last_reconnect_secs: None,
             reconnect_attempt: 0,
             last_error: None,
             find_open: false,
@@ -659,7 +719,7 @@ impl AppController {
     fn attach_pane(&mut self, pane_id: PaneId, split_vertical: Option<bool>) {
         if let Some(vertical) = split_vertical
             && let Some(tab_id) = self.active_tab_id()
-            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id && !t.is_sftp)
             && tab.tree.split_pane(tab.focused_pane, pane_id, vertical)
         {
             tab.focused_pane = pane_id;
@@ -676,6 +736,7 @@ impl AppController {
             tree: SplitTree::single(pane_id),
             focused_pane: pane_id,
             broadcast_enabled: false,
+            is_sftp: false,
         });
         self.active_tab_by_ws.insert(ws_id, tab_id);
         self.ui_dirty = true;
@@ -704,6 +765,9 @@ impl AppController {
 
     pub fn close_pane(&mut self, pane_id: PaneId) {
         let closed_host_id = if let Some(mut pane) = self.panes.remove(&pane_id) {
+            pane.reconnect_at = None;
+            pane.last_reconnect_secs = None;
+            pane.pending_host_key = None;
             pane.ssh_session = None;
             if let Some(ref transport) = pane.transport.take() {
                 transport.close();
@@ -716,7 +780,7 @@ impl AppController {
         let Some(tab_idx) = self
             .tabs
             .iter()
-            .position(|t| t.tree.pane_ids().contains(&pane_id))
+            .position(|t| !t.is_sftp && t.tree.pane_ids().contains(&pane_id))
         else {
             return;
         };
@@ -743,17 +807,22 @@ impl AppController {
             return;
         };
         let removed = self.tabs.remove(idx);
-        for pid in removed.tree.pane_ids() {
-            let closed_host_id = if let Some(mut pane) = self.panes.remove(&pid) {
-                pane.ssh_session = None;
-                if let Some(transport) = pane.transport.take() {
-                    transport.close();
-                }
-                pane.host_id
-            } else {
-                None
-            };
-            self.cleanup_closed_pane(pid, closed_host_id);
+        if !removed.is_sftp {
+            for pid in removed.tree.pane_ids() {
+                let closed_host_id = if let Some(mut pane) = self.panes.remove(&pid) {
+                    pane.reconnect_at = None;
+                    pane.last_reconnect_secs = None;
+                    pane.pending_host_key = None;
+                    pane.ssh_session = None;
+                    if let Some(transport) = pane.transport.take() {
+                        transport.close();
+                    }
+                    pane.host_id
+                } else {
+                    None
+                };
+                self.cleanup_closed_pane(pid, closed_host_id);
+            }
         }
         if self.active_tab_by_ws.get(&removed.workspace_id) == Some(&tab_id) {
             let next = self
@@ -794,6 +863,7 @@ impl AppController {
         self.sync_status_msg = None;
         self.sync_error = None;
         self.sync_ui_dirty = true;
+        self.invalidate_all_panes();
         if self.active_tab_id().is_none() {
             self.open_local_tab(None, None);
         }
@@ -838,106 +908,118 @@ impl AppController {
         while let Ok(msg) = self.msg_rx.try_recv() {
             changed = true;
             match msg {
-                RuntimeMessage::Session { pane_id, event } => match event {
-                    SessionEvent::Output(bytes) => {
-                        if let Some(pane) = self.panes.get_mut(&pane_id) {
-                            let reply = pane.engine.advance(&bytes);
-                            if !reply.is_empty()
-                                && let Some(ref t) = pane.transport
-                            {
-                                let _ = t.write(&reply);
+                RuntimeMessage::Session { pane_id, event } => {
+                    if !self.panes.contains_key(&pane_id) {
+                        continue;
+                    }
+                    match event {
+                        SessionEvent::Output(bytes) => {
+                            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                                let reply = pane.engine.advance(&bytes);
+                                if !reply.is_empty()
+                                    && let Some(ref t) = pane.transport
+                                {
+                                    let _ = t.write(&reply);
+                                }
+                                if let Some(new_title) = pane.engine.take_title()
+                                    && pane.host_id.is_none()
+                                    && !new_title.trim().is_empty()
+                                {
+                                    pane.title = new_title;
+                                    self.ui_dirty = true;
+                                }
                             }
-                            if let Some(new_title) = pane.engine.take_title()
-                                && pane.host_id.is_none()
-                                && !new_title.trim().is_empty()
+                        }
+                        SessionEvent::Connected => {
+                            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                                pane.conn_state = PaneConnState::Connected;
+                                pane.reconnect_backoff.reset();
+                                pane.reconnect_at = None;
+                                pane.last_reconnect_secs = None;
+                                pane.last_error = None;
+                                self.ui_dirty = true;
+                            }
+                        }
+                        SessionEvent::Disconnected(err) => {
+                            let mut disconnected_host: Option<String> = None;
+                            let mut is_reconnecting = false;
+                            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                                pane.transport = None;
+                                pane.ssh_session = None;
+                                disconnected_host = pane.host_id.clone();
+                                if pane.ssh_config.is_some() && self.settings.auto_reconnect {
+                                    let (attempt, delay) = pane.reconnect_backoff.next_delay();
+                                    pane.conn_state = PaneConnState::Reconnecting;
+                                    pane.reconnect_attempt = attempt;
+                                    pane.reconnect_at = Some(Instant::now() + delay);
+                                    pane.last_reconnect_secs = None;
+                                    pane.last_error = err;
+                                    is_reconnecting = true;
+                                } else {
+                                    pane.conn_state = PaneConnState::Disconnected;
+                                    pane.reconnect_at = None;
+                                    pane.last_reconnect_secs = None;
+                                    pane.last_error = err;
+                                }
+                                self.ui_dirty = true;
+                            }
+                            if let Some(client) = self.sftp_clients.remove(&pane_id) {
+                                let last = client.last_remote_dir();
+                                self.sftp_last_dirs.insert(pane_id, last.clone());
+                                if let Some(ref hid) = disconnected_host {
+                                    self.persist_host_remote_dir(hid, &last);
+                                }
+                            }
+                            self.sftp_opening.remove(&pane_id);
+                            if self.ft_active_pane == Some(pane_id) {
+                                self.ft_reconnecting = is_reconnecting;
+                                self.ft_connecting = false;
+                            }
+                            if let Some(hid) = disconnected_host
+                                && self.find_connected_ssh_for_host(&hid).is_none()
                             {
-                                pane.title = new_title;
+                                self.spawn_stop_host_tunnels(hid);
+                            }
+                        }
+                        SessionEvent::OsDetected {
+                            os_id,
+                            pretty_name,
+                        } => {
+                            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                                pane.icon_id = os_id.clone();
+                                if let Some(ref hid) = pane.host_id {
+                                    if let Ok(store) = self.store.lock() {
+                                        let _ = store.update_host_os(
+                                            hid,
+                                            &os_id,
+                                            pretty_name.as_deref(),
+                                        );
+                                    }
+                                    if let Some(h) = self.hosts.iter_mut().find(|h| &h.id == hid) {
+                                        h.os_id = Some(os_id);
+                                        h.os_pretty_name = pretty_name;
+                                    }
+                                }
                                 self.ui_dirty = true;
                             }
                         }
                     }
-                    SessionEvent::Connected => {
-                        if let Some(pane) = self.panes.get_mut(&pane_id) {
-                            pane.conn_state = PaneConnState::Connected;
-                            pane.reconnect_backoff.reset();
-                            pane.reconnect_at = None;
-                            pane.last_error = None;
-                            self.ui_dirty = true;
-                        }
-                    }
-                    SessionEvent::Disconnected(err) => {
-                        let mut disconnected_host: Option<String> = None;
-                        let mut is_reconnecting = false;
-                        if let Some(pane) = self.panes.get_mut(&pane_id) {
-                            pane.transport = None;
-                            pane.ssh_session = None;
-                            disconnected_host = pane.host_id.clone();
-                            if pane.ssh_config.is_some() && self.settings.auto_reconnect {
-                                let (attempt, delay) = pane.reconnect_backoff.next_delay();
-                                pane.conn_state = PaneConnState::Reconnecting;
-                                pane.reconnect_attempt = attempt;
-                                pane.reconnect_at = Some(Instant::now() + delay);
-                                pane.last_error = err;
-                                is_reconnecting = true;
-                            } else {
-                                pane.conn_state = PaneConnState::Disconnected;
-                                pane.last_error = err;
-                            }
-                            self.ui_dirty = true;
-                        }
-                        if let Some(client) = self.sftp_clients.remove(&pane_id) {
-                            let last = client.last_remote_dir();
-                            self.sftp_last_dirs.insert(pane_id, last.clone());
-                            if let Some(ref hid) = disconnected_host {
-                                self.persist_host_remote_dir(hid, &last);
-                            }
-                        }
-                        self.sftp_opening.remove(&pane_id);
-                        if self.ft_active_pane == Some(pane_id) {
-                            self.ft_reconnecting = is_reconnecting;
-                            self.ft_connecting = false;
-                        }
-                        if let Some(hid) = disconnected_host
-                            && self.find_connected_ssh_for_host(&hid).is_none()
-                        {
-                            self.spawn_stop_host_tunnels(hid);
-                        }
-                    }
-                    SessionEvent::OsDetected {
-                        os_id,
-                        pretty_name,
-                    } => {
-                        if let Some(pane) = self.panes.get_mut(&pane_id) {
-                            pane.icon_id = os_id.clone();
-                            if let Some(ref hid) = pane.host_id {
-                                if let Ok(store) = self.store.lock() {
-                                    let _ = store.update_host_os(
-                                        hid,
-                                        &os_id,
-                                        pretty_name.as_deref(),
-                                    );
-                                }
-                                if let Some(h) = self.hosts.iter_mut().find(|h| &h.id == hid) {
-                                    h.os_id = Some(os_id);
-                                    h.os_pretty_name = pretty_name;
-                                }
-                            }
-                            self.ui_dirty = true;
-                        }
-                    }
-                },
+                }
                 RuntimeMessage::SshConnected { pane_id, session } => {
-                    let mut connected_host: Option<String> = None;
-                    if let Some(pane) = self.panes.get_mut(&pane_id) {
+                    let connected_host = if let Some(pane) = self.panes.get_mut(&pane_id) {
                         pane.ssh_session = Some(session.clone());
                         pane.transport = Some(session.clone());
                         pane.conn_state = PaneConnState::Connected;
                         pane.reconnect_backoff.reset();
                         pane.reconnect_at = None;
+                        pane.last_reconnect_secs = None;
                         pane.last_error = None;
-                        connected_host = pane.host_id.clone();
                         self.ui_dirty = true;
-                    }
+                        pane.host_id.clone()
+                    } else {
+                        session.close();
+                        continue;
+                    };
                     // Auto-reopen SFTP into saved last_remote_dir if this pane previously had SFTP open.
                     if self.sftp_last_dirs.contains_key(&pane_id)
                         || self.ft_active_pane == Some(pane_id)
@@ -968,6 +1050,7 @@ impl AppController {
                         pane.conn_state = PaneConnState::Reconnecting;
                         pane.reconnect_attempt = attempt;
                         pane.reconnect_at = Some(Instant::now() + delay);
+                        pane.last_reconnect_secs = None;
                         pane.last_error = Some(error);
                         self.ui_dirty = true;
                     }
@@ -1199,13 +1282,18 @@ impl AppController {
             {
                 if now >= due {
                     pane.reconnect_at = None;
+                    pane.last_reconnect_secs = None;
                     pane.conn_state = PaneConnState::Connecting;
                     if let Some(cfg) = pane.ssh_config.clone() {
                         to_reconnect.push((pane.id, cfg));
                     }
                     self.ui_dirty = true;
                 } else {
-                    self.ui_dirty = true;
+                    let secs = due.saturating_duration_since(now).as_secs();
+                    if pane.last_reconnect_secs != Some(secs) {
+                        pane.last_reconnect_secs = Some(secs);
+                        self.ui_dirty = true;
+                    }
                 }
             }
 
@@ -1230,7 +1318,7 @@ impl AppController {
         // Rasterize ONLY dirty panes belonging to the active tab.
         let active_panes: Vec<(PaneId, bool)> = self
             .active_tab_id()
-            .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
+            .and_then(|tid| self.tabs.iter().find(|t| t.id == tid && !t.is_sftp))
             .map(|tab| {
                 tab.tree
                     .pane_ids()
@@ -1327,8 +1415,8 @@ impl AppController {
         let icons = app.global::<Icons>();
 
         // 1. Theme & Shell globals
+        self.sync_theme_to_ui(app);
         let theme_g = app.global::<Theme>();
-        theme_g.set_dark(self.effective_is_dark());
         theme_g.set_islands(self.settings.layout_mode == LayoutMode::Islands);
         theme_g.set_window_opacity(self.settings.window_opacity);
         if let Some(ws) = self.active_workspace() {
@@ -1345,7 +1433,7 @@ impl AppController {
         let active_tab_id = self.active_tab_id();
         let broadcast_count = active_tab_id
             .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
-            .filter(|t| t.broadcast_enabled)
+            .filter(|t| !t.is_sftp && t.broadcast_enabled)
             .map(|t| t.tree.pane_count() as i32)
             .unwrap_or(0);
         shell.set_broadcast_count(broadcast_count);
@@ -1382,22 +1470,38 @@ impl AppController {
             .iter()
             .filter(|t| t.workspace_id == self.settings.active_workspace_id)
             .map(|t| {
-                let lead = self.panes.get(&t.focused_pane);
-                let title = lead.map(|p| p.title.clone()).unwrap_or_else(|| "Tab".into());
-                let icon = lead
-                    .map(|p| icon_for_id(&icons, &p.icon_id))
-                    .unwrap_or_else(|| icons.get_local_terminal());
-                let connecting = lead
-                    .map(|p| matches!(p.conn_state, PaneConnState::Connecting | PaneConnState::Reconnecting))
-                    .unwrap_or(false);
-                let disconnected = lead
-                    .map(|p| p.conn_state == PaneConnState::Disconnected)
-                    .unwrap_or(false);
-                let attention = t
-                    .tree
-                    .pane_ids()
-                    .iter()
-                    .any(|pid| self.panes.get(pid).and_then(|p| p.pending_host_key.as_ref()).is_some());
+                let (title, icon, connecting, disconnected, attention) = if t.is_sftp {
+                    let title = self
+                        .ft_active_pane
+                        .and_then(|pid| self.panes.get(&pid))
+                        .map(|p| format!("Files · {}", p.title))
+                        .unwrap_or_else(|| "File Transfer".to_string());
+                    (title, icons.get_file_transfer(), self.ft_connecting, false, false)
+                } else {
+                    let lead = self.panes.get(&t.focused_pane);
+                    let title = lead.map(|p| p.title.clone()).unwrap_or_else(|| "Tab".into());
+                    let icon = lead
+                        .map(|p| icon_for_id(&icons, &p.icon_id))
+                        .unwrap_or_else(|| icons.get_local_terminal());
+                    let connecting = lead
+                        .map(|p| {
+                            matches!(
+                                p.conn_state,
+                                PaneConnState::Connecting | PaneConnState::Reconnecting
+                            )
+                        })
+                        .unwrap_or(false);
+                    let disconnected = lead
+                        .map(|p| p.conn_state == PaneConnState::Disconnected)
+                        .unwrap_or(false);
+                    let attention = t.tree.pane_ids().iter().any(|pid| {
+                        self.panes
+                            .get(pid)
+                            .and_then(|p| p.pending_host_key.as_ref())
+                            .is_some()
+                    });
+                    (title, icon, connecting, disconnected, attention)
+                };
                 TabItem {
                     id: t.id as i32,
                     title: title.into(),
@@ -1411,9 +1515,40 @@ impl AppController {
             .collect();
 
         let ws_g = app.global::<Workspace>();
-        ws_g.set_tabs(ModelRc::new(VecModel::from(tab_items)));
+        // Diff-update the persistent `tab_model` in-place so Tab instances and their Close buttons
+        // are NEVER torn down and recreated during reconnects or property updates.
+        let old_tabs = self.tab_model.row_count();
+        let new_tabs = tab_items.len();
+        let common_tabs = old_tabs.min(new_tabs);
+        let mut tab_iter = tab_items.into_iter();
+        for (i, item) in tab_iter.by_ref().take(common_tabs).enumerate() {
+            if self.tab_model.row_data(i).as_ref() != Some(&item) {
+                self.tab_model.set_row_data(i, item);
+            }
+        }
+        if new_tabs > old_tabs {
+            for item in tab_iter {
+                self.tab_model.push(item);
+            }
+        } else if old_tabs > new_tabs {
+            for i in (new_tabs..old_tabs).rev() {
+                self.tab_model.remove(i);
+            }
+        }
 
-        if let Some(tab) = active_tab_id.and_then(|tid| self.tabs.iter().find(|t| t.id == tid)) {
+        let active_tab_is_sftp = active_tab_id
+            .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
+            .map(|t| t.is_sftp)
+            .unwrap_or(false);
+        ws_g.set_active_tab_is_sftp(active_tab_is_sftp);
+
+        if active_tab_is_sftp {
+            if self.pane_model.row_count() > 0 {
+                self.pane_model.set_vec(Vec::new());
+            }
+            ws_g.set_dividers(ModelRc::new(VecModel::from(Vec::<DividerItem>::new())));
+            ws_g.set_can_split(false);
+        } else if let Some(tab) = active_tab_id.and_then(|tid| self.tabs.iter().find(|t| t.id == tid)) {
             let (area_w, area_h) = self.workspace_area;
             let (rects, divs) = tab
                 .tree
@@ -1533,8 +1668,11 @@ impl AppController {
                 self.settings.layout_mode,
             ));
         } else {
-            self.pane_model.set_vec(Vec::new());
+            if self.pane_model.row_count() > 0 {
+                self.pane_model.set_vec(Vec::new());
+            }
             ws_g.set_dividers(ModelRc::new(VecModel::from(Vec::<DividerItem>::new())));
+            ws_g.set_can_split(false);
         }
 
         // 3. Flattened Sidebar rows & Phase 2/3/4 tool panels
@@ -1769,8 +1907,26 @@ impl AppController {
             }
         }
 
-        app.global::<SidebarState>()
-            .set_rows(ModelRc::new(VecModel::from(rows)));
+        // Diff-update the persistent `sidebar_model` in-place so ItemRow/TouchArea instances
+        // survive click #1 and double-click fires reliably.
+        let old_len = self.sidebar_model.row_count();
+        let new_len = rows.len();
+        let common = old_len.min(new_len);
+        let mut row_iter = rows.into_iter();
+        for (i, row) in row_iter.by_ref().take(common).enumerate() {
+            if self.sidebar_model.row_data(i).as_ref() != Some(&row) {
+                self.sidebar_model.set_row_data(i, row);
+            }
+        }
+        if new_len > old_len {
+            for row in row_iter {
+                self.sidebar_model.push(row);
+            }
+        } else if old_len > new_len {
+            for i in (new_len..old_len).rev() {
+                self.sidebar_model.remove(i);
+            }
+        }
     }
 
     pub fn sync_settings_ui(&self, app: &AppWindow) {
@@ -1822,35 +1978,16 @@ impl AppController {
         s.set_auto_reconnect(self.settings.auto_reconnect);
         s.set_default_local_dir(self.settings.default_local_dir.clone().into());
         s.set_transfer_concurrency(i32::from(self.settings.transfer_concurrency));
+        s.set_sftp_open_in_tab(self.settings.sftp_open_in_tab);
         s.set_default_bind_addr(self.settings.default_bind_addr.clone().into());
         s.set_vault_auto_lock_mins(i32::from(self.settings.vault_auto_lock_mins));
         s.set_vault_use_keychain(self.settings.vault_use_keychain);
         self.apply_bg_image_to_ui(app);
+        self.sync_theme_to_ui(app);
 
         let is_dark = self.effective_is_dark();
-        let active_id = if is_dark {
-            &self.settings.dark_theme_id
-        } else {
-            &self.settings.light_theme_id
-        };
-        let swatches: Vec<ThemeSwatch> = builtin_themes()
-            .into_iter()
-            .filter(|t| t.is_dark == is_dark)
-            .map(|t| ThemeSwatch {
-                id: t.id.into(),
-                name: t.name.into(),
-                bg: rgb_to_color(t.bg),
-                fg: rgb_to_color(t.fg),
-                c1: rgb_to_color(t.ansi[1]),
-                c2: rgb_to_color(t.ansi[2]),
-                c3: rgb_to_color(t.ansi[3]),
-                c4: rgb_to_color(t.ansi[4]),
-                c5: rgb_to_color(t.ansi[5]),
-                c6: rgb_to_color(t.ansi[6]),
-                c7: rgb_to_color(t.ansi[7]),
-                active: t.id == active_id,
-            })
-            .collect();
+        let active_theme = self.active_terminal_theme();
+        let swatches = self.theme_swatches_for_mode(is_dark, active_theme.id);
         s.set_theme_swatches(ModelRc::new(VecModel::from(swatches)));
         self.sync_state_to_ui(app);
     }
@@ -2140,8 +2277,8 @@ impl AppController {
             }
         }
         if let Some(path) = dialog.pick_file() {
-            app.global::<Overlays>()
-                .set_qc_identity(path.to_string_lossy().into_owned().into());
+            let normalized = normalize_identity_path(&path.to_string_lossy());
+            app.global::<Overlays>().set_qc_identity(normalized.into());
         }
     }
 
@@ -2268,10 +2405,14 @@ impl AppController {
                     ka_s.parse::<u16>()
                         .map_err(|_| "Keep-alive must be a whole number of seconds".to_string())?
                 };
-                let ident_s = ov.get_qc_identity().trim().to_string();
-                let identity_file = (!ident_s.is_empty()).then_some(ident_s);
-                let pw_s = ov.get_qc_password().to_string();
-                let password = (!pw_s.is_empty()).then_some(pw_s);
+                let auth_mode = ov.get_qc_auth_mode();
+                let (identity_file, password) = if auth_mode == 1 {
+                    let pw_s = ov.get_qc_password().to_string();
+                    (None, (!pw_s.is_empty()).then_some(pw_s))
+                } else {
+                    let ident_s = normalize_identity_path(ov.get_qc_identity().as_str());
+                    ((!ident_s.is_empty()).then_some(ident_s), None)
+                };
 
                 let proxy = match ov.get_qc_proxy_mode() {
                     1 => {
@@ -2504,6 +2645,7 @@ impl AppController {
         ov.set_qc_port("22".into());
         ov.set_qc_user(std::env::var("USER").unwrap_or_default().into());
         ov.set_qc_keepalive(self.settings.default_keepalive_secs.to_string().into());
+        ov.set_qc_auth_mode(0);
         ov.set_qc_password(String::new().into());
         ov.set_qc_identity(String::new().into());
         ov.set_qc_proxy_mode(0);
@@ -2551,6 +2693,7 @@ impl AppController {
         });
         ov.set_qc_user(host.username.clone().into());
         ov.set_qc_keepalive(host.keepalive_secs.to_string().into());
+        ov.set_qc_auth_mode(0);
         ov.set_qc_password(String::new().into());
         ov.set_qc_identity(host.identity_file.clone().unwrap_or_default().into());
 
@@ -2702,13 +2845,13 @@ impl AppController {
     pub fn open_tool_panel(&mut self, app: &AppWindow, idx: i32) {
         let clamped = idx.clamp(0, 2);
         match clamped {
-            0 => self.open_file_transfer_panel(app, None),
+            0 => self.open_file_transfer(app, None),
             1 => self.open_tunnels_panel(app, false),
             _ => self.open_snippets_panel(app, false),
         }
     }
 
-    pub fn open_file_transfer_panel(&mut self, app: &AppWindow, preferred_pane: Option<PaneId>) {
+    pub fn open_file_transfer(&mut self, app: &AppWindow, preferred_pane: Option<PaneId>) {
         self.refresh_local_entries();
         let connected = self.connected_ssh_panes();
 
@@ -2724,7 +2867,7 @@ impl AppController {
             })
             .or_else(|| {
                 self.active_tab_id()
-                    .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
+                    .and_then(|tid| self.tabs.iter().find(|t| t.id == tid && !t.is_sftp))
                     .map(|t| t.focused_pane)
                     .filter(|pid| connected.iter().any(|(id, _, _)| id == pid))
             })
@@ -2746,11 +2889,64 @@ impl AppController {
             self.ft_reconnecting = false;
         }
 
-        let sh = app.global::<Shell>();
-        sh.set_active_tool_panel(0);
         self.sync_file_transfer_ui(app);
-        self.sync_tunnels_ui(app);
-        sh.set_overlay(6);
+
+        if self.settings.sftp_open_in_tab {
+            let ws_id = self.settings.active_workspace_id.clone();
+            let tab_id = if let Some(existing) = self
+                .tabs
+                .iter()
+                .find(|t| t.workspace_id == ws_id && t.is_sftp)
+            {
+                existing.id
+            } else {
+                let id = self.next_tab_id;
+                self.next_tab_id += 1;
+                self.tabs.push(TabState {
+                    id,
+                    workspace_id: ws_id.clone(),
+                    tree: SplitTree::single(0),
+                    focused_pane: 0,
+                    broadcast_enabled: false,
+                    is_sftp: true,
+                });
+                id
+            };
+            self.active_tab_by_ws.insert(ws_id, tab_id);
+            app.global::<Shell>().set_overlay(0);
+            self.ui_dirty = true;
+            self.sync_ui(app);
+        } else {
+            let sh = app.global::<Shell>();
+            sh.set_active_tool_panel(0);
+            self.sync_tunnels_ui(app);
+            sh.set_overlay(6);
+        }
+    }
+
+    pub fn toggle_sftp_display_mode(&mut self, app: &AppWindow) {
+        self.settings.sftp_open_in_tab = !self.settings.sftp_open_in_tab;
+        self.save_settings();
+        app.global::<Settings>()
+            .set_sftp_open_in_tab(self.settings.sftp_open_in_tab);
+
+        if self.settings.sftp_open_in_tab {
+            app.global::<Shell>().set_overlay(0);
+            self.open_file_transfer(app, self.ft_active_pane);
+        } else {
+            let ws_id = self.settings.active_workspace_id.clone();
+            let sftp_tab_ids: Vec<TabId> = self
+                .tabs
+                .iter()
+                .filter(|t| t.workspace_id == ws_id && t.is_sftp)
+                .map(|t| t.id)
+                .collect();
+            for tid in sftp_tab_ids {
+                self.close_tab(tid);
+            }
+            self.open_file_transfer(app, self.ft_active_pane);
+            self.sync_ui(app);
+        }
     }
 
     pub fn open_tunnels_panel(&mut self, app: &AppWindow, open_new_form: bool) {
@@ -3774,7 +3970,7 @@ impl AppController {
 
     pub fn active_focused_pane_id(&self) -> Option<PaneId> {
         self.active_tab_id()
-            .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
+            .and_then(|tid| self.tabs.iter().find(|t| t.id == tid && !t.is_sftp))
             .map(|t| t.focused_pane)
     }
 
@@ -4027,6 +4223,15 @@ impl AppController {
     /// otherwise updates broadcast state immediately and returns `None`.
     pub fn request_toggle_broadcast_state(&mut self) -> Option<String> {
         let tid = self.active_tab_id()?;
+        if self
+            .tabs
+            .iter()
+            .find(|t| t.id == tid)
+            .map(|t| t.is_sftp)
+            .unwrap_or(false)
+        {
+            return None;
+        }
         let currently_enabled = self
             .tabs
             .iter()
@@ -5068,6 +5273,17 @@ pub fn default_session_log_path(title: &str) -> PathBuf {
         .join("termledge")
         .join("logs")
         .join(format!("{stem}-{timestamp}.log"))
+}
+
+pub fn normalize_identity_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(stripped) = trimmed.strip_suffix(".pub") {
+        let expanded = expand_local_tilde(stripped);
+        if expanded.is_file() {
+            return stripped.to_string();
+        }
+    }
+    trimmed.to_string()
 }
 
 fn expand_local_tilde(raw: &str) -> PathBuf {

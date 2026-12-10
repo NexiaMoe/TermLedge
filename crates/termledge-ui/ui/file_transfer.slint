@@ -3,6 +3,7 @@ import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { HostOption, FileEntry, TransferItem } from "types.slint";
 import { Button, Card, Icon, IconButton, Label, Spinner, TextField } from "controls.slint";
+import { Settings } from "settings.slint";
 
 // In callbacks that take a bool first, true means the remote side and false the local side.
 export global FileTransfer {
@@ -41,6 +42,9 @@ export global FileTransfer {
     callback resume-transfer(string);
     callback cancel-transfer(string);
     callback clear-completed-transfers();
+    // Switches File Transfer between the modal and a tab in the main window.
+    // The host flips `Settings.sftp-open-in-tab` and moves the panel.
+    callback toggle-display-mode();
 }
 
 component Divider inherits Rectangle {
@@ -527,6 +531,16 @@ export component FileTransferPanel inherits Rectangle {
                 enabled: root.active-usable && root.active-selection != "";
                 clicked => {
                     root.open-prompt(3);
+                }
+            }
+
+            Divider { }
+
+            IconButton {
+                icon: Settings.sftp-open-in-tab ? Icons.layout-mode : Icons.external-link;
+                label: Settings.sftp-open-in-tab ? "Open in modal" : "Open in tab";
+                clicked => {
+                    FileTransfer.toggle-display-mode();
                 }
             }
         }
