@@ -1,16 +1,62 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { WorkspaceItem, TabItem, PaneItem, DividerItem, SidebarRow, ThemeSwatch, PaletteItem } from "types.slint";
-import { Button, Label } from "controls.slint";
+import { WorkspaceItem, TabItem, PaneItem, DividerItem, SidebarRow, ThemeSwatch, PaletteItem, HostOption, FileEntry, TransferItem, TunnelItem } from "types.slint";
+import { Button, Card, IconButton, Label, SegmentedControl } from "controls.slint";
 import { Shell, TopBar } from "chrome.slint";
 import { SidebarState, Sidebar } from "sidebar.slint";
 import { Workspace, Divider } from "workspace.slint";
 import { PaneHost } from "terminal_pane.slint";
 import { Settings, SettingsModal } from "settings.slint";
+import { FileTransfer, FileTransferPanel } from "file_transfer.slint";
+import { Tunnels, TunnelsPanel } from "tunnels.slint";
 import { Overlays, CommandPalette, QuickConnectModal, WorkspacePopover, WorkspaceSettingsModal } from "overlays.slint";
 
 export { Theme, Icons, Shell, Workspace, SidebarState, Settings, Overlays }
 export { WorkspaceItem, TabItem, PaneItem, DividerItem, SidebarRow, ThemeSwatch, PaletteItem }
+export { FileTransfer, Tunnels, HostOption, FileEntry, TransferItem, TunnelItem }
+
+component ToolModal inherits Card {
+    property <length> header-height: 48px;
+    clip: true;
+
+    SegmentedControl {
+        x: 12px;
+        y: 8px;
+        options: ["File Transfer", "Tunnels", "Snippets"];
+        current: Shell.active-tool-panel;
+        selected(index) => {
+            Shell.active-tool-panel = index;
+        }
+    }
+
+    IconButton {
+        x: parent.width - 28px - 10px;
+        y: 10px;
+        icon: Icons.close;
+        label: "Close";
+        clicked => {
+            Shell.hide-overlay();
+        }
+    }
+
+    Rectangle {
+        y: root.header-height;
+        height: 1px;
+        background: Theme.hairline;
+    }
+
+    Rectangle {
+        y: root.header-height + 1px;
+        height: root.height - root.header-height - 1px;
+        if Shell.active-tool-panel == 0: FileTransferPanel { }
+        if Shell.active-tool-panel == 1: TunnelsPanel { }
+        if Shell.active-tool-panel == 2: Label {
+            text: "No snippets";
+            color: Theme.text-2;
+            horizontal-alignment: center;
+        }
+    }
+}
 
 component WorkspaceArea inherits Rectangle {
     init => {
@@ -159,6 +205,10 @@ export component AppWindow inherits Window {
             }
             if Shell.overlay == 5: WorkspaceSettingsModal {
                 width: min(480px, parent.width - 32px);
+            }
+            if Shell.overlay == 6: ToolModal {
+                width: min(parent.width - 64px, 1020px);
+                height: min(parent.height - 64px, 680px);
             }
         }
     }

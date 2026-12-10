@@ -13,7 +13,9 @@ use termledge_core::model::{
 use termledge_core::store::Store;
 use termledge_ssh::client::SshConnectConfig;
 use termledge_ssh::dialer::parse_user_host_port;
-use termledge_ui::{AppWindow, Overlays, Settings, Shell, SidebarState, Workspace};
+use termledge_ui::{
+    AppWindow, FileTransfer, Overlays, Settings, Shell, SidebarState, Tunnels, Workspace,
+};
 
 thread_local! {
     static MAIN_CTRL: RefCell<Option<Rc<RefCell<AppController>>>> = const { RefCell::new(None) };
@@ -99,6 +101,8 @@ fn main() -> anyhow::Result<()> {
     wire_sidebar(&app, ctrl.clone());
     wire_settings(&app, ctrl.clone());
     wire_overlays(&app, ctrl.clone());
+    wire_file_transfer(&app, ctrl.clone());
+    wire_tunnels(&app, ctrl.clone());
 
     // Low-frequency housekeeping timer for 50ms resize debounce & reconnect countdowns.
     // Terminal output wakes `tick` immediately via `invoke_from_event_loop`.
@@ -268,8 +272,25 @@ fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                 1 => c.borrow().update_palette(&a, ""),
                 2 => c.borrow().prepare_quick_connect(&a),
                 3 => c.borrow().sync_settings_ui(&a),
+                6 => {
+                    let mut st = c.borrow_mut();
+                    let active = a.global::<Shell>().get_active_tool_panel();
+                    if active == 0 {
+                        st.refresh_local_entries();
+                    }
+                    st.sync_file_transfer_ui(&a);
+                    st.sync_tunnels_ui(&a);
+                }
                 _ => {}
             }
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    shell.on_open_tool_panel(move |idx| {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().open_tool_panel(&a, idx);
         }
     });
 
@@ -526,6 +547,13 @@ fn wire_sidebar(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                 if !st.collapsed_folders.remove(&id_s) {
                     st.collapsed_folders.insert(id_s.clone());
                 }
+            } else if let Some(pid_s) = id_s.strip_prefix("sftp-pane:")
+                && let Ok(pid) = pid_s.parse::<u64>()
+            {
+                st.selected_sidebar_id = Some(id_s);
+                st.open_file_transfer_panel(&a, Some(pid));
+                st.sync_sidebar(&a);
+                return;
             }
             st.selected_sidebar_id = Some(id_s);
             st.sync_sidebar(&a);
@@ -542,18 +570,45 @@ fn wire_sidebar(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                 st.sync_ui(&a);
                 let wg = a.global::<Workspace>();
                 wg.set_focus_epoch(wg.get_focus_epoch() + 1);
+            } else if let Some(pid_s) = id.as_str().strip_prefix("sftp-pane:")
+                && let Ok(pid) = pid_s.parse::<u64>()
+            {
+                st.open_file_transfer_panel(&a, Some(pid));
+            } else if id.as_str().starts_with("tunnel:") {
+                st.open_tunnels_panel(&a, false);
             }
         }
     });
 
     let w = app.as_weak();
     let c = ctrl.clone();
-    sb.on_add_clicked(move |section| {
+    sb.on_toggle_switch(move |id, on| {
         if let Some(a) = w.upgrade()
-            && section == 0
+            && let Some(tunnel_id) = id.as_str().strip_prefix("tunnel:")
         {
-            c.borrow().prepare_quick_connect(&a);
-            a.global::<Shell>().set_overlay(2);
+            let mut st = c.borrow_mut();
+            st.toggle_tunnel(tunnel_id, on);
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    sb.on_add_clicked(move |section| {
+        if let Some(a) = w.upgrade() {
+            match section {
+                0 => {
+                    c.borrow().prepare_quick_connect(&a);
+                    a.global::<Shell>().set_overlay(2);
+                }
+                1 => {
+                    c.borrow_mut().open_file_transfer_panel(&a, None);
+                }
+                2 => {
+                    c.borrow_mut().open_tunnels_panel(&a, true);
+                }
+                _ => {}
+            }
         }
     });
 
@@ -816,6 +871,28 @@ fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
             st.sync_ui(&a);
         }
     });
+
+    let c = ctrl.clone();
+    s.on_set_default_local_dir(move |dir| {
+        let mut st = c.borrow_mut();
+        st.settings.default_local_dir = dir.to_string();
+        st.save_settings();
+    });
+
+    let c = ctrl.clone();
+    s.on_set_transfer_concurrency(move |n| {
+        let mut st = c.borrow_mut();
+        st.settings.transfer_concurrency = n.clamp(1, 8) as u16;
+        st.save_settings();
+        st.rebuild_transfer_queue_if_idle();
+    });
+
+    let c = ctrl.clone();
+    s.on_set_default_bind_addr(move |addr| {
+        let mut st = c.borrow_mut();
+        st.settings.default_bind_addr = addr.to_string();
+        st.save_settings();
+    });
 }
 
 fn wire_overlays(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
@@ -869,6 +946,12 @@ fn wire_overlays(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                     "act:quick-connect" => {
                         st.prepare_quick_connect(&a);
                         a.global::<Shell>().set_overlay(2);
+                    }
+                    "act:file-transfer" => {
+                        st.open_file_transfer_panel(&a, None);
+                    }
+                    "act:tunnels" => {
+                        st.open_tunnels_panel(&a, false);
                     }
                     "act:split-right" => {
                         st.open_local_tab(None, Some(true));
@@ -1008,6 +1091,208 @@ fn wire_overlays(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
             if let Some(first_id) = st.workspaces.first().map(|w| w.id.clone()) {
                 st.select_workspace(&first_id);
             }
+            st.sync_ui(&a);
+        }
+    });
+}
+
+fn wire_file_transfer(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
+    let ft = app.global::<FileTransfer>();
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ft.on_select_session(move |session_id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.ft_select_session(session_id.as_str());
+            st.sync_file_transfer_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ft.on_navigate_local(move |target| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.ft_navigate_local(target.as_str());
+            st.sync_file_transfer_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ft.on_navigate_remote(move |target| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.ft_navigate_remote(target.as_str());
+            st.sync_file_transfer_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ft.on_refresh(move || {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.ft_refresh();
+            st.sync_file_transfer_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ft.on_upload_file(move |local_path| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.ft_upload_file(local_path.as_str());
+            st.sync_file_transfer_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ft.on_download_file(move |remote_path| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.ft_download_file(remote_path.as_str());
+            st.sync_file_transfer_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ft.on_edit_remote_file(move |remote_path| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.ft_edit_remote_file(remote_path.as_str());
+            st.sync_file_transfer_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ft.on_create_dir(move |is_remote, name| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.ft_create_dir(is_remote, name.as_str());
+            st.sync_file_transfer_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ft.on_rename_entry(move |is_remote, old_path, new_name| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.ft_rename_entry(is_remote, old_path.as_str(), new_name.as_str());
+            if is_remote {
+                a.global::<FileTransfer>()
+                    .set_selected_remote_path(String::new().into());
+            } else {
+                a.global::<FileTransfer>()
+                    .set_selected_local_path(String::new().into());
+            }
+            st.sync_file_transfer_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ft.on_delete_entry(move |is_remote, path| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.ft_delete_entry(is_remote, path.as_str());
+            if is_remote {
+                a.global::<FileTransfer>()
+                    .set_selected_remote_path(String::new().into());
+            } else {
+                a.global::<FileTransfer>()
+                    .set_selected_local_path(String::new().into());
+            }
+            st.sync_file_transfer_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ft.on_pause_transfer(move |id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.ft_pause_transfer(id.as_str());
+            st.sync_file_transfer_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ft.on_resume_transfer(move |id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.ft_resume_transfer(id.as_str());
+            st.sync_file_transfer_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ft.on_cancel_transfer(move |id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.ft_cancel_transfer(id.as_str());
+            st.sync_file_transfer_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ft.on_clear_completed_transfers(move || {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.ft_clear_completed_transfers();
+            st.sync_file_transfer_ui(&a);
+        }
+    });
+}
+
+fn wire_tunnels(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
+    let tg = app.global::<Tunnels>();
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    tg.on_toggle_tunnel(move |tunnel_id, on| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.toggle_tunnel(tunnel_id.as_str(), on);
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    tg.on_toggle_host_tunnels(move |host_id, on| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.toggle_host_tunnels(host_id.as_str(), on);
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    tg.on_save_tunnel(move || {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.save_tunnel_from_modal(&a);
+            st.sync_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    tg.on_delete_tunnel(move |tunnel_id| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.delete_tunnel(tunnel_id.as_str());
             st.sync_ui(&a);
         }
     });

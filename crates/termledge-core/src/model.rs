@@ -270,6 +270,11 @@ pub struct AppSettings {
     pub auto_reconnect: bool,
     pub confirm_multiline_paste: bool,
     pub use_system_titlebar: bool,
+    pub default_local_dir: String,
+    pub transfer_concurrency: u16,
+    pub default_bind_addr: String,
+    pub vault_auto_lock_mins: u16,
+    pub vault_use_keychain: bool,
 }
 
 impl Default for AppSettings {
@@ -300,6 +305,11 @@ impl Default for AppSettings {
             auto_reconnect: true,
             confirm_multiline_paste: true,
             use_system_titlebar: false,
+            default_local_dir: String::new(),
+            transfer_concurrency: 2,
+            default_bind_addr: "127.0.0.1".to_string(),
+            vault_auto_lock_mins: 15,
+            vault_use_keychain: false,
         }
     }
 }

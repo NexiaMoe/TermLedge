@@ -2,15 +2,15 @@ use crate::keymap::encode_terminal_key;
 use crate::renderer::{PaneSurface, TerminalRasterizer};
 use slint::{Color, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use termledge_core::model::{
     AppSettings, BackgroundFit, CursorStyle, EnvTag, Host, LayoutMode, Protocol, ProxyConfig,
-    SerialConfig, SerialFlowControl, SerialParity, ThemeMode, ToolPanelPlacement, WindowTint,
-    WorkspaceProfile,
+    SerialConfig, SerialFlowControl, SerialParity, ThemeMode, ToolPanelPlacement, TunnelConfig,
+    TunnelKind, WindowTint, WorkspaceProfile,
 };
 use termledge_core::ssh_config::{export_ssh_config, import_ssh_config};
 use termledge_core::store::Store;
@@ -20,12 +20,20 @@ use termledge_core::transport::{
     LocalPtySession, SerialSession, SessionEvent, SessionTransport, list_serial_ports,
 };
 use termledge_core::workspace::{DividerId, DividerRect, PaneId, SplitTree};
-use termledge_ssh::client::{SshConnectConfig, SshSession};
+use termledge_sftp::{
+    FileEntryInfo, RemoteEditEvent, RemoteEditManager, SftpClient, TransferDirection,
+    TransferQueue, TransferStatus, format_size, format_speed, format_timestamp, join_remote_path,
+    list_local_dir, local_delete, local_mkdir, local_rename, normalize_local_path,
+    normalize_remote_path, parent_remote_path,
+};
+use termledge_ssh::client::{SshConnectConfig, SshSession, open_sftp_stream};
 use termledge_ssh::known_hosts::{HostKeyVerificationRequest, PendingHostKeyPrompt};
 use termledge_ssh::reconnect::ReconnectBackoff;
+use termledge_ssh::tunnels::TunnelManager;
 use termledge_ui::{
-    AppWindow, DividerItem, Icons, Overlays, PaletteItem, PaneItem, Settings, Shell, SidebarRow,
-    SidebarState, TabItem, Theme, ThemeSwatch, Workspace, WorkspaceItem,
+    AppWindow, DividerItem, FileEntry, FileTransfer, HostOption, Icons, Overlays, PaletteItem,
+    PaneItem, Settings, Shell, SidebarRow, SidebarState, TabItem, Theme, ThemeSwatch, TransferItem,
+    TunnelItem, Tunnels, Workspace, WorkspaceItem,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -38,7 +46,7 @@ pub enum RuntimeMessage {
     },
     SshConnected {
         pane_id: PaneId,
-        session: Arc<dyn SessionTransport>,
+        session: Arc<SshSession>,
     },
     SshConnectFailed {
         pane_id: PaneId,
@@ -48,6 +56,34 @@ pub enum RuntimeMessage {
         pane_id: PaneId,
         prompt: PendingHostKeyPrompt,
     },
+    SftpReady {
+        pane_id: PaneId,
+        client: SftpClient,
+        path: String,
+        entries: Vec<FileEntryInfo>,
+    },
+    SftpListed {
+        pane_id: PaneId,
+        path: String,
+        entries: Vec<FileEntryInfo>,
+    },
+    SftpError {
+        pane_id: PaneId,
+        error: String,
+    },
+    SftpOpDone {
+        pane_id: PaneId,
+        refresh_remote: bool,
+        error: Option<String>,
+    },
+    RemoteEdit {
+        event: RemoteEditEvent,
+    },
+    TunnelStateChanged {
+        tunnel_id: Option<String>,
+        error: Option<String>,
+    },
+    TransferQueueUpdated,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,6 +103,7 @@ pub struct PaneState {
     pub env_tag: EnvTag,
     pub engine: Arc<TerminalEngine>,
     pub transport: Option<Arc<dyn SessionTransport>>,
+    pub ssh_session: Option<Arc<SshSession>>,
     pub ssh_config: Option<SshConnectConfig>,
     pub conn_state: PaneConnState,
     pub reconnect_backoff: ReconnectBackoff,
@@ -102,6 +139,23 @@ pub struct AppController {
     pub settings: AppSettings,
     pub workspaces: Vec<WorkspaceProfile>,
     pub hosts: Vec<Host>,
+    pub tunnels: Vec<TunnelConfig>,
+    pub tunnel_manager: TunnelManager,
+    pub tunnel_errors: HashMap<String, String>,
+    pub sftp_clients: HashMap<PaneId, SftpClient>,
+    pub sftp_last_dirs: HashMap<PaneId, String>,
+    pub sftp_opening: HashSet<PaneId>,
+    pub transfer_queue: TransferQueue,
+    pub completed_transfer_ids: HashSet<String>,
+    pub remote_edit: Option<Arc<RemoteEditManager>>,
+    pub ft_active_pane: Option<PaneId>,
+    pub ft_local_dir: PathBuf,
+    pub ft_remote_dir: String,
+    pub ft_local_entries: Vec<FileEntryInfo>,
+    pub ft_remote_entries: Vec<FileEntryInfo>,
+    pub ft_connecting: bool,
+    pub ft_reconnecting: bool,
+    pub ft_error: Option<String>,
     pub tabs: Vec<TabState>,
     pub active_tab_by_ws: HashMap<String, TabId>,
     pub panes: HashMap<PaneId, PaneState>,
@@ -138,10 +192,15 @@ impl AppController {
         let mut settings = settings;
         settings.active_workspace_id = active_ws.clone();
 
-        let hosts = store
+        let (hosts, tunnels) = store
             .lock()
             .ok()
-            .and_then(|s| s.list_hosts(&active_ws).ok())
+            .map(|s| {
+                (
+                    s.list_hosts(&active_ws).unwrap_or_default(),
+                    s.list_tunnels_for_workspace(&active_ws).unwrap_or_default(),
+                )
+            })
             .unwrap_or_default();
 
         let rasterizer = TerminalRasterizer::new(
@@ -151,6 +210,36 @@ impl AppController {
             2.0,
         );
         let (msg_tx, msg_rx) = mpsc::unbounded_channel();
+        let wake_cb: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>> = Arc::new(Mutex::new(None));
+        let wake_pending = Arc::new(AtomicBool::new(false));
+
+        let transfer_queue = TransferQueue::with_handle(
+            usize::from(settings.transfer_concurrency.max(1)),
+            runtime.handle().clone(),
+        );
+        {
+            let tx = msg_tx.clone();
+            let wcb = wake_cb.clone();
+            let wp = wake_pending.clone();
+            transfer_queue.set_on_change(move || {
+                let _ = tx.send(RuntimeMessage::TransferQueueUpdated);
+                trigger_wake(&wcb, &wp);
+            });
+        }
+
+        let remote_edit = {
+            let tx = msg_tx.clone();
+            let wcb = wake_cb.clone();
+            let wp = wake_pending.clone();
+            RemoteEditManager::with_handle(true, runtime.handle().clone(), move |event| {
+                let _ = tx.send(RuntimeMessage::RemoteEdit { event });
+                trigger_wake(&wcb, &wp);
+            })
+            .ok()
+            .map(Arc::new)
+        };
+
+        let ft_local_dir = resolve_default_local_dir(&settings.default_local_dir);
 
         Self {
             store,
@@ -158,6 +247,23 @@ impl AppController {
             settings,
             workspaces,
             hosts,
+            tunnels,
+            tunnel_manager: TunnelManager::new(),
+            tunnel_errors: HashMap::new(),
+            sftp_clients: HashMap::new(),
+            sftp_last_dirs: HashMap::new(),
+            sftp_opening: HashSet::new(),
+            transfer_queue,
+            completed_transfer_ids: HashSet::new(),
+            remote_edit,
+            ft_active_pane: None,
+            ft_local_dir,
+            ft_remote_dir: String::new(),
+            ft_local_entries: Vec::new(),
+            ft_remote_entries: Vec::new(),
+            ft_connecting: false,
+            ft_reconnecting: false,
+            ft_error: None,
             tabs: Vec::new(),
             active_tab_by_ws: HashMap::new(),
             panes: HashMap::new(),
@@ -170,8 +276,8 @@ impl AppController {
             rasterizer,
             msg_tx,
             msg_rx,
-            wake_cb: Arc::new(Mutex::new(None)),
-            wake_pending: Arc::new(AtomicBool::new(false)),
+            wake_cb,
+            wake_pending,
             next_tab_id: 1,
             next_pane_id: 1,
             ui_dirty: true,
@@ -271,6 +377,7 @@ impl AppController {
             env_tag: EnvTag::None,
             engine,
             transport,
+            ssh_session: None,
             ssh_config: None,
             conn_state,
             reconnect_backoff: ReconnectBackoff::new(),
@@ -339,6 +446,7 @@ impl AppController {
             env_tag: EnvTag::None,
             engine,
             transport,
+            ssh_session: None,
             ssh_config: None,
             conn_state,
             reconnect_backoff: ReconnectBackoff::new(),
@@ -395,6 +503,7 @@ impl AppController {
             env_tag,
             engine,
             transport: None,
+            ssh_session: None,
             ssh_config: Some(cfg.clone()),
             conn_state: PaneConnState::Connecting,
             reconnect_backoff: ReconnectBackoff::new(),
@@ -500,12 +609,38 @@ impl AppController {
         self.ui_dirty = true;
     }
 
-    pub fn close_pane(&mut self, pane_id: PaneId) {
-        if let Some(mut pane) = self.panes.remove(&pane_id)
-            && let Some(ref transport) = pane.transport.take()
-        {
-            transport.close();
+    fn cleanup_closed_pane(&mut self, pane_id: PaneId, host_id: Option<String>) {
+        self.sftp_clients.remove(&pane_id);
+        self.sftp_last_dirs.remove(&pane_id);
+        self.sftp_opening.remove(&pane_id);
+        if let Some(ref mgr) = self.remote_edit {
+            mgr.close_session(&pane_id.to_string());
         }
+        if self.ft_active_pane == Some(pane_id) {
+            self.ft_active_pane = None;
+            self.ft_remote_dir.clear();
+            self.ft_remote_entries.clear();
+            self.ft_connecting = false;
+            self.ft_reconnecting = false;
+        }
+        if let Some(hid) = host_id
+            && self.find_connected_ssh_for_host(&hid).is_none()
+        {
+            self.spawn_stop_host_tunnels(hid);
+        }
+    }
+
+    pub fn close_pane(&mut self, pane_id: PaneId) {
+        let closed_host_id = if let Some(mut pane) = self.panes.remove(&pane_id) {
+            pane.ssh_session = None;
+            if let Some(ref transport) = pane.transport.take() {
+                transport.close();
+            }
+            pane.host_id
+        } else {
+            None
+        };
+        self.cleanup_closed_pane(pane_id, closed_host_id);
         let Some(tab_idx) = self
             .tabs
             .iter()
@@ -537,11 +672,16 @@ impl AppController {
         };
         let removed = self.tabs.remove(idx);
         for pid in removed.tree.pane_ids() {
-            if let Some(mut pane) = self.panes.remove(&pid)
-                && let Some(transport) = pane.transport.take()
-            {
-                transport.close();
-            }
+            let closed_host_id = if let Some(mut pane) = self.panes.remove(&pid) {
+                pane.ssh_session = None;
+                if let Some(transport) = pane.transport.take() {
+                    transport.close();
+                }
+                pane.host_id
+            } else {
+                None
+            };
+            self.cleanup_closed_pane(pid, closed_host_id);
         }
         if self.active_tab_by_ws.get(&removed.workspace_id) == Some(&tab_id) {
             let next = self
@@ -564,12 +704,19 @@ impl AppController {
         }
         self.settings.active_workspace_id = workspace_id.to_string();
         self.save_settings();
-        self.hosts = self
+        let (hosts, tunnels) = self
             .store
             .lock()
             .ok()
-            .and_then(|s| s.list_hosts(workspace_id).ok())
+            .map(|s| {
+                (
+                    s.list_hosts(workspace_id).unwrap_or_default(),
+                    s.list_tunnels_for_workspace(workspace_id).unwrap_or_default(),
+                )
+            })
             .unwrap_or_default();
+        self.hosts = hosts;
+        self.tunnels = tunnels;
         if self.active_tab_id().is_none() {
             self.open_local_tab(None, None);
         }
@@ -642,19 +789,41 @@ impl AppController {
                         }
                     }
                     SessionEvent::Disconnected(err) => {
+                        let mut disconnected_host: Option<String> = None;
+                        let mut is_reconnecting = false;
                         if let Some(pane) = self.panes.get_mut(&pane_id) {
                             pane.transport = None;
+                            pane.ssh_session = None;
+                            disconnected_host = pane.host_id.clone();
                             if pane.ssh_config.is_some() && self.settings.auto_reconnect {
                                 let (attempt, delay) = pane.reconnect_backoff.next_delay();
                                 pane.conn_state = PaneConnState::Reconnecting;
                                 pane.reconnect_attempt = attempt;
                                 pane.reconnect_at = Some(Instant::now() + delay);
                                 pane.last_error = err;
+                                is_reconnecting = true;
                             } else {
                                 pane.conn_state = PaneConnState::Disconnected;
                                 pane.last_error = err;
                             }
                             self.ui_dirty = true;
+                        }
+                        if let Some(client) = self.sftp_clients.remove(&pane_id) {
+                            let last = client.last_remote_dir();
+                            self.sftp_last_dirs.insert(pane_id, last.clone());
+                            if let Some(ref hid) = disconnected_host {
+                                self.persist_host_remote_dir(hid, &last);
+                            }
+                        }
+                        self.sftp_opening.remove(&pane_id);
+                        if self.ft_active_pane == Some(pane_id) {
+                            self.ft_reconnecting = is_reconnecting;
+                            self.ft_connecting = false;
+                        }
+                        if let Some(hid) = disconnected_host
+                            && self.find_connected_ssh_for_host(&hid).is_none()
+                        {
+                            self.spawn_stop_host_tunnels(hid);
                         }
                     }
                     SessionEvent::OsDetected {
@@ -681,13 +850,37 @@ impl AppController {
                     }
                 },
                 RuntimeMessage::SshConnected { pane_id, session } => {
+                    let mut connected_host: Option<String> = None;
                     if let Some(pane) = self.panes.get_mut(&pane_id) {
-                        pane.transport = Some(session);
+                        pane.ssh_session = Some(session.clone());
+                        pane.transport = Some(session.clone());
                         pane.conn_state = PaneConnState::Connected;
                         pane.reconnect_backoff.reset();
                         pane.reconnect_at = None;
                         pane.last_error = None;
+                        connected_host = pane.host_id.clone();
                         self.ui_dirty = true;
+                    }
+                    // Auto-reopen SFTP into saved last_remote_dir if this pane previously had SFTP open.
+                    if self.sftp_last_dirs.contains_key(&pane_id)
+                        || self.ft_active_pane == Some(pane_id)
+                    {
+                        self.ensure_sftp_for_pane(pane_id);
+                    }
+                    // Auto-start any enabled saved tunnels for this host.
+                    if let Some(hid) = connected_host {
+                        let enabled_for_host: Vec<TunnelConfig> = self
+                            .tunnels
+                            .iter()
+                            .filter(|t| t.host_id == hid && t.enabled)
+                            .cloned()
+                            .collect();
+                        if !enabled_for_host.is_empty() {
+                            for t in &enabled_for_host {
+                                self.tunnel_errors.remove(&t.id);
+                            }
+                            self.spawn_start_host_tunnels(enabled_for_host, session);
+                        }
                     }
                 }
                 RuntimeMessage::SshConnectFailed { pane_id, error } => {
@@ -707,6 +900,138 @@ impl AppController {
                         pane.pending_host_key = Some((prompt.request, prompt.responder));
                         self.ui_dirty = true;
                     }
+                }
+                RuntimeMessage::SftpReady {
+                    pane_id,
+                    client,
+                    path,
+                    entries,
+                } => {
+                    self.sftp_opening.remove(&pane_id);
+                    if !self.panes.contains_key(&pane_id) {
+                        continue;
+                    }
+                    if let Some(ref mgr) = self.remote_edit {
+                        mgr.update_session_client(&pane_id.to_string(), client.clone());
+                    }
+                    self.sftp_clients.insert(pane_id, client);
+                    self.sftp_last_dirs.insert(pane_id, path.clone());
+                    if let Some(hid) = self.panes.get(&pane_id).and_then(|p| p.host_id.clone()) {
+                        self.persist_host_remote_dir(&hid, &path);
+                    }
+                    if self.ft_active_pane == Some(pane_id) {
+                        self.ft_remote_dir = path;
+                        self.ft_remote_entries = entries;
+                        self.ft_connecting = false;
+                        self.ft_reconnecting = false;
+                        self.ft_error = None;
+                    }
+                    self.ui_dirty = true;
+                }
+                RuntimeMessage::SftpListed {
+                    pane_id,
+                    path,
+                    entries,
+                } => {
+                    self.sftp_last_dirs.insert(pane_id, path.clone());
+                    if let Some(hid) = self.panes.get(&pane_id).and_then(|p| p.host_id.clone()) {
+                        self.persist_host_remote_dir(&hid, &path);
+                    }
+                    if self.ft_active_pane == Some(pane_id) {
+                        self.ft_remote_dir = path;
+                        self.ft_remote_entries = entries;
+                        self.ft_connecting = false;
+                        self.ft_error = None;
+                    }
+                    self.ui_dirty = true;
+                }
+                RuntimeMessage::SftpError { pane_id, error } => {
+                    self.sftp_opening.remove(&pane_id);
+                    if self.ft_active_pane == Some(pane_id) {
+                        self.ft_connecting = false;
+                        self.ft_error = Some(error);
+                    }
+                    self.ui_dirty = true;
+                }
+                RuntimeMessage::SftpOpDone {
+                    pane_id,
+                    refresh_remote,
+                    error,
+                } => {
+                    if let Some(err) = error {
+                        if self.ft_active_pane == Some(pane_id) {
+                            self.ft_error = Some(err);
+                        }
+                    } else if refresh_remote && self.ft_active_pane == Some(pane_id) {
+                        self.ft_error = None;
+                        self.spawn_remote_list(pane_id, self.ft_remote_dir.clone());
+                    }
+                    self.ui_dirty = true;
+                }
+                RuntimeMessage::RemoteEdit { event } => {
+                    match event {
+                        RemoteEditEvent::Error {
+                            session_id,
+                            message,
+                            ..
+                        } => {
+                            if self.ft_active_pane.map(|p| p.to_string()).as_deref()
+                                == Some(session_id.as_str())
+                            {
+                                self.ft_error = Some(format!("Remote edit failed: {message}"));
+                            }
+                        }
+                        RemoteEditEvent::Saved { session_id, .. } => {
+                            if let Ok(pid) = session_id.parse::<PaneId>()
+                                && self.ft_active_pane == Some(pid)
+                                && !self.ft_remote_dir.is_empty()
+                            {
+                                self.spawn_remote_list(pid, self.ft_remote_dir.clone());
+                            }
+                        }
+                        RemoteEditEvent::Opened { .. } | RemoteEditEvent::Uploading { .. } => {}
+                    }
+                    self.ui_dirty = true;
+                }
+                RuntimeMessage::TunnelStateChanged { tunnel_id, error } => {
+                    if let Some(tid) = tunnel_id {
+                        if let Some(err) = error {
+                            self.tunnel_errors.insert(tid, err);
+                        } else {
+                            self.tunnel_errors.remove(&tid);
+                        }
+                    }
+                    self.ui_dirty = true;
+                }
+                RuntimeMessage::TransferQueueUpdated => {
+                    let snaps = self.transfer_queue.snapshots();
+                    let active_ids: HashSet<String> =
+                        snaps.iter().map(|s| s.id.clone()).collect();
+                    self.completed_transfer_ids
+                        .retain(|id| active_ids.contains(id));
+
+                    let mut refresh_local = false;
+                    let mut refresh_remote = false;
+                    for snap in &snaps {
+                        if snap.status == TransferStatus::Done
+                            && self.completed_transfer_ids.insert(snap.id.clone())
+                        {
+                            match snap.direction {
+                                TransferDirection::Upload => refresh_remote = true,
+                                TransferDirection::Download => refresh_local = true,
+                            }
+                        }
+                    }
+                    if refresh_local {
+                        self.refresh_local_entries();
+                    }
+                    if refresh_remote
+                        && let Some(pid) = self.ft_active_pane
+                        && !self.ft_remote_dir.is_empty()
+                    {
+                        self.spawn_remote_list(pid, self.ft_remote_dir.clone());
+                    }
+                    self.ui_dirty = true;
                 }
             }
         }
@@ -819,22 +1144,32 @@ impl AppController {
         if self.ui_dirty {
             self.ui_dirty = false;
             self.sync_ui(app);
-        } else if !updated_pane_ids.is_empty() {
-            // Fast path: update ONLY the changed pane frame in-place without rebuilding models,
-            // sidebar, tabs, or recreating FocusScope instances.
-            let count = self.pane_model.row_count();
-            for idx in 0..count {
-                if let Some(mut item) = self.pane_model.row_data(idx) {
-                    let pid = item.id as u64;
-                    if updated_pane_ids.contains(&pid)
-                        && let Some(p) = self.panes.get(&pid)
-                    {
-                        item.frame = p.frame.clone();
-                        item.frame_width = p.frame_w;
-                        item.frame_height = p.frame_h;
-                        self.pane_model.set_row_data(idx, item);
+        } else {
+            if !updated_pane_ids.is_empty() {
+                // Fast path: update ONLY the changed pane frame in-place without rebuilding models,
+                // sidebar, tabs, or recreating FocusScope instances.
+                let count = self.pane_model.row_count();
+                for idx in 0..count {
+                    if let Some(mut item) = self.pane_model.row_data(idx) {
+                        let pid = item.id as u64;
+                        if updated_pane_ids.contains(&pid)
+                            && let Some(p) = self.panes.get(&pid)
+                        {
+                            item.frame = p.frame.clone();
+                            item.frame_width = p.frame_w;
+                            item.frame_height = p.frame_h;
+                            self.pane_model.set_row_data(idx, item);
+                        }
                     }
                 }
+            }
+            // Keep live active connection counts fresh while the Tunnels panel is visible.
+            let sh = app.global::<Shell>();
+            if sh.get_overlay() == 6
+                && sh.get_active_tool_panel() == 1
+                && self.tunnel_manager.active_count() > 0
+            {
+                self.sync_tunnels_ui(app);
             }
         }
     }
@@ -857,6 +1192,7 @@ impl AppController {
             ToolPanelPlacement::Sidebar => 0,
             ToolPanelPlacement::Modal => 1,
         });
+        shell.set_tunnels_active(self.tunnel_manager.active_count() as i32);
         if let Some(ws) = self.active_workspace() {
             shell.set_active_workspace_name(ws.name.clone().into());
             shell.set_active_workspace_color(parse_hex_color(&ws.badge_color));
@@ -1043,8 +1379,10 @@ impl AppController {
             ws_g.set_dividers(ModelRc::new(VecModel::from(Vec::<DividerItem>::new())));
         }
 
-        // 3. Flattened Sidebar rows
+        // 3. Flattened Sidebar rows & Phase 2 tool panels
         self.sync_sidebar(app);
+        self.sync_file_transfer_ui(app);
+        self.sync_tunnels_ui(app);
     }
 
     pub fn sync_sidebar(&self, app: &AppWindow) {
@@ -1152,6 +1490,37 @@ impl AppController {
                 has_switch: false,
                 switch_on: false,
             });
+
+            // File Transfer section lists ONLY currently connected SSH panes.
+            for (pid, label, subtitle) in self.connected_ssh_panes() {
+                let detail = self
+                    .sftp_last_dirs
+                    .get(&pid)
+                    .cloned()
+                    .unwrap_or_else(|| subtitle.clone());
+                if !filter.is_empty()
+                    && !label.to_ascii_lowercase().contains(&filter)
+                    && !detail.to_ascii_lowercase().contains(&filter)
+                {
+                    continue;
+                }
+                let rid = format!("sftp-pane:{pid}");
+                rows.push(SidebarRow {
+                    id: rid.clone().into(),
+                    kind: 3,
+                    depth: 0,
+                    label: label.into(),
+                    detail: detail.into(),
+                    icon: icons.get_file_transfer(),
+                    has_icon: true,
+                    expandable: false,
+                    expanded: false,
+                    selected: self.selected_sidebar_id.as_deref() == Some(rid.as_str()),
+                    has_switch: false,
+                    switch_on: false,
+                });
+            }
+
             rows.push(SidebarRow {
                 id: "tunnels".into(),
                 kind: 0,
@@ -1166,6 +1535,34 @@ impl AppController {
                 has_switch: false,
                 switch_on: false,
             });
+
+            for t in &self.tunnels {
+                let host_name = self.host_name_for_id(&t.host_id);
+                let label = format_tunnel_short_label(t);
+                if !filter.is_empty()
+                    && !label.to_ascii_lowercase().contains(&filter)
+                    && !host_name.to_ascii_lowercase().contains(&filter)
+                {
+                    continue;
+                }
+                let status = self.tunnel_manager.status(&t.id);
+                let rid = format!("tunnel:{}", t.id);
+                rows.push(SidebarRow {
+                    id: rid.clone().into(),
+                    kind: 5,
+                    depth: 0,
+                    label: label.into(),
+                    detail: host_name.into(),
+                    icon: icons.get_tunnel(),
+                    has_icon: true,
+                    expandable: false,
+                    expanded: false,
+                    selected: self.selected_sidebar_id.as_deref() == Some(rid.as_str()),
+                    has_switch: true,
+                    switch_on: status.active,
+                });
+            }
+
             rows.push(SidebarRow {
                 id: "snippets".into(),
                 kind: 0,
@@ -1233,6 +1630,9 @@ impl AppController {
         s.set_copy_on_select(self.settings.copy_on_select);
         s.set_keepalive_seconds(i32::from(self.settings.default_keepalive_secs));
         s.set_auto_reconnect(self.settings.auto_reconnect);
+        s.set_default_local_dir(self.settings.default_local_dir.clone().into());
+        s.set_transfer_concurrency(i32::from(self.settings.transfer_concurrency));
+        s.set_default_bind_addr(self.settings.default_bind_addr.clone().into());
         self.apply_bg_image_to_ui(app);
 
         let is_dark = self.effective_is_dark();
@@ -1290,6 +1690,8 @@ impl AppController {
         let actions = [
             ("act:new-local", "New local terminal", "Open local shell tab", "Action", "⌘T", icons.get_local_terminal()),
             ("act:quick-connect", "New connection", "Connect via SSH, Serial, or Local", "Action", "", icons.get_plus()),
+            ("act:file-transfer", "Open File Transfer", "Dual-panel SFTP browser and queue", "Tool", "", icons.get_file_transfer()),
+            ("act:tunnels", "Open Tunnels", "Manage -L / -R / -D port forwarding", "Tool", "", icons.get_tunnel()),
             ("act:split-right", "Split right", "Split active pane vertically", "Action", "⌘D", icons.get_split_right()),
             ("act:split-down", "Split down", "Split active pane horizontally", "Action", "⇧⌘D", icons.get_split_down()),
             ("act:toggle-layout", "Toggle Flush / Islands layout", "Switch workspace layout style", "Action", "", icons.get_layout_mode()),
@@ -1760,10 +2162,14 @@ impl AppController {
     }
 
     pub fn delete_host_from_modal(&mut self, app: &AppWindow, host_id: &str) {
+        self.spawn_stop_host_tunnels(host_id.to_string());
         if let Ok(store) = self.store.lock() {
             let _ = store.delete_host(host_id);
         }
         self.hosts.retain(|h| h.id != host_id);
+        self.tunnels.retain(|t| t.host_id != host_id);
+        self.tunnel_errors
+            .retain(|tid, _| self.tunnels.iter().any(|t| &t.id == tid));
         app.global::<Shell>().set_overlay(0);
         self.ui_dirty = true;
     }
@@ -1957,6 +2363,1179 @@ impl AppController {
         ov.set_qc_save(true);
         ov.set_qc_error(String::new().into());
         true
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2: Dual-Panel File Transfer (SFTP) & Background Transfer Queue
+    // -----------------------------------------------------------------------
+
+    pub fn connected_ssh_panes(&self) -> Vec<(PaneId, String, String)> {
+        let mut out: Vec<(PaneId, String, String)> = self
+            .panes
+            .values()
+            .filter(|p| p.ssh_session.is_some() && p.conn_state == PaneConnState::Connected)
+            .map(|p| (p.id, p.title.clone(), p.subtitle.clone()))
+            .collect();
+        out.sort_by_key(|(id, _, _)| *id);
+        out
+    }
+
+    fn host_name_for_id(&self, host_id: &str) -> String {
+        self.hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .map(|h| h.name.clone())
+            .unwrap_or_else(|| host_id.to_string())
+    }
+
+    pub fn find_connected_ssh_for_host(&self, host_id: &str) -> Option<Arc<SshSession>> {
+        self.panes
+            .values()
+            .find(|p| {
+                p.host_id.as_deref() == Some(host_id)
+                    && p.conn_state == PaneConnState::Connected
+                    && p.ssh_session.is_some()
+            })
+            .and_then(|p| p.ssh_session.clone())
+    }
+
+    fn persist_host_remote_dir(&mut self, host_id: &str, remote_dir: &str) {
+        if let Ok(store) = self.store.lock() {
+            let _ = store.update_host_last_dirs(host_id, Some(remote_dir), None);
+        }
+        if let Some(h) = self.hosts.iter_mut().find(|h| h.id == host_id) {
+            h.last_remote_dir = Some(remote_dir.to_string());
+        }
+    }
+
+    fn persist_host_local_dir(&mut self, host_id: &str, local_dir: &str) {
+        if let Ok(store) = self.store.lock() {
+            let _ = store.update_host_last_dirs(host_id, None, Some(local_dir));
+        }
+        if let Some(h) = self.hosts.iter_mut().find(|h| h.id == host_id) {
+            h.last_local_dir = Some(local_dir.to_string());
+        }
+    }
+
+    pub fn rebuild_transfer_queue_if_idle(&mut self) {
+        if self.transfer_queue.snapshots().is_empty() {
+            let queue = TransferQueue::with_handle(
+                usize::from(self.settings.transfer_concurrency.max(1)),
+                self.runtime.handle().clone(),
+            );
+            let tx = self.msg_tx.clone();
+            let (wcb, wp) = self.wake_handle();
+            queue.set_on_change(move || {
+                let _ = tx.send(RuntimeMessage::TransferQueueUpdated);
+                trigger_wake(&wcb, &wp);
+            });
+            self.transfer_queue = queue;
+        }
+    }
+
+    pub fn refresh_local_entries(&mut self) {
+        match list_local_dir(&self.ft_local_dir) {
+            Ok(entries) => {
+                self.ft_local_entries = entries;
+            }
+            Err(e) => {
+                self.ft_error = Some(format!("Local folder error: {e}"));
+            }
+        }
+    }
+
+    pub fn open_tool_panel(&mut self, app: &AppWindow, idx: i32) {
+        let clamped = idx.clamp(0, 2);
+        match clamped {
+            0 => self.open_file_transfer_panel(app, None),
+            1 => self.open_tunnels_panel(app, false),
+            _ => {
+                app.global::<Shell>().set_active_tool_panel(clamped);
+                self.sync_file_transfer_ui(app);
+                self.sync_tunnels_ui(app);
+                app.global::<Shell>().set_overlay(6);
+            }
+        }
+    }
+
+    pub fn open_file_transfer_panel(&mut self, app: &AppWindow, preferred_pane: Option<PaneId>) {
+        self.refresh_local_entries();
+        let connected = self.connected_ssh_panes();
+
+        let target = preferred_pane
+            .filter(|pid| self.panes.get(pid).and_then(|p| p.ssh_session.as_ref()).is_some())
+            .or_else(|| {
+                self.ft_active_pane.filter(|pid| {
+                    self.panes
+                        .get(pid)
+                        .map(|p| p.ssh_config.is_some())
+                        .unwrap_or(false)
+                })
+            })
+            .or_else(|| {
+                self.active_tab_id()
+                    .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
+                    .map(|t| t.focused_pane)
+                    .filter(|pid| connected.iter().any(|(id, _, _)| id == pid))
+            })
+            .or_else(|| connected.first().map(|(id, _, _)| *id));
+
+        if let Some(pid) = target {
+            if self.ft_active_pane != Some(pid) {
+                self.ft_active_pane = Some(pid);
+                self.ft_remote_entries.clear();
+                self.ft_remote_dir = self.sftp_last_dirs.get(&pid).cloned().unwrap_or_default();
+                self.ft_error = None;
+            }
+            self.ensure_sftp_for_pane(pid);
+        } else {
+            self.ft_active_pane = None;
+            self.ft_remote_dir.clear();
+            self.ft_remote_entries.clear();
+            self.ft_connecting = false;
+            self.ft_reconnecting = false;
+        }
+
+        let sh = app.global::<Shell>();
+        sh.set_active_tool_panel(0);
+        self.sync_file_transfer_ui(app);
+        self.sync_tunnels_ui(app);
+        sh.set_overlay(6);
+    }
+
+    pub fn open_tunnels_panel(&mut self, app: &AppWindow, open_new_form: bool) {
+        self.sync_tunnels_ui(app);
+        if open_new_form {
+            let tg = app.global::<Tunnels>();
+            tg.set_editing_id(String::new().into());
+            tg.set_form_kind(0);
+            let bind_addr = if self.settings.default_bind_addr.trim().is_empty() {
+                "127.0.0.1".to_string()
+            } else {
+                self.settings.default_bind_addr.trim().to_string()
+            };
+            tg.set_form_bind_addr(bind_addr.into());
+            tg.set_form_bind_port("8080".into());
+            tg.set_form_target_host("127.0.0.1".into());
+            tg.set_form_target_port("80".into());
+            tg.set_form_error(String::new().into());
+            if tg.get_form_host_id().is_empty()
+                && let Some(first_ssh) = self.hosts.iter().find(|h| h.protocol == Protocol::Ssh)
+            {
+                tg.set_form_host_id(first_ssh.id.clone().into());
+            }
+            tg.set_form_open(true);
+        }
+        let sh = app.global::<Shell>();
+        sh.set_active_tool_panel(1);
+        sh.set_overlay(6);
+    }
+
+    pub fn ft_select_session(&mut self, session_id: &str) {
+        let Ok(pid) = session_id.trim().parse::<PaneId>() else {
+            return;
+        };
+        if !self.panes.contains_key(&pid) {
+            return;
+        }
+        self.ft_active_pane = Some(pid);
+        self.ft_error = None;
+        self.ft_remote_entries.clear();
+        self.ft_remote_dir = self.sftp_last_dirs.get(&pid).cloned().unwrap_or_default();
+        self.ensure_sftp_for_pane(pid);
+        self.ui_dirty = true;
+    }
+
+    pub fn ensure_sftp_for_pane(&mut self, pane_id: PaneId) {
+        if let Some(client) = self.sftp_clients.get(&pane_id) {
+            let dir = self
+                .sftp_last_dirs
+                .get(&pane_id)
+                .cloned()
+                .unwrap_or_else(|| client.last_remote_dir());
+            self.spawn_remote_list(pane_id, dir);
+            return;
+        }
+        if self.sftp_opening.contains(&pane_id) {
+            if self.ft_active_pane == Some(pane_id) {
+                self.ft_connecting = true;
+            }
+            return;
+        }
+        let Some(pane) = self.panes.get(&pane_id) else {
+            return;
+        };
+        let Some(ssh) = pane.ssh_session.clone() else {
+            if self.ft_active_pane == Some(pane_id) {
+                self.ft_reconnecting = pane.conn_state == PaneConnState::Reconnecting;
+                self.ft_connecting = false;
+            }
+            return;
+        };
+
+        let initial_dir = self
+            .sftp_last_dirs
+            .get(&pane_id)
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                pane.host_id
+                    .as_deref()
+                    .and_then(|hid| self.hosts.iter().find(|h| h.id == hid))
+                    .map(|h| SftpClient::initial_dir_for_host(h).to_string())
+            })
+            .unwrap_or_else(|| ".".to_string());
+
+        self.sftp_opening.insert(pane_id);
+        if self.ft_active_pane == Some(pane_id) {
+            self.ft_connecting = true;
+            self.ft_error = None;
+        }
+
+        let msg_tx = self.msg_tx.clone();
+        let (wake_cb, wake_pending) = self.wake_handle();
+        self.runtime.spawn(async move {
+            let handle = ssh.handle();
+            let outcome = async {
+                let stream = open_sftp_stream(&handle)
+                    .await
+                    .map_err(|e| format!("Failed to open SFTP subsystem: {e}"))?;
+                let client = SftpClient::from_stream(stream)
+                    .await
+                    .map_err(|e| format!("SFTP initialization failed: {e}"))?;
+                let (path, entries) = match client.list_dir(&initial_dir).await {
+                    Ok(res) => res,
+                    Err(_) if initial_dir != "." => client
+                        .list_dir(".")
+                        .await
+                        .map_err(|e| format!("Failed to list remote folder: {e}"))?,
+                    Err(e) => return Err(format!("Failed to list remote folder: {e}")),
+                };
+                Ok::<_, String>((client, path, entries))
+            }
+            .await;
+
+            match outcome {
+                Ok((client, path, entries)) => {
+                    let _ = msg_tx.send(RuntimeMessage::SftpReady {
+                        pane_id,
+                        client,
+                        path,
+                        entries,
+                    });
+                }
+                Err(error) => {
+                    let _ = msg_tx.send(RuntimeMessage::SftpError { pane_id, error });
+                }
+            }
+            trigger_wake(&wake_cb, &wake_pending);
+        });
+    }
+
+    fn spawn_remote_list(&mut self, pane_id: PaneId, path: String) {
+        let Some(client) = self.sftp_clients.get(&pane_id).cloned() else {
+            return;
+        };
+        if self.ft_active_pane == Some(pane_id) {
+            self.ft_connecting = true;
+        }
+        let msg_tx = self.msg_tx.clone();
+        let (wake_cb, wake_pending) = self.wake_handle();
+        self.runtime.spawn(async move {
+            let target = if path.trim().is_empty() {
+                ".".to_string()
+            } else {
+                path
+            };
+            match client.list_dir(&target).await {
+                Ok((canon, entries)) => {
+                    let _ = msg_tx.send(RuntimeMessage::SftpListed {
+                        pane_id,
+                        path: canon,
+                        entries,
+                    });
+                }
+                Err(e) => {
+                    let _ = msg_tx.send(RuntimeMessage::SftpError {
+                        pane_id,
+                        error: format!("Remote list failed: {e}"),
+                    });
+                }
+            }
+            trigger_wake(&wake_cb, &wake_pending);
+        });
+    }
+
+    pub fn ft_navigate_local(&mut self, target: &str) {
+        let trimmed = target.trim();
+        let next = if trimmed.is_empty() {
+            self.ft_local_dir.clone()
+        } else if trimmed == ".." {
+            self.ft_local_dir
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.ft_local_dir.clone())
+        } else {
+            let expanded = expand_local_tilde(trimmed);
+            if expanded.is_absolute() {
+                normalize_local_path(&expanded)
+            } else {
+                normalize_local_path(&self.ft_local_dir.join(expanded))
+            }
+        };
+
+        match list_local_dir(&next) {
+            Ok(entries) => {
+                let canon = std::fs::canonicalize(&next).unwrap_or(next);
+                self.ft_local_dir = canon.clone();
+                self.ft_local_entries = entries;
+                self.ft_error = None;
+                if let Some(pid) = self.ft_active_pane
+                    && let Some(hid) = self.panes.get(&pid).and_then(|p| p.host_id.clone())
+                {
+                    self.persist_host_local_dir(&hid, &canon.to_string_lossy());
+                }
+            }
+            Err(e) => {
+                self.ft_error = Some(format!("Cannot open local folder: {e}"));
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    pub fn ft_navigate_remote(&mut self, target: &str) {
+        let Some(pid) = self.ft_active_pane else {
+            return;
+        };
+        if !self.sftp_clients.contains_key(&pid) {
+            self.ensure_sftp_for_pane(pid);
+            return;
+        }
+        let trimmed = target.trim();
+        let next = if trimmed.is_empty() {
+            if self.ft_remote_dir.is_empty() {
+                ".".to_string()
+            } else {
+                self.ft_remote_dir.clone()
+            }
+        } else if trimmed == ".." {
+            parent_remote_path(&self.ft_remote_dir).unwrap_or_else(|| "/".to_string())
+        } else if trimmed == "~" {
+            ".".to_string()
+        } else if trimmed.starts_with('/') {
+            normalize_remote_path(trimmed)
+        } else {
+            join_remote_path(&self.ft_remote_dir, trimmed)
+        };
+        self.ft_error = None;
+        self.spawn_remote_list(pid, next);
+        self.ui_dirty = true;
+    }
+
+    pub fn ft_refresh(&mut self) {
+        self.ft_error = None;
+        self.refresh_local_entries();
+        if let Some(pid) = self.ft_active_pane {
+            if self.sftp_clients.contains_key(&pid) {
+                let dir = if self.ft_remote_dir.is_empty() {
+                    ".".to_string()
+                } else {
+                    self.ft_remote_dir.clone()
+                };
+                self.spawn_remote_list(pid, dir);
+            } else {
+                self.ensure_sftp_for_pane(pid);
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    pub fn ft_upload_file(&mut self, local_path_str: &str) {
+        let local_path_str = local_path_str.trim();
+        if local_path_str.is_empty() {
+            return;
+        }
+        let Some(pid) = self.ft_active_pane else {
+            self.ft_error = Some("Select a connected SSH session first".to_string());
+            self.ui_dirty = true;
+            return;
+        };
+        let Some(client) = self.sftp_clients.get(&pid).cloned() else {
+            self.ft_error = Some("SFTP session is not ready yet".to_string());
+            self.ui_dirty = true;
+            return;
+        };
+        let local_path = PathBuf::from(local_path_str);
+        let Some(filename) = local_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+        else {
+            self.ft_error = Some("Invalid local file path".to_string());
+            self.ui_dirty = true;
+            return;
+        };
+        let remote_dir = if self.ft_remote_dir.is_empty() {
+            client.last_remote_dir()
+        } else {
+            self.ft_remote_dir.clone()
+        };
+        let remote_dest = join_remote_path(&remote_dir, &filename);
+        self.transfer_queue
+            .enqueue_upload(client, local_path, remote_dest);
+        self.ft_error = None;
+        self.ui_dirty = true;
+    }
+
+    pub fn ft_download_file(&mut self, remote_path_str: &str) {
+        let remote_path_str = remote_path_str.trim();
+        if remote_path_str.is_empty() {
+            return;
+        }
+        let Some(pid) = self.ft_active_pane else {
+            self.ft_error = Some("Select a connected SSH session first".to_string());
+            self.ui_dirty = true;
+            return;
+        };
+        let Some(client) = self.sftp_clients.get(&pid).cloned() else {
+            self.ft_error = Some("SFTP session is not ready yet".to_string());
+            self.ui_dirty = true;
+            return;
+        };
+        let filename = remote_path_str
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if filename.is_empty() {
+            self.ft_error = Some("Invalid remote file path".to_string());
+            self.ui_dirty = true;
+            return;
+        }
+        let local_dest = self.ft_local_dir.join(filename);
+        self.transfer_queue
+            .enqueue_download(client, remote_path_str.to_string(), local_dest);
+        self.ft_error = None;
+        self.ui_dirty = true;
+    }
+
+    pub fn ft_edit_remote_file(&mut self, remote_path_str: &str) {
+        let remote_path_str = remote_path_str.trim();
+        if remote_path_str.is_empty() {
+            return;
+        }
+        let Some(pid) = self.ft_active_pane else {
+            return;
+        };
+        let Some(client) = self.sftp_clients.get(&pid).cloned() else {
+            self.ft_error = Some("SFTP session is not ready yet".to_string());
+            self.ui_dirty = true;
+            return;
+        };
+        let Some(mgr) = self.remote_edit.clone() else {
+            self.ft_error = Some("Remote file editor is unavailable".to_string());
+            self.ui_dirty = true;
+            return;
+        };
+
+        let remote_path = remote_path_str.to_string();
+        let session_id = pid.to_string();
+        let msg_tx = self.msg_tx.clone();
+        let (wake_cb, wake_pending) = self.wake_handle();
+        self.runtime.spawn(async move {
+            if let Err(e) = mgr.open_remote_file(session_id, client, remote_path).await {
+                let _ = msg_tx.send(RuntimeMessage::SftpError {
+                    pane_id: pid,
+                    error: format!("Failed to open remote file: {e}"),
+                });
+                trigger_wake(&wake_cb, &wake_pending);
+            }
+        });
+        self.ft_error = None;
+        self.ui_dirty = true;
+    }
+
+    pub fn ft_create_dir(&mut self, is_remote: bool, name: &str) {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if !is_remote {
+            let target = self.ft_local_dir.join(clean);
+            match local_mkdir(&target) {
+                Ok(()) => {
+                    self.ft_error = None;
+                    self.refresh_local_entries();
+                }
+                Err(e) => {
+                    self.ft_error = Some(format!("Create folder failed: {e}"));
+                }
+            }
+            self.ui_dirty = true;
+            return;
+        }
+
+        let Some(pid) = self.ft_active_pane else {
+            return;
+        };
+        let Some(client) = self.sftp_clients.get(&pid).cloned() else {
+            return;
+        };
+        let remote_dir = if self.ft_remote_dir.is_empty() {
+            client.last_remote_dir()
+        } else {
+            self.ft_remote_dir.clone()
+        };
+        let dest = join_remote_path(&remote_dir, clean);
+        let msg_tx = self.msg_tx.clone();
+        let (wake_cb, wake_pending) = self.wake_handle();
+        self.runtime.spawn(async move {
+            let error = client
+                .mkdir(&dest)
+                .await
+                .err()
+                .map(|e| format!("Create remote folder failed: {e}"));
+            let _ = msg_tx.send(RuntimeMessage::SftpOpDone {
+                pane_id: pid,
+                refresh_remote: error.is_none(),
+                error,
+            });
+            trigger_wake(&wake_cb, &wake_pending);
+        });
+    }
+
+    pub fn ft_rename_entry(&mut self, is_remote: bool, old_path: &str, new_name: &str) {
+        let old_path = old_path.trim();
+        let new_name = new_name.trim();
+        if old_path.is_empty() || new_name.is_empty() {
+            return;
+        }
+        if new_name.contains('/') || new_name.contains('\\') {
+            self.ft_error = Some("Name cannot contain path separators".to_string());
+            self.ui_dirty = true;
+            return;
+        }
+        if !is_remote {
+            let old = PathBuf::from(old_path);
+            let parent = old
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.ft_local_dir.clone());
+            let new_path = parent.join(new_name);
+            match local_rename(&old, &new_path) {
+                Ok(()) => {
+                    self.ft_error = None;
+                    self.refresh_local_entries();
+                }
+                Err(e) => {
+                    self.ft_error = Some(format!("Rename failed: {e}"));
+                }
+            }
+            self.ui_dirty = true;
+            return;
+        }
+
+        let Some(pid) = self.ft_active_pane else {
+            return;
+        };
+        let Some(client) = self.sftp_clients.get(&pid).cloned() else {
+            return;
+        };
+        let parent = parent_remote_path(old_path).unwrap_or_else(|| self.ft_remote_dir.clone());
+        let new_path = join_remote_path(&parent, new_name);
+        let old_owned = old_path.to_string();
+        let msg_tx = self.msg_tx.clone();
+        let (wake_cb, wake_pending) = self.wake_handle();
+        self.runtime.spawn(async move {
+            let error = client
+                .rename(&old_owned, &new_path)
+                .await
+                .err()
+                .map(|e| format!("Remote rename failed: {e}"));
+            let _ = msg_tx.send(RuntimeMessage::SftpOpDone {
+                pane_id: pid,
+                refresh_remote: error.is_none(),
+                error,
+            });
+            trigger_wake(&wake_cb, &wake_pending);
+        });
+    }
+
+    pub fn ft_delete_entry(&mut self, is_remote: bool, path: &str) {
+        let path = path.trim();
+        if path.is_empty() {
+            return;
+        }
+        if !is_remote {
+            match local_delete(Path::new(path)) {
+                Ok(()) => {
+                    self.ft_error = None;
+                    self.refresh_local_entries();
+                }
+                Err(e) => {
+                    self.ft_error = Some(format!("Delete failed: {e}"));
+                }
+            }
+            self.ui_dirty = true;
+            return;
+        }
+
+        let Some(pid) = self.ft_active_pane else {
+            return;
+        };
+        let Some(client) = self.sftp_clients.get(&pid).cloned() else {
+            return;
+        };
+        let cached_is_dir = self
+            .ft_remote_entries
+            .iter()
+            .find(|e| e.path == path)
+            .map(|e| e.is_dir);
+        let path_owned = path.to_string();
+        let msg_tx = self.msg_tx.clone();
+        let (wake_cb, wake_pending) = self.wake_handle();
+        self.runtime.spawn(async move {
+            let is_dir = match cached_is_dir {
+                Some(b) => b,
+                None => client
+                    .metadata(&path_owned)
+                    .await
+                    .map(|m| m.is_dir)
+                    .unwrap_or(false),
+            };
+            let error = client
+                .delete(&path_owned, is_dir)
+                .await
+                .err()
+                .map(|e| format!("Remote delete failed: {e}"));
+            let _ = msg_tx.send(RuntimeMessage::SftpOpDone {
+                pane_id: pid,
+                refresh_remote: error.is_none(),
+                error,
+            });
+            trigger_wake(&wake_cb, &wake_pending);
+        });
+    }
+
+    pub fn ft_pause_transfer(&mut self, id: &str) {
+        self.transfer_queue.pause(id);
+        self.ui_dirty = true;
+    }
+
+    pub fn ft_resume_transfer(&mut self, id: &str) {
+        self.transfer_queue.resume(id);
+        self.ui_dirty = true;
+    }
+
+    pub fn ft_cancel_transfer(&mut self, id: &str) {
+        self.transfer_queue.cancel(id);
+        self.ui_dirty = true;
+    }
+
+    pub fn ft_clear_completed_transfers(&mut self) {
+        self.transfer_queue.clear_completed();
+        self.ui_dirty = true;
+    }
+
+    pub fn sync_file_transfer_ui(&self, app: &AppWindow) {
+        let ft = app.global::<FileTransfer>();
+        let sessions: Vec<HostOption> = self
+            .connected_ssh_panes()
+            .into_iter()
+            .map(|(pid, label, _)| HostOption {
+                id: pid.to_string().into(),
+                label: label.into(),
+            })
+            .collect();
+        ft.set_sessions(ModelRc::new(VecModel::from(sessions)));
+        ft.set_active_session_id(
+            self.ft_active_pane
+                .map(|p| p.to_string())
+                .unwrap_or_default()
+                .into(),
+        );
+        ft.set_local_path(self.ft_local_dir.to_string_lossy().into_owned().into());
+        ft.set_remote_path(self.ft_remote_dir.clone().into());
+
+        let local_items: Vec<FileEntry> = self
+            .ft_local_entries
+            .iter()
+            .map(|e| FileEntry {
+                name: e.name.clone().into(),
+                path: e.path.clone().into(),
+                is_dir: e.is_dir,
+                size_text: if e.is_dir {
+                    String::new().into()
+                } else {
+                    format_size(e.size).into()
+                },
+                modified: format_timestamp(e.modified_ts).into(),
+                permissions: e.permissions.clone().into(),
+                editing: false,
+            })
+            .collect();
+        ft.set_local_entries(ModelRc::new(VecModel::from(local_items)));
+
+        let editing_paths: HashSet<String> = self
+            .remote_edit
+            .as_ref()
+            .and_then(|mgr| {
+                self.ft_active_pane
+                    .map(|pid| mgr.editing_remote_paths(&pid.to_string()))
+            })
+            .unwrap_or_default();
+
+        let remote_items: Vec<FileEntry> = self
+            .ft_remote_entries
+            .iter()
+            .map(|e| FileEntry {
+                name: e.name.clone().into(),
+                path: e.path.clone().into(),
+                is_dir: e.is_dir,
+                size_text: if e.is_dir {
+                    String::new().into()
+                } else {
+                    format_size(e.size).into()
+                },
+                modified: format_timestamp(e.modified_ts).into(),
+                permissions: e.permissions.clone().into(),
+                editing: editing_paths.contains(&e.path),
+            })
+            .collect();
+        ft.set_remote_entries(ModelRc::new(VecModel::from(remote_items)));
+
+        ft.set_connecting(self.ft_connecting);
+        ft.set_reconnecting(self.ft_reconnecting);
+        ft.set_status_error(self.ft_error.clone().unwrap_or_default().into());
+
+        let snaps = self.transfer_queue.snapshots();
+        let mut active_n = 0usize;
+        let mut paused_n = 0usize;
+        let mut done_n = 0usize;
+        let transfer_items: Vec<TransferItem> = snaps
+            .iter()
+            .map(|s| {
+                let status_i = match s.status {
+                    TransferStatus::Active => {
+                        active_n += 1;
+                        0
+                    }
+                    TransferStatus::Paused => {
+                        paused_n += 1;
+                        1
+                    }
+                    TransferStatus::Queued => 2,
+                    TransferStatus::Done => {
+                        done_n += 1;
+                        3
+                    }
+                    TransferStatus::Error => 4,
+                };
+                let progress = if s.total > 0 {
+                    (s.transferred as f32 / s.total as f32).clamp(0.0, 1.0)
+                } else if s.status == TransferStatus::Done {
+                    1.0
+                } else {
+                    0.0
+                };
+                let speed_text = if s.status == TransferStatus::Active && s.bytes_per_sec > 0.0 {
+                    format_speed(s.bytes_per_sec)
+                } else {
+                    String::new()
+                };
+                let size_text = if s.total > 0 && s.status != TransferStatus::Done {
+                    format!("{} / {}", format_size(s.transferred), format_size(s.total))
+                } else {
+                    format_size(s.total.max(s.transferred))
+                };
+                TransferItem {
+                    id: s.id.clone().into(),
+                    filename: s.filename.clone().into(),
+                    direction: match s.direction {
+                        TransferDirection::Upload => 0,
+                        TransferDirection::Download => 1,
+                    },
+                    progress,
+                    speed_text: speed_text.into(),
+                    size_text: size_text.into(),
+                    status: status_i,
+                    error: s.error.clone().unwrap_or_default().into(),
+                }
+            })
+            .collect();
+
+        let summary = if active_n > 0 {
+            format!("{active_n} active")
+        } else if paused_n > 0 {
+            format!("{paused_n} paused")
+        } else if done_n > 0 && done_n == snaps.len() {
+            format!("{done_n} completed")
+        } else if !snaps.is_empty() {
+            format!("{} transfers", snaps.len())
+        } else {
+            String::new()
+        };
+
+        ft.set_transfers(ModelRc::new(VecModel::from(transfer_items)));
+        ft.set_active_transfer_count(active_n as i32);
+        ft.set_transfer_summary(summary.into());
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2: Per-Host Port Forwarding Tunnels (-L / -R / -D)
+    // -----------------------------------------------------------------------
+
+    fn spawn_start_tunnel(&self, tunnel: TunnelConfig, ssh: Arc<SshSession>) {
+        let mgr = self.tunnel_manager.clone();
+        let msg_tx = self.msg_tx.clone();
+        let (wake_cb, wake_pending) = self.wake_handle();
+        self.runtime.spawn(async move {
+            let tid = tunnel.id.clone();
+            let err = mgr
+                .start_tunnel(&tunnel, ssh.handle(), ssh.remote_forwards())
+                .await
+                .err()
+                .map(|e| e.to_string());
+            let _ = msg_tx.send(RuntimeMessage::TunnelStateChanged {
+                tunnel_id: Some(tid),
+                error: err,
+            });
+            trigger_wake(&wake_cb, &wake_pending);
+        });
+    }
+
+    fn spawn_start_host_tunnels(&self, tunnels: Vec<TunnelConfig>, ssh: Arc<SshSession>) {
+        let mgr = self.tunnel_manager.clone();
+        let msg_tx = self.msg_tx.clone();
+        let (wake_cb, wake_pending) = self.wake_handle();
+        self.runtime.spawn(async move {
+            let results = mgr
+                .start_host_tunnels(&tunnels, ssh.handle(), ssh.remote_forwards())
+                .await;
+            for (tid, res) in results {
+                let _ = msg_tx.send(RuntimeMessage::TunnelStateChanged {
+                    tunnel_id: Some(tid),
+                    error: res.err().map(|e| e.to_string()),
+                });
+            }
+            trigger_wake(&wake_cb, &wake_pending);
+        });
+    }
+
+    fn spawn_stop_tunnel(&self, tunnel_id: String) {
+        let mgr = self.tunnel_manager.clone();
+        let msg_tx = self.msg_tx.clone();
+        let (wake_cb, wake_pending) = self.wake_handle();
+        self.runtime.spawn(async move {
+            mgr.stop_tunnel(&tunnel_id).await;
+            let _ = msg_tx.send(RuntimeMessage::TunnelStateChanged {
+                tunnel_id: Some(tunnel_id),
+                error: None,
+            });
+            trigger_wake(&wake_cb, &wake_pending);
+        });
+    }
+
+    fn spawn_stop_host_tunnels(&self, host_id: String) {
+        let mgr = self.tunnel_manager.clone();
+        let msg_tx = self.msg_tx.clone();
+        let (wake_cb, wake_pending) = self.wake_handle();
+        self.runtime.spawn(async move {
+            mgr.stop_host_tunnels(&host_id).await;
+            let _ = msg_tx.send(RuntimeMessage::TunnelStateChanged {
+                tunnel_id: None,
+                error: None,
+            });
+            trigger_wake(&wake_cb, &wake_pending);
+        });
+    }
+
+    pub fn toggle_tunnel(&mut self, tunnel_id: &str, on: bool) {
+        let Some(idx) = self.tunnels.iter().position(|t| t.id == tunnel_id) else {
+            return;
+        };
+        self.tunnels[idx].enabled = on;
+        let cfg = self.tunnels[idx].clone();
+        if let Ok(store) = self.store.lock() {
+            let _ = store.upsert_tunnel(&cfg);
+        }
+
+        if !on {
+            self.tunnel_errors.remove(tunnel_id);
+            self.spawn_stop_tunnel(cfg.id);
+        } else if let Some(ssh) = self.find_connected_ssh_for_host(&cfg.host_id) {
+            self.tunnel_errors.remove(tunnel_id);
+            self.spawn_start_tunnel(cfg, ssh);
+        } else {
+            let host_name = self.host_name_for_id(&cfg.host_id);
+            self.tunnel_errors.insert(
+                cfg.id,
+                format!("Connect to {host_name} first to start this tunnel"),
+            );
+        }
+        self.ui_dirty = true;
+    }
+
+    pub fn toggle_host_tunnels(&mut self, host_id: &str, on: bool) {
+        let mut affected = Vec::new();
+        for t in &mut self.tunnels {
+            if t.host_id == host_id {
+                t.enabled = on;
+                affected.push(t.clone());
+            }
+        }
+        if affected.is_empty() {
+            return;
+        }
+        if let Ok(store) = self.store.lock() {
+            for t in &affected {
+                let _ = store.upsert_tunnel(t);
+            }
+        }
+
+        if !on {
+            for t in &affected {
+                self.tunnel_errors.remove(&t.id);
+            }
+            self.spawn_stop_host_tunnels(host_id.to_string());
+        } else if let Some(ssh) = self.find_connected_ssh_for_host(host_id) {
+            for t in &affected {
+                self.tunnel_errors.remove(&t.id);
+            }
+            self.spawn_start_host_tunnels(affected, ssh);
+        } else {
+            let host_name = self.host_name_for_id(host_id);
+            let msg = format!("Connect to {host_name} first to start this tunnel");
+            for t in affected {
+                self.tunnel_errors.insert(t.id, msg.clone());
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    pub fn save_tunnel_from_modal(&mut self, app: &AppWindow) {
+        let tg = app.global::<Tunnels>();
+        let editing_id = tg.get_editing_id().trim().to_string();
+        let host_id = tg.get_form_host_id().trim().to_string();
+        if host_id.is_empty()
+            || !self
+                .hosts
+                .iter()
+                .any(|h| h.id == host_id && h.protocol == Protocol::Ssh)
+        {
+            tg.set_form_error("Choose a saved SSH host".into());
+            return;
+        }
+
+        let kind = match tg.get_form_kind() {
+            1 => TunnelKind::Remote,
+            2 => TunnelKind::Dynamic,
+            _ => TunnelKind::Local,
+        };
+
+        let raw_bind = tg.get_form_bind_addr().trim().to_string();
+        let bind_addr = if raw_bind.is_empty() {
+            if self.settings.default_bind_addr.trim().is_empty() {
+                "127.0.0.1".to_string()
+            } else {
+                self.settings.default_bind_addr.trim().to_string()
+            }
+        } else {
+            raw_bind
+        };
+
+        let bind_port_str = tg.get_form_bind_port().trim().to_string();
+        let Ok(bind_port) = bind_port_str.parse::<u16>() else {
+            tg.set_form_error("Bind port must be between 1 and 65535".into());
+            return;
+        };
+        if bind_port == 0 {
+            tg.set_form_error("Bind port must be between 1 and 65535".into());
+            return;
+        }
+
+        let (target_host, target_port) = if kind == TunnelKind::Dynamic {
+            (String::new(), 0)
+        } else {
+            let th = tg.get_form_target_host().trim().to_string();
+            if th.is_empty() {
+                tg.set_form_error("Target host is required".into());
+                return;
+            }
+            let tp_str = tg.get_form_target_port().trim().to_string();
+            let Ok(tp) = tp_str.parse::<u16>() else {
+                tg.set_form_error("Target port must be between 1 and 65535".into());
+                return;
+            };
+            if tp == 0 {
+                tg.set_form_error("Target port must be between 1 and 65535".into());
+                return;
+            }
+            (th, tp)
+        };
+
+        let existing = if editing_id.is_empty() {
+            None
+        } else {
+            self.tunnels.iter().find(|t| t.id == editing_id).cloned()
+        };
+        let id = if editing_id.is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            editing_id
+        };
+        let enabled = existing.as_ref().map(|t| t.enabled).unwrap_or(false);
+
+        let cfg = TunnelConfig {
+            id: id.clone(),
+            host_id: host_id.clone(),
+            kind,
+            bind_addr,
+            bind_port,
+            target_host,
+            target_port,
+            enabled,
+        };
+
+        if let Ok(store) = self.store.lock()
+            && let Err(e) = store.upsert_tunnel(&cfg)
+        {
+            tg.set_form_error(format!("Failed to save tunnel: {e}").into());
+            return;
+        }
+
+        if let Some(slot) = self.tunnels.iter_mut().find(|t| t.id == id) {
+            *slot = cfg.clone();
+        } else {
+            self.tunnels.push(cfg.clone());
+        }
+        self.tunnel_errors.remove(&id);
+
+        if cfg.enabled {
+            if let Some(ssh) = self.find_connected_ssh_for_host(&host_id) {
+                self.spawn_start_tunnel(cfg, ssh);
+            } else {
+                self.spawn_stop_tunnel(id);
+            }
+        }
+
+        tg.set_form_error(String::new().into());
+        tg.set_editing_id(String::new().into());
+        tg.set_form_open(false);
+        self.ui_dirty = true;
+    }
+
+    pub fn delete_tunnel(&mut self, tunnel_id: &str) {
+        self.spawn_stop_tunnel(tunnel_id.to_string());
+        if let Ok(store) = self.store.lock() {
+            let _ = store.delete_tunnel(tunnel_id);
+        }
+        self.tunnels.retain(|t| t.id != tunnel_id);
+        self.tunnel_errors.remove(tunnel_id);
+        self.ui_dirty = true;
+    }
+
+    pub fn sync_tunnels_ui(&self, app: &AppWindow) {
+        let tg = app.global::<Tunnels>();
+        let host_options: Vec<HostOption> = self
+            .hosts
+            .iter()
+            .filter(|h| h.protocol == Protocol::Ssh)
+            .map(|h| HostOption {
+                id: h.id.clone().into(),
+                label: h.name.clone().into(),
+            })
+            .collect();
+        tg.set_hosts(ModelRc::new(VecModel::from(host_options)));
+
+        let mut items: Vec<(String, String, u16, String, TunnelItem)> = self
+            .tunnels
+            .iter()
+            .map(|t| {
+                let host_name = self.host_name_for_id(&t.host_id);
+                let status = self.tunnel_manager.status(&t.id);
+                let error = self
+                    .tunnel_errors
+                    .get(&t.id)
+                    .cloned()
+                    .or(status.last_error)
+                    .unwrap_or_default();
+                let item = TunnelItem {
+                    id: t.id.clone().into(),
+                    host_id: t.host_id.clone().into(),
+                    host_name: host_name.clone().into(),
+                    kind: match t.kind {
+                        TunnelKind::Local => 0,
+                        TunnelKind::Remote => 1,
+                        TunnelKind::Dynamic => 2,
+                    },
+                    bind_addr: t.bind_addr.clone().into(),
+                    bind_port: i32::from(t.bind_port),
+                    target_host: t.target_host.clone().into(),
+                    target_port: i32::from(t.target_port),
+                    enabled: t.enabled,
+                    active: status.active,
+                    active_conns: status.active_connections as i32,
+                    error: error.into(),
+                };
+                (
+                    host_name.to_ascii_lowercase(),
+                    t.host_id.clone(),
+                    t.bind_port,
+                    t.id.clone(),
+                    item,
+                )
+            })
+            .collect();
+
+        // Sort so each host's tunnels are strictly adjacent (UI renders HostHeading on host_id change).
+        items.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+
+        let sorted: Vec<TunnelItem> = items.into_iter().map(|(_, _, _, _, item)| item).collect();
+        tg.set_items(ModelRc::new(VecModel::from(sorted)));
+    }
+}
+
+fn expand_local_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~"
+        && let Some(home) = dirs::home_dir()
+    {
+        return home;
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn resolve_default_local_dir(configured: &str) -> PathBuf {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        let p = expand_local_tilde(trimmed);
+        if p.is_dir() {
+            return std::fs::canonicalize(&p).unwrap_or_else(|_| normalize_local_path(&p));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        return std::fs::canonicalize(&home).unwrap_or(home);
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn format_tunnel_short_label(t: &TunnelConfig) -> String {
+    match t.kind {
+        TunnelKind::Local => format!("-L :{} → {}:{}", t.bind_port, t.target_host, t.target_port),
+        TunnelKind::Remote => format!("-R :{} → {}:{}", t.bind_port, t.target_host, t.target_port),
+        TunnelKind::Dynamic => format!("-D :{}", t.bind_port),
     }
 }
 

@@ -1,0 +1,767 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { HostOption, FileEntry, TransferItem } from "types.slint";
+import { Button, Card, Icon, IconButton, Label, Spinner, TextField } from "controls.slint";
+
+// In callbacks that take a bool first, true means the remote side and false the local side.
+export global FileTransfer {
+    in-out property <string> active-session-id;
+    // Connected SSH sessions only.
+    in property <[HostOption]> sessions;
+    in-out property <string> local-path;
+    in-out property <string> remote-path;
+    in property <[FileEntry]> local-entries;
+    in property <[FileEntry]> remote-entries;
+    in-out property <string> selected-local-path;
+    in-out property <string> selected-remote-path;
+    in property <bool> connecting;
+    in property <bool> reconnecting;
+    in property <string> status-error;
+    in property <[TransferItem]> transfers;
+    in property <int> active-transfer-count;
+    in property <string> transfer-summary;
+    in-out property <bool> queue-expanded;
+
+    callback select-session(string);
+    // The argument is an entry path, text typed into the path bar, or ".." for the parent folder.
+    callback navigate-local(string);
+    callback navigate-remote(string);
+    callback refresh();
+    callback upload-file(string);
+    callback download-file(string);
+    callback edit-remote-file(string);
+    // (remote, folder name). The folder is created inside the current path of that side.
+    callback create-dir(bool, string);
+    // (remote, entry path, new name)
+    callback rename-entry(bool, string, string);
+    // (remote, entry path)
+    callback delete-entry(bool, string);
+    callback pause-transfer(string);
+    callback resume-transfer(string);
+    callback cancel-transfer(string);
+    callback clear-completed-transfers();
+}
+
+component Divider inherits Rectangle {
+    width: 9px;
+    Rectangle {
+        width: 1px;
+        height: 16px;
+        background: Theme.hairline;
+    }
+}
+
+component SessionPill inherits Rectangle {
+    in property <string> text;
+    in property <bool> current;
+    callback clicked;
+
+    height: 26px;
+    min-width: 40px;
+    horizontal-stretch: 0;
+    border-radius: 6px;
+    border-width: root.current ? 1px : 0px;
+    border-color: Theme.border;
+    background: root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Label {
+            text: root.text;
+            color: root.current ? Theme.text : Theme.text-2;
+            font-weight: root.current ? 600 : 400;
+        }
+    }
+}
+
+component ColumnHeader inherits Label {
+    color: Theme.text-3;
+    font-size: 12px;
+}
+
+component FileRow inherits Rectangle {
+    in property <FileEntry> entry;
+    in property <bool> selected;
+    in property <bool> show-permissions;
+    callback clicked;
+    callback opened;
+
+    height: 28px;
+    background: root.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+        double-clicked => {
+            root.opened();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.entry.is-dir ? Icons.folder : Icons.file;
+                colorize: root.entry.is-dir ? Theme.text-2 : Theme.text-3;
+            }
+        }
+
+        Label {
+            horizontal-stretch: 1;
+            text: root.entry.name;
+        }
+
+        if root.entry.editing: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 18px;
+                border-radius: 4px;
+                background: Theme.accent-soft;
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    Text {
+                        text: "Editing";
+                        color: Theme.accent;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+        Label {
+            width: 64px;
+            text: root.entry.is-dir ? "" : root.entry.size-text;
+            color: Theme.text-2;
+            font-size: 12px;
+            horizontal-alignment: right;
+        }
+
+        Label {
+            width: 116px;
+            text: root.entry.modified;
+            color: Theme.text-2;
+            font-size: 12px;
+        }
+
+        if root.show-permissions: Label {
+            width: 80px;
+            text: root.entry.permissions;
+            color: Theme.text-3;
+            font-size: 12px;
+        }
+    }
+}
+
+component FilePane inherits Rectangle {
+    in property <string> title;
+    in property <bool> active;
+    in-out property <string> path;
+    in property <[FileEntry]> entries;
+    in property <string> selected-path;
+    in property <bool> enabled: true;
+    in property <bool> busy;
+    // Shown in place of the list when it is not empty.
+    in property <string> notice;
+    callback navigate(string);
+    callback selected(FileEntry);
+    callback opened(FileEntry);
+    callback activated();
+
+    property <bool> show-permissions: root.width >= 440px;
+
+    VerticalLayout {
+        HorizontalLayout {
+            height: 46px;
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 8px;
+            cross-axis-alignment: center;
+            Label {
+                width: 52px;
+                text: root.title;
+                color: root.active ? Theme.text : Theme.text-2;
+                font-weight: 600;
+            }
+
+            path-field := TextField {
+                horizontal-stretch: 1;
+                text <=> root.path;
+                label: root.title + " path";
+                enabled: root.enabled;
+                accepted(text) => {
+                    root.activated();
+                    root.navigate(text);
+                }
+            }
+
+            IconButton {
+                icon: Icons.parent-dir;
+                label: "Parent folder";
+                enabled: root.enabled;
+                clicked => {
+                    root.activated();
+                    root.navigate("..");
+                }
+            }
+        }
+
+        HorizontalLayout {
+            height: 24px;
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 8px;
+            // Lines up with the row icon.
+            Rectangle {
+                width: 16px;
+            }
+
+            ColumnHeader {
+                horizontal-stretch: 1;
+                text: "Name";
+            }
+
+            ColumnHeader {
+                width: 64px;
+                text: "Size";
+                horizontal-alignment: right;
+            }
+
+            ColumnHeader {
+                width: 116px;
+                text: "Modified";
+            }
+
+            if root.show-permissions: ColumnHeader {
+                width: 80px;
+                text: "Permissions";
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.hairline;
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            TouchArea {
+                clicked => {
+                    root.activated();
+                }
+            }
+
+            if root.notice == "": ListView {
+                for entry in root.entries: FileRow {
+                    entry: entry;
+                    selected: entry.path != "" && entry.path == root.selected-path;
+                    show-permissions: root.show-permissions;
+                    clicked => {
+                        root.selected(entry);
+                    }
+                    opened => {
+                        root.opened(entry);
+                    }
+                }
+            }
+            if root.notice != "" || (root.entries.length == 0 && !root.busy): Label {
+                x: 24px;
+                width: parent.width - 48px;
+                text: root.notice != "" ? root.notice : "This folder is empty";
+                color: Theme.text-2;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+            if root.busy && root.notice == "" && root.entries.length == 0: Spinner { }
+        }
+    }
+}
+
+component TransferRow inherits Rectangle {
+    in property <TransferItem> item;
+
+    property <bool> running: root.item.status == 0;
+    property <bool> pending: root.item.status == 0 || root.item.status == 1 || root.item.status == 2;
+    property <string> state-text: root.item.status == 0 ? (root.item.speed-text == "" ? root.item.size-text : root.item.speed-text + "  " + root.item.size-text) : root.item.status == 1 ? "Paused" : root.item.status == 2 ? "Queued" : root.item.status == 3 ? root.item.size-text : "Failed";
+
+    height: 50px;
+
+    HorizontalLayout {
+        y: 5px;
+        height: 26px;
+        padding-left: 12px;
+        padding-right: 8px;
+        spacing: 8px;
+        cross-axis-alignment: center;
+        Icon {
+            source: root.item.status == 3 ? Icons.check : root.item.direction == 0 ? Icons.upload : Icons.download;
+            size: 14px;
+            colorize: root.item.status == 4 ? Theme.danger : root.item.status == 3 ? Theme.success : Theme.text-2;
+        }
+
+        Label {
+            horizontal-stretch: 1;
+            text: root.item.filename;
+        }
+
+        Label {
+            text: root.state-text;
+            color: root.item.status == 4 ? Theme.danger : Theme.text-2;
+            font-size: 12px;
+        }
+
+        if root.item.status == 0: IconButton {
+            width: 24px;
+            height: 24px;
+            icon: Icons.pause;
+            icon-size: 14px;
+            label: "Pause";
+            clicked => {
+                FileTransfer.pause-transfer(root.item.id);
+            }
+        }
+        if root.item.status == 1: IconButton {
+            width: 24px;
+            height: 24px;
+            icon: Icons.resume;
+            icon-size: 14px;
+            label: "Resume";
+            clicked => {
+                FileTransfer.resume-transfer(root.item.id);
+            }
+        }
+        if root.item.status != 3: IconButton {
+            width: 24px;
+            height: 24px;
+            icon: Icons.close;
+            icon-size: 14px;
+            danger: root.pending;
+            label: root.pending ? "Cancel" : "Remove";
+            clicked => {
+                FileTransfer.cancel-transfer(root.item.id);
+            }
+        }
+    }
+
+    if root.pending: Rectangle {
+        x: 12px;
+        y: 37px;
+        width: parent.width - 24px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: Theme.switch-off;
+        Rectangle {
+            x: 0;
+            width: parent.width * clamp(root.item.progress, 0, 1);
+            border-radius: 1.5px;
+            background: root.running ? Theme.accent : Theme.text-3;
+        }
+    }
+    if root.item.status == 4: Label {
+        x: 34px;
+        y: 30px;
+        width: parent.width - 46px;
+        height: 16px;
+        text: root.item.error;
+        color: Theme.text-2;
+        font-size: 12px;
+    }
+}
+
+export component FileTransferPanel inherits Rectangle {
+    // The pane that New Folder, Rename and Delete act on.
+    property <bool> remote-active;
+    // Entries last clicked in each pane. Only trusted while their path still matches the selection.
+    property <FileEntry> local-entry;
+    property <FileEntry> remote-entry;
+    // 0=none, 1=new folder, 2=rename, 3=confirm delete
+    property <int> prompt;
+    property <bool> prompt-remote;
+    property <string> prompt-path;
+    property <string> prompt-name;
+    property <string> prompt-text;
+
+    property <bool> has-session: FileTransfer.active-session-id != "";
+    property <bool> local-is-dir: root.local-entry.path == FileTransfer.selected-local-path && root.local-entry.is-dir;
+    property <bool> remote-is-dir: root.remote-entry.path == FileTransfer.selected-remote-path && root.remote-entry.is-dir;
+    property <string> active-selection: root.remote-active ? FileTransfer.selected-remote-path : FileTransfer.selected-local-path;
+    property <bool> active-usable: !root.remote-active || root.has-session;
+    property <length> pane-width: (root.width - 1px) / 2;
+
+    function open-prompt(mode: int) {
+        root.prompt-remote = root.remote-active;
+        root.prompt-path = root.active-selection;
+        root.prompt-name = root.remote-active ? (root.remote-entry.path == root.prompt-path ? root.remote-entry.name : root.prompt-path) : (root.local-entry.path == root.prompt-path ? root.local-entry.name : root.prompt-path);
+        root.prompt-text = mode == 2 && root.prompt-name != root.prompt-path ? root.prompt-name : "";
+        root.prompt = mode;
+    }
+
+    function submit-prompt() {
+        if (root.prompt == 1 && root.prompt-text != "") {
+            FileTransfer.create-dir(root.prompt-remote, root.prompt-text);
+        } else if (root.prompt == 2 && root.prompt-text != "" && root.prompt-text != root.prompt-name) {
+            FileTransfer.rename-entry(root.prompt-remote, root.prompt-path, root.prompt-text);
+        } else if (root.prompt == 3) {
+            FileTransfer.delete-entry(root.prompt-remote, root.prompt-path);
+        }
+        root.prompt = 0;
+    }
+
+    VerticalLayout {
+        HorizontalLayout {
+            height: 44px;
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 4px;
+            cross-axis-alignment: center;
+            for session in FileTransfer.sessions: SessionPill {
+                text: session.label;
+                current: session.id == FileTransfer.active-session-id;
+                clicked => {
+                    FileTransfer.active-session-id = session.id;
+                    FileTransfer.select-session(session.id);
+                }
+            }
+            if FileTransfer.connecting: Spinner { }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            IconButton {
+                icon: Icons.refresh;
+                label: "Refresh";
+                clicked => {
+                    FileTransfer.refresh();
+                }
+            }
+
+            Divider { }
+
+            IconButton {
+                icon: Icons.upload;
+                label: "Upload";
+                enabled: root.has-session && FileTransfer.selected-local-path != "" && !root.local-is-dir;
+                clicked => {
+                    FileTransfer.upload-file(FileTransfer.selected-local-path);
+                }
+            }
+
+            IconButton {
+                icon: Icons.download;
+                label: "Download";
+                enabled: root.has-session && FileTransfer.selected-remote-path != "" && !root.remote-is-dir;
+                clicked => {
+                    FileTransfer.download-file(FileTransfer.selected-remote-path);
+                }
+            }
+
+            IconButton {
+                icon: Icons.file-code;
+                label: "Edit remote file";
+                enabled: root.has-session && FileTransfer.selected-remote-path != "" && !root.remote-is-dir;
+                clicked => {
+                    FileTransfer.edit-remote-file(FileTransfer.selected-remote-path);
+                }
+            }
+
+            Divider { }
+
+            IconButton {
+                icon: Icons.new-folder;
+                label: root.remote-active ? "New remote folder" : "New local folder";
+                active: root.prompt == 1;
+                enabled: root.active-usable;
+                clicked => {
+                    root.open-prompt(1);
+                }
+            }
+
+            IconButton {
+                icon: Icons.edit;
+                label: "Rename";
+                active: root.prompt == 2;
+                enabled: root.active-usable && root.active-selection != "";
+                clicked => {
+                    root.open-prompt(2);
+                }
+            }
+
+            IconButton {
+                icon: Icons.delete;
+                label: "Delete";
+                danger: true;
+                active: root.prompt == 3;
+                enabled: root.active-usable && root.active-selection != "";
+                clicked => {
+                    root.open-prompt(3);
+                }
+            }
+        }
+
+        if root.prompt != 0: Rectangle {
+            height: 45px;
+            init => {
+                if (root.prompt != 3) {
+                    prompt-field.focus-input();
+                }
+            }
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Theme.hairline;
+            }
+
+            HorizontalLayout {
+                y: 1px;
+                height: 44px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                Label {
+                    horizontal-stretch: root.prompt == 3 ? 1 : 0;
+                    max-width: root.prompt == 3 ? 10000px : 260px;
+                    text: root.prompt == 1 ? (root.prompt-remote ? "New folder on the host" : "New folder on this computer") : root.prompt == 2 ? "Rename " + root.prompt-name : "Delete " + root.prompt-name + (root.prompt-remote ? " from the host?" : " from this computer?");
+                }
+
+                prompt-field := TextField {
+                    horizontal-stretch: 1;
+                    visible: root.prompt != 3;
+                    text <=> root.prompt-text;
+                    label: root.prompt == 1 ? "Folder name" : "New name";
+                    placeholder: root.prompt == 1 ? "Folder name" : "New name";
+                    accepted => {
+                        root.submit-prompt();
+                    }
+                }
+
+                Button {
+                    text: "Cancel";
+                    clicked => {
+                        root.prompt = 0;
+                    }
+                }
+
+                Button {
+                    text: root.prompt == 1 ? "Create" : root.prompt == 2 ? "Rename" : "Delete";
+                    kind: root.prompt == 3 ? 2 : 1;
+                    enabled: root.prompt == 3 || root.prompt-text != "";
+                    clicked => {
+                        root.submit-prompt();
+                    }
+                }
+            }
+        }
+        if FileTransfer.reconnecting || FileTransfer.status-error != "": Rectangle {
+            height: 32px;
+            background: FileTransfer.reconnecting ? Theme.hover : Theme.danger-soft;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                if FileTransfer.reconnecting: Spinner { }
+                if !FileTransfer.reconnecting: Icon {
+                    source: Icons.error;
+                    colorize: Theme.danger;
+                }
+                Label {
+                    horizontal-stretch: 1;
+                    text: FileTransfer.reconnecting ? (FileTransfer.status-error != "" ? "Reconnecting. " + FileTransfer.status-error : "Reconnecting") : FileTransfer.status-error;
+                }
+            }
+        }
+        Rectangle {
+            height: 1px;
+            background: Theme.hairline;
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            FilePane {
+                x: 0;
+                width: root.pane-width;
+                title: "Local";
+                active: !root.remote-active;
+                path <=> FileTransfer.local-path;
+                entries: FileTransfer.local-entries;
+                selected-path: FileTransfer.selected-local-path;
+                activated => {
+                    root.remote-active = false;
+                }
+                navigate(path) => {
+                    FileTransfer.selected-local-path = "";
+                    FileTransfer.navigate-local(path);
+                }
+                selected(entry) => {
+                    root.remote-active = false;
+                    root.local-entry = entry;
+                    FileTransfer.selected-local-path = entry.path;
+                }
+                opened(entry) => {
+                    if (entry.is-dir) {
+                        FileTransfer.selected-local-path = "";
+                        FileTransfer.navigate-local(entry.path);
+                    } else if (root.has-session) {
+                        FileTransfer.upload-file(entry.path);
+                    }
+                }
+            }
+
+            Rectangle {
+                x: root.pane-width;
+                width: 1px;
+                background: Theme.hairline;
+            }
+
+            FilePane {
+                x: root.pane-width + 1px;
+                width: root.pane-width;
+                title: "Remote";
+                active: root.remote-active;
+                enabled: root.has-session;
+                busy: FileTransfer.connecting;
+                notice: FileTransfer.sessions.length == 0 ? "Connect to an SSH host to browse files" : !root.has-session ? "Choose a session above" : "";
+                path <=> FileTransfer.remote-path;
+                entries: FileTransfer.remote-entries;
+                selected-path: FileTransfer.selected-remote-path;
+                activated => {
+                    root.remote-active = true;
+                }
+                navigate(path) => {
+                    FileTransfer.selected-remote-path = "";
+                    FileTransfer.navigate-remote(path);
+                }
+                selected(entry) => {
+                    root.remote-active = true;
+                    root.remote-entry = entry;
+                    FileTransfer.selected-remote-path = entry.path;
+                }
+                opened(entry) => {
+                    if (entry.is-dir) {
+                        FileTransfer.selected-remote-path = "";
+                        FileTransfer.navigate-remote(entry.path);
+                    } else {
+                        FileTransfer.download-file(entry.path);
+                    }
+                }
+            }
+        }
+    }
+
+    if FileTransfer.transfers.length > 0 && FileTransfer.queue-expanded: Card {
+        x: parent.width - self.width - 16px;
+        y: parent.height - self.height - 54px;
+        width: min(400px, parent.width - 32px);
+        height: min(41px + FileTransfer.transfers.length * 50px + 6px, max(141px, parent.height - 120px), 347px);
+        clip: true;
+
+        HorizontalLayout {
+            y: 0;
+            height: 40px;
+            padding-left: 12px;
+            padding-right: 6px;
+            spacing: 8px;
+            cross-axis-alignment: center;
+            Label {
+                horizontal-stretch: 1;
+                text: "Transfers";
+                font-weight: 600;
+            }
+
+            Button {
+                height: 26px;
+                text: "Clear done";
+                clicked => {
+                    FileTransfer.clear-completed-transfers();
+                }
+            }
+
+            IconButton {
+                icon: Icons.chevron-down;
+                label: "Hide transfers";
+                clicked => {
+                    FileTransfer.queue-expanded = false;
+                }
+            }
+        }
+
+        Rectangle {
+            y: 40px;
+            height: 1px;
+            background: Theme.hairline;
+        }
+
+        ListView {
+            x: 0;
+            y: 41px;
+            width: parent.width;
+            height: parent.height - 42px;
+            for item in FileTransfer.transfers: TransferRow {
+                item: item;
+            }
+        }
+    }
+    if FileTransfer.transfers.length > 0: Rectangle {
+        x: parent.width - self.width - 16px;
+        y: parent.height - self.height - 16px;
+        width: min(pill-content.preferred-width, parent.width - 32px);
+        height: 30px;
+        border-radius: 15px;
+        border-width: 1px;
+        border-color: FileTransfer.active-transfer-count > 0 ? Theme.accent : Theme.border;
+        background: Theme.raised;
+
+        accessible-role: button;
+        accessible-label: "Transfers, " + FileTransfer.transfer-summary;
+        accessible-action-default => {
+            FileTransfer.queue-expanded = !FileTransfer.queue-expanded;
+        }
+
+        Rectangle {
+            border-radius: 15px;
+            background: pill-touch.has-hover ? Theme.hover : transparent;
+        }
+
+        pill-touch := TouchArea {
+            clicked => {
+                FileTransfer.queue-expanded = !FileTransfer.queue-expanded;
+            }
+        }
+
+        pill-content := HorizontalLayout {
+            padding-left: 11px;
+            padding-right: 12px;
+            spacing: 7px;
+            cross-axis-alignment: center;
+            Icon {
+                source: Icons.transfers;
+                size: 14px;
+                colorize: FileTransfer.active-transfer-count > 0 ? Theme.accent : Theme.text-2;
+            }
+
+            Label {
+                text: FileTransfer.transfer-summary != "" ? FileTransfer.transfer-summary : "Transfers";
+                font-size: 12px;
+            }
+        }
+    }
+}

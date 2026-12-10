@@ -48,6 +48,14 @@ export global Settings {
     // Result of the last ~/.ssh/config import, shown next to the button.
     in property <string> import-status;
 
+    // File Transfer
+    // Folder the local pane opens in. Empty: the home folder.
+    in-out property <string> default-local-dir;
+    in-out property <int> transfer-concurrency: 2;
+
+    // Tunnels
+    in-out property <string> default-bind-addr: "127.0.0.1";
+
     callback set-theme-mode(int);
     callback set-layout-mode(int);
     callback set-tool-panels-mode(int);
@@ -71,6 +79,9 @@ export global Settings {
     callback set-keepalive-seconds(int);
     callback set-auto-reconnect(bool);
     callback import-ssh-config();
+    callback set-default-local-dir(string);
+    callback set-transfer-concurrency(int);
+    callback set-default-bind-addr(string);
 }
 
 component SettingRow inherits Rectangle {
@@ -545,6 +556,69 @@ component HostsPage inherits VerticalLayout {
     }
 }
 
+component FileTransferSettingsPage inherits VerticalLayout {
+    SettingRow {
+        label: "Local folder";
+        TextField {
+            width: 280px;
+            label: "Local folder";
+            placeholder: "Home folder";
+            text: Settings.default-local-dir;
+            edited(text) => {
+                Settings.default-local-dir = text;
+                Settings.set-default-local-dir(text);
+            }
+        }
+
+        Label {
+            text: "Where the local pane opens";
+            color: Theme.text-2;
+        }
+    }
+
+    SettingRow {
+        label: "Transfers at once";
+        Stepper {
+            label: "transfers at once";
+            text: Settings.transfer-concurrency;
+            decrement => {
+                Settings.transfer-concurrency = max(1, Settings.transfer-concurrency - 1);
+                Settings.set-transfer-concurrency(Settings.transfer-concurrency);
+            }
+            increment => {
+                Settings.transfer-concurrency = min(8, Settings.transfer-concurrency + 1);
+                Settings.set-transfer-concurrency(Settings.transfer-concurrency);
+            }
+        }
+
+        Label {
+            text: "Other files wait in the queue";
+            color: Theme.text-2;
+        }
+    }
+}
+
+component TunnelsSettingsPage inherits VerticalLayout {
+    SettingRow {
+        label: "Bind address";
+        TextField {
+            width: 200px;
+            label: "Default bind address";
+            placeholder: "127.0.0.1";
+            text: Settings.default-bind-addr;
+            edited(text) => {
+                Settings.default-bind-addr = text;
+                Settings.set-default-bind-addr(text);
+            }
+        }
+
+        Label {
+            text: "Used for new tunnels. 0.0.0.0 accepts connections from other machines";
+            color: Theme.text-2;
+        }
+    }
+}
+
 export component SettingsModal inherits Card {
     property <[string]> categories: ["General", "Appearance", "Terminal", "Hosts", "File Transfer", "Tunnels", "Vault", "Sync", "Keyboard"];
     property <length> rail-width: 200px;
@@ -630,7 +704,9 @@ export component SettingsModal inherits Card {
                 }
                 if Settings.category == 2: TerminalPage { }
                 if Settings.category == 3: HostsPage { }
-                if Settings.category > 3: Label {
+                if Settings.category == 4: FileTransferSettingsPage { }
+                if Settings.category == 5: TunnelsSettingsPage { }
+                if Settings.category > 5: Label {
                     height: 48px;
                     text: "No settings here yet.";
                     color: Theme.text-2;

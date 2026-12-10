@@ -1,2 +1,19 @@
 //! Phase 2: Dual-panel File Transfer client, background transfer queue,
 //! auto-reconnect with last-directory restore, and remote file editing.
+
+pub mod client;
+pub mod entries;
+pub mod error;
+pub mod queue;
+pub mod remote_edit;
+
+pub use client::{SftpClient, TRANSFER_CHUNK_SIZE};
+pub use entries::{
+    FileEntryInfo, format_permissions, format_size, format_speed, format_timestamp,
+    join_remote_path, list_local_dir, local_delete, local_mkdir, local_rename,
+    normalize_local_path, normalize_remote_path, parent_entry_local, parent_entry_remote,
+    parent_remote_path, sort_entries,
+};
+pub use error::SftpError;
+pub use queue::{TransferDirection, TransferQueue, TransferStatus, TransferTaskSnapshot};
+pub use remote_edit::{RemoteEditEvent, RemoteEditManager};

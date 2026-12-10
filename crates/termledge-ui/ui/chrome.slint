@@ -9,8 +9,10 @@ export global Shell {
     in property <int> platform: 0;
     in-out property <bool> sidebar-visible: true;
     in-out property <length> sidebar-width: 248px;
-    // 0=none, 1=palette, 2=quick-connect, 3=settings, 4=workspace-menu, 5=workspace-settings
+    // 0=none, 1=palette, 2=quick-connect, 3=settings, 4=workspace-menu, 5=workspace-settings, 6=tool-modal
     in-out property <int> overlay: 0;
+    // Panel shown by overlay 6. 0=File Transfer, 1=Tunnels, 2=Snippets
+    in-out property <int> active-tool-panel: 0;
     // 0=Sidebar, 1=Modal
     in-out property <int> tool-panels-mode: 0;
     in property <string> active-workspace-name: "Work";

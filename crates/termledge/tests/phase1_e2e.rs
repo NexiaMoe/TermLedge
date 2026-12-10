@@ -457,16 +457,12 @@ fn e2e_all_phase1_slint_callbacks_are_wired() {
     let main_rs_path = manifest_dir.join("src/main.rs");
     let main_src = std::fs::read_to_string(&main_rs_path).expect("read main.rs");
 
-    // Explicitly documented non-Phase-1 or Slint-default callbacks:
+    // Explicitly documented non-Phase-1/2 or Slint-default callbacks:
     let allowed_unwired: BTreeSet<&str> = [
         // Slint provides default implementation in chrome.slint (`toggle-sidebar => { ... }`)
         "Shell.toggle_sidebar",
         // Lifecycle notification after `Shell.hide-overlay()` sets overlay = 0
         "Shell.close_overlay",
-        // Phase 2: Detached File Transfer / Tunnels / Snippets modal panels
-        "Shell.open_tool_panel",
-        // Phase 2: Sidebar tunnel toggle switches
-        "SidebarState.toggle_switch",
         // Phase 3: Encrypted Vault lock/unlock popover
         "Shell.vault_clicked",
         // Phase 3: Mouse text selection & copy/paste

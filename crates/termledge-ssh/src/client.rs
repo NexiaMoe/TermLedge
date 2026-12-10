@@ -3,7 +3,8 @@ use crate::known_hosts::{KnownHostCheck, PendingHostKeyPrompt, check_known_host}
 use crate::os_detect::{OS_PROBE_COMMAND, parse_os_release};
 use chrono::Utc;
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
-use russh::{ChannelMsg, client};
+use russh::{Channel, ChannelMsg, ChannelOpenFailure, client};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,6 +13,14 @@ use termledge_core::store::Store;
 use termledge_core::transport::{SessionEvent, SessionTransport, TransportError};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
+
+/// Maps remote forwarded `(bind_addr, bind_port)` (or `("", bind_port)`) to local
+/// `(target_host, target_port)` for `-R` remote port forwarding channels.
+pub type RemoteForwardRegistry = Arc<Mutex<HashMap<(String, u16), (String, u16)>>>;
+
+pub fn new_remote_forward_registry() -> RemoteForwardRegistry {
+    Arc::new(Mutex::new(HashMap::new()))
+}
 
 #[derive(Debug, Error)]
 pub enum SshError {
@@ -50,6 +59,8 @@ enum SshCommand {
 
 pub struct SshSession {
     cmd_tx: mpsc::UnboundedSender<SshCommand>,
+    handle: Arc<client::Handle<ClientHandler>>,
+    remote_forwards: RemoteForwardRegistry,
 }
 
 impl SessionTransport for SshSession {
@@ -70,11 +81,31 @@ impl SessionTransport for SshSession {
     }
 }
 
-struct ClientHandler {
+pub struct ClientHandler {
     host_port: String,
     host_label: String,
     store: Arc<Mutex<Store>>,
     prompt_tx: mpsc::UnboundedSender<PendingHostKeyPrompt>,
+    remote_forwards: RemoteForwardRegistry,
+}
+
+pub(crate) fn lookup_remote_forward(
+    registry: &RemoteForwardRegistry,
+    connected_address: &str,
+    connected_port: u16,
+) -> Option<(String, u16)> {
+    let map = registry.lock().ok()?;
+    if let Some(target) = map.get(&(connected_address.to_string(), connected_port)) {
+        return Some(target.clone());
+    }
+    for fallback in ["", "127.0.0.1", "0.0.0.0", "localhost", "::"] {
+        if fallback != connected_address
+            && let Some(target) = map.get(&(fallback.to_string(), connected_port))
+        {
+            return Some(target.clone());
+        }
+    }
+    None
 }
 
 impl client::Handler for ClientHandler {
@@ -129,6 +160,126 @@ impl client::Handler for ClientHandler {
             }
         }
     }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let Ok(port) = u16::try_from(connected_port) else {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+
+        let Some((target_host, target_port)) =
+            lookup_remote_forward(&self.remote_forwards, connected_address, port)
+        else {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+
+        tokio::spawn(async move {
+            match tokio::net::TcpStream::connect((target_host.as_str(), target_port)).await {
+                Ok(mut local_stream) => {
+                    reply.accept().await;
+                    let mut ssh_stream = channel.into_stream();
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut ssh_stream, &mut local_stream).await;
+                }
+                Err(_) => {
+                    reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                }
+            }
+        });
+
+        Ok(())
+    }
+}
+
+/// Dial, perform TOFU host-key verification, and authenticate a multiplexed SSH handle.
+///
+/// The returned `client::Handle<ClientHandler>` can be shared via `Arc` to open PTY shells,
+/// SFTP subsystems (`open_sftp_stream`), and port-forwarding tunnels (`TunnelManager`) over a
+/// single authenticated SSH connection.
+pub async fn connect_ssh_handle(
+    cfg: &SshConnectConfig,
+    store: Arc<Mutex<Store>>,
+    prompt_tx: mpsc::UnboundedSender<PendingHostKeyPrompt>,
+    remote_forwards: RemoteForwardRegistry,
+) -> Result<client::Handle<ClientHandler>, SshError> {
+    let ssh_cfg = Arc::new(client::Config {
+        keepalive_interval: (cfg.keepalive_secs > 0)
+            .then(|| Duration::from_secs(u64::from(cfg.keepalive_secs))),
+        keepalive_max: 3,
+        ..Default::default()
+    });
+
+    let handler = ClientHandler {
+        host_port: format!("{}:{}", cfg.hostname, cfg.port),
+        host_label: cfg.host_label.clone(),
+        store: store.clone(),
+        prompt_tx: prompt_tx.clone(),
+        remote_forwards,
+    };
+
+    let mut session = if let ProxyConfig::JumpHost { ref target } = cfg.proxy {
+        let (jump_user, jump_host, jump_port) = parse_user_host_port(target, &cfg.username);
+        let jump_stream = dial_tcp(&jump_host, jump_port, &ProxyConfig::None).await?;
+        let jump_handler = ClientHandler {
+            host_port: format!("{jump_host}:{jump_port}"),
+            host_label: jump_host.clone(),
+            store: store.clone(),
+            prompt_tx: prompt_tx.clone(),
+            remote_forwards: new_remote_forward_registry(),
+        };
+        let mut jump_session =
+            client::connect_stream(ssh_cfg.clone(), jump_stream, jump_handler).await?;
+        authenticate(
+            &mut jump_session,
+            &jump_user,
+            cfg.identity_file.as_deref(),
+            cfg.key_passphrase.as_deref(),
+            cfg.password.as_deref(),
+        )
+        .await?;
+
+        let direct = jump_session
+            .channel_open_direct_tcpip(&cfg.hostname, u32::from(cfg.port), "127.0.0.1", 0)
+            .await?;
+        client::connect_stream(ssh_cfg, direct.into_stream(), handler).await?
+    } else {
+        let stream = dial_tcp(&cfg.hostname, cfg.port, &cfg.proxy).await?;
+        client::connect_stream(ssh_cfg, stream, handler).await?
+    };
+
+    authenticate(
+        &mut session,
+        &cfg.username,
+        cfg.identity_file.as_deref(),
+        cfg.key_passphrase.as_deref(),
+        cfg.password.as_deref(),
+    )
+    .await?;
+
+    Ok(session)
+}
+
+/// Open an SFTP subsystem channel on an existing authenticated SSH handle.
+pub async fn open_sftp_stream(
+    handle: &client::Handle<ClientHandler>,
+) -> Result<russh::ChannelStream<client::Msg>, SshError> {
+    let channel = handle.channel_open_session().await?;
+    channel.request_subsystem(true, "sftp").await?;
+    Ok(channel.into_stream())
 }
 
 impl SshSession {
@@ -138,60 +289,13 @@ impl SshSession {
         prompt_tx: mpsc::UnboundedSender<PendingHostKeyPrompt>,
         event_tx: mpsc::UnboundedSender<SessionEvent>,
     ) -> Result<Self, SshError> {
-        let ssh_cfg = Arc::new(client::Config {
-            keepalive_interval: (cfg.keepalive_secs > 0)
-                .then(|| Duration::from_secs(u64::from(cfg.keepalive_secs))),
-            keepalive_max: 3,
-            ..Default::default()
-        });
-
-        let handler = ClientHandler {
-            host_port: format!("{}:{}", cfg.hostname, cfg.port),
-            host_label: cfg.host_label.clone(),
-            store: store.clone(),
-            prompt_tx: prompt_tx.clone(),
-        };
-
-        let mut session = if let ProxyConfig::JumpHost { ref target } = cfg.proxy {
-            let (jump_user, jump_host, jump_port) = parse_user_host_port(target, &cfg.username);
-            let jump_stream = dial_tcp(&jump_host, jump_port, &ProxyConfig::None).await?;
-            let jump_handler = ClientHandler {
-                host_port: format!("{jump_host}:{jump_port}"),
-                host_label: jump_host.clone(),
-                store: store.clone(),
-                prompt_tx: prompt_tx.clone(),
-            };
-            let mut jump_session =
-                client::connect_stream(ssh_cfg.clone(), jump_stream, jump_handler).await?;
-            authenticate(
-                &mut jump_session,
-                &jump_user,
-                cfg.identity_file.as_deref(),
-                cfg.key_passphrase.as_deref(),
-                cfg.password.as_deref(),
-            )
-            .await?;
-
-            let direct = jump_session
-                .channel_open_direct_tcpip(&cfg.hostname, u32::from(cfg.port), "127.0.0.1", 0)
-                .await?;
-            client::connect_stream(ssh_cfg, direct.into_stream(), handler).await?
-        } else {
-            let stream = dial_tcp(&cfg.hostname, cfg.port, &cfg.proxy).await?;
-            client::connect_stream(ssh_cfg, stream, handler).await?
-        };
-
-        authenticate(
-            &mut session,
-            &cfg.username,
-            cfg.identity_file.as_deref(),
-            cfg.key_passphrase.as_deref(),
-            cfg.password.as_deref(),
-        )
-        .await?;
+        let remote_forwards = new_remote_forward_registry();
+        let session =
+            connect_ssh_handle(&cfg, store, prompt_tx, remote_forwards.clone()).await?;
+        let handle = Arc::new(session);
 
         // Best-effort silent OS probe so host icon metadata caches automatically.
-        if let Ok(mut probe) = session.channel_open_session().await {
+        if let Ok(mut probe) = handle.channel_open_session().await {
             let probe_tx = event_tx.clone();
             tokio::spawn(async move {
                 if probe.exec(true, OS_PROBE_COMMAND).await.is_ok() {
@@ -211,7 +315,7 @@ impl SshSession {
             });
         }
 
-        let mut channel = session.channel_open_session().await?;
+        let mut channel = handle.channel_open_session().await?;
         channel
             .request_pty(
                 false,
@@ -227,9 +331,10 @@ impl SshSession {
 
         let _ = event_tx.send(SessionEvent::Connected);
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SshCommand>();
+        let keep_handle = handle.clone();
 
         tokio::spawn(async move {
-            let _keep_session = session;
+            let _keep_session = keep_handle;
             loop {
                 tokio::select! {
                     Some(cmd) = cmd_rx.recv() => {
@@ -273,7 +378,21 @@ impl SshSession {
             }
         });
 
-        Ok(Self { cmd_tx })
+        Ok(Self {
+            cmd_tx,
+            handle,
+            remote_forwards,
+        })
+    }
+
+    /// Returns the shared SSH client handle for multiplexing SFTP channels and tunnels.
+    pub fn handle(&self) -> Arc<client::Handle<ClientHandler>> {
+        self.handle.clone()
+    }
+
+    /// Returns the `-R` remote forward registry bound to this SSH session's handler.
+    pub fn remote_forwards(&self) -> RemoteForwardRegistry {
+        self.remote_forwards.clone()
     }
 }
 
@@ -330,4 +449,39 @@ fn expand_tilde(path: &str) -> PathBuf {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_remote_forward_checks_exact_then_fallbacks() {
+        let reg = new_remote_forward_registry();
+        {
+            let mut m = reg.lock().unwrap();
+            m.insert(("".into(), 8080), ("127.0.0.1".into(), 3000));
+            m.insert(("10.0.0.5".into(), 8080), ("127.0.0.1".into(), 4000));
+            m.insert(("127.0.0.1".into(), 9090), ("localhost".into(), 5000));
+            m.insert(("0.0.0.0".into(), 7070), ("localhost".into(), 6000));
+        }
+
+        assert_eq!(
+            lookup_remote_forward(&reg, "10.0.0.5", 8080),
+            Some(("127.0.0.1".into(), 4000))
+        );
+        assert_eq!(
+            lookup_remote_forward(&reg, "192.168.1.2", 8080),
+            Some(("127.0.0.1".into(), 3000))
+        );
+        assert_eq!(
+            lookup_remote_forward(&reg, "localhost", 9090),
+            Some(("localhost".into(), 5000))
+        );
+        assert_eq!(
+            lookup_remote_forward(&reg, "127.0.0.1", 7070),
+            Some(("localhost".into(), 6000))
+        );
+        assert_eq!(lookup_remote_forward(&reg, "127.0.0.1", 9999), None);
+    }
 }

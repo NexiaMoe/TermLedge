@@ -1,0 +1,385 @@
+use std::cmp::Ordering;
+use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
+
+use crate::error::SftpError;
+
+/// Metadata for a single file or directory entry in either the local or remote panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntryInfo {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_ts: i64,
+    pub permissions: String,
+}
+
+/// Formats UNIX permission bits (lowest 9 bits) into an `rwxr-xr-x` string.
+pub fn format_permissions(mode: u32) -> String {
+    let bits = [
+        (0o400, 'r'),
+        (0o200, 'w'),
+        (0o100, 'x'),
+        (0o040, 'r'),
+        (0o020, 'w'),
+        (0o010, 'x'),
+        (0o004, 'r'),
+        (0o002, 'w'),
+        (0o001, 'x'),
+    ];
+    let mut out = String::with_capacity(9);
+    for (mask, ch) in bits {
+        if mode & mask != 0 {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+    }
+    out
+}
+
+/// Sorts entries directories-first, then alphabetically (case-insensitive with exact tiebreak).
+pub fn sort_entries(entries: &mut [FileEntryInfo]) {
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| Ordering::Equal)
+    });
+}
+
+/// Normalizes a POSIX remote path (collapses redundant slashes, `.` and `..`).
+pub fn normalize_remote_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/".to_string();
+    }
+
+    let is_abs = trimmed.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && parts.last() != Some(&"..") {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+
+    if is_abs {
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Joins a POSIX remote directory path with a child name.
+pub fn join_remote_path(dir: &str, name: &str) -> String {
+    let clean_name = name.trim_matches('/');
+    if clean_name.is_empty() {
+        return normalize_remote_path(dir);
+    }
+    let norm_dir = normalize_remote_path(dir);
+    if norm_dir == "/" {
+        format!("/{clean_name}")
+    } else if norm_dir == "." {
+        clean_name.to_string()
+    } else {
+        format!("{norm_dir}/{clean_name}")
+    }
+}
+
+/// Returns the parent directory of a POSIX remote path, or `None` if already at `/`.
+pub fn parent_remote_path(path: &str) -> Option<String> {
+    let norm = normalize_remote_path(path);
+    if norm == "/" || norm == "." {
+        return None;
+    }
+    match norm.rfind('/') {
+        Some(0) => Some("/".to_string()),
+        Some(idx) => Some(norm[..idx].to_string()),
+        None => Some(".".to_string()),
+    }
+}
+
+/// Returns a synthetic `..` entry for navigating up from a remote directory, if not at root.
+pub fn parent_entry_remote(path: &str) -> Option<FileEntryInfo> {
+    parent_remote_path(path).map(|parent| FileEntryInfo {
+        name: "..".to_string(),
+        path: parent,
+        is_dir: true,
+        size: 0,
+        modified_ts: 0,
+        permissions: "-".to_string(),
+    })
+}
+
+/// Normalizes a local filesystem path lexically (resolving `.` and `..` without requiring existence).
+pub fn normalize_local_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+/// Returns a synthetic `..` entry for navigating up from a local directory, if a parent exists.
+pub fn parent_entry_local(path: &Path) -> Option<FileEntryInfo> {
+    let clean = normalize_local_path(path);
+    clean.parent().map(|parent| FileEntryInfo {
+        name: "..".to_string(),
+        path: parent.to_string_lossy().into_owned(),
+        is_dir: true,
+        size: 0,
+        modified_ts: 0,
+        permissions: "-".to_string(),
+    })
+}
+
+/// Lists entries in a local directory, sorted directories-first then alphabetically.
+pub fn list_local_dir(path: &Path) -> Result<Vec<FileEntryInfo>, SftpError> {
+    let base = std::fs::canonicalize(path).unwrap_or_else(|_| normalize_local_path(path));
+    let read_dir = std::fs::read_dir(&base)?;
+    let mut entries = Vec::new();
+
+    for entry_res in read_dir {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let entry_path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+
+        // Follow symlinks when possible so symlinked directories can be navigated; fall back to symlink metadata.
+        let metadata = match std::fs::metadata(&entry_path).or_else(|_| entry.metadata()) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+
+        let is_dir = metadata.is_dir();
+        let size = if is_dir { 0 } else { metadata.len() };
+        let modified_ts = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        let permissions = local_permissions_string(&metadata);
+
+        entries.push(FileEntryInfo {
+            name,
+            path: entry_path.to_string_lossy().into_owned(),
+            is_dir,
+            size,
+            modified_ts,
+            permissions,
+        });
+    }
+
+    sort_entries(&mut entries);
+    Ok(entries)
+}
+
+#[cfg(unix)]
+fn local_permissions_string(metadata: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    format_permissions(metadata.permissions().mode())
+}
+
+#[cfg(not(unix))]
+fn local_permissions_string(_metadata: &std::fs::Metadata) -> String {
+    "-".to_string()
+}
+
+/// Creates a new local directory.
+pub fn local_mkdir(path: &Path) -> Result<(), SftpError> {
+    std::fs::create_dir(path)?;
+    Ok(())
+}
+
+/// Renames or moves a local file or directory.
+pub fn local_rename(from: &Path, to: &Path) -> Result<(), SftpError> {
+    std::fs::rename(from, to)?;
+    Ok(())
+}
+
+/// Deletes a local file or directory (recursively if it is a directory).
+pub fn local_delete(path: &Path) -> Result<(), SftpError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        std::fs::remove_dir_all(path)?;
+    } else {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Formats a byte count into a human-readable string (e.g., `512 B`, `1.5 KB`, `2.3 MB`).
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit_idx = 0usize;
+    while value >= 1024.0 && unit_idx + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit_idx += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit_idx])
+}
+
+/// Formats a UNIX timestamp (seconds since epoch) into `YYYY-MM-DD HH:MM` in local time.
+/// Returns `"-"` if the timestamp is `<= 0` or invalid.
+pub fn format_timestamp(ts: i64) -> String {
+    if ts <= 0 {
+        return "-".to_string();
+    }
+    match DateTime::from_timestamp(ts, 0) {
+        Some(utc) => utc.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),
+        None => "-".to_string(),
+    }
+}
+
+/// Formats a transfer speed in bytes per second into a human-readable string (e.g., `1.2 MB/s`).
+pub fn format_speed(bytes_per_sec: f64) -> String {
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
+        return "0 B/s".to_string();
+    }
+    const UNITS: [&str; 5] = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
+    if bytes_per_sec < 1024.0 {
+        return format!("{} B/s", bytes_per_sec.round() as u64);
+    }
+    let mut value = bytes_per_sec;
+    let mut unit_idx = 0usize;
+    while value >= 1024.0 && unit_idx + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit_idx += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit_idx])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_format_permissions() {
+        assert_eq!(format_permissions(0o755), "rwxr-xr-x");
+        assert_eq!(format_permissions(0o644), "rw-r--r--");
+        assert_eq!(format_permissions(0o100600), "rw-------");
+        assert_eq!(format_permissions(0o000), "---------");
+        assert_eq!(format_permissions(0o777), "rwxrwxrwx");
+    }
+
+    #[test]
+    fn test_format_size() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(1024), "1.0 KB");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(1024 * 1024), "1.0 MB");
+        assert_eq!(format_size(5 * 1024 * 1024 / 2), "2.5 MB");
+        assert_eq!(format_size(1024 * 1024 * 1024), "1.0 GB");
+    }
+
+    #[test]
+    fn test_format_speed() {
+        assert_eq!(format_speed(0.0), "0 B/s");
+        assert_eq!(format_speed(-10.0), "0 B/s");
+        assert_eq!(format_speed(f64::NAN), "0 B/s");
+        assert_eq!(format_speed(500.0), "500 B/s");
+        assert_eq!(format_speed(1536.0), "1.5 KB/s");
+        assert_eq!(format_speed(2.5 * 1024.0 * 1024.0), "2.5 MB/s");
+    }
+
+    #[test]
+    fn test_format_timestamp() {
+        assert_eq!(format_timestamp(0), "-");
+        assert_eq!(format_timestamp(-5), "-");
+        let formatted = format_timestamp(1_700_000_000);
+        assert_eq!(formatted.len(), 16); // YYYY-MM-DD HH:MM
+        assert!(formatted.contains('-'));
+        assert!(formatted.contains(':'));
+    }
+
+    #[test]
+    fn test_remote_path_helpers() {
+        assert_eq!(normalize_remote_path("/"), "/");
+        assert_eq!(normalize_remote_path("/var/log//nginx/../"), "/var/log");
+        assert_eq!(join_remote_path("/", "etc"), "/etc");
+        assert_eq!(join_remote_path("/var/log", "syslog"), "/var/log/syslog");
+        assert_eq!(parent_remote_path("/var/log"), Some("/var".to_string()));
+        assert_eq!(parent_remote_path("/var"), Some("/".to_string()));
+        assert_eq!(parent_remote_path("/"), None);
+        assert_eq!(parent_entry_remote("/var/log").unwrap().name, "..");
+        assert_eq!(parent_entry_remote("/var/log").unwrap().path, "/var");
+    }
+
+    #[test]
+    fn test_local_fs_operations_and_sorting() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        local_mkdir(&root.join("zeta_dir")).unwrap();
+        local_mkdir(&root.join("Alpha_dir")).unwrap();
+        std::fs::write(root.join("zebra.txt"), b"hello").unwrap();
+        std::fs::write(root.join("apple.txt"), b"world!").unwrap();
+
+        let entries = list_local_dir(root).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["Alpha_dir", "zeta_dir", "apple.txt", "zebra.txt"]);
+        assert!(entries[0].is_dir);
+        assert!(entries[1].is_dir);
+        assert!(!entries[2].is_dir);
+        assert_eq!(entries[2].size, 6);
+        assert_eq!(entries[3].size, 5);
+
+        #[cfg(unix)]
+        assert_eq!(entries[2].permissions.len(), 9);
+
+        // Rename file and directory
+        local_rename(&root.join("zebra.txt"), &root.join("beta.txt")).unwrap();
+        assert!(!root.join("zebra.txt").exists());
+        assert!(root.join("beta.txt").exists());
+
+        // Delete file and non-empty directory
+        std::fs::write(root.join("zeta_dir").join("nested.txt"), b"x").unwrap();
+        local_delete(&root.join("beta.txt")).unwrap();
+        local_delete(&root.join("zeta_dir")).unwrap();
+
+        let after = list_local_dir(root).unwrap();
+        let after_names: Vec<&str> = after.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(after_names, vec!["Alpha_dir", "apple.txt"]);
+    }
+}

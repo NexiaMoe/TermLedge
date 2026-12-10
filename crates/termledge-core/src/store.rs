@@ -503,6 +503,28 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_tunnel(&self, tunnel_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM tunnels WHERE id = ?1", params![tunnel_id])?;
+        Ok(())
+    }
+
+    pub fn update_host_dirs(
+        &self,
+        host_id: &str,
+        last_local_dir: Option<&str>,
+        last_remote_dir: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE hosts SET last_local_dir = COALESCE(?2, last_local_dir),
+                              last_remote_dir = COALESCE(?3, last_remote_dir),
+                              updated_at = ?4
+             WHERE id = ?1",
+            params![host_id, last_local_dir, last_remote_dir, Utc::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
     pub fn list_snippets(&self, workspace_id: &str) -> Result<Vec<Snippet>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, workspace_id, name, body
@@ -535,6 +557,12 @@ impl Store {
                  body = excluded.body",
             params![snippet.id, snippet.workspace_id, snippet.name, snippet.body],
         )?;
+        Ok(())
+    }
+
+    pub fn delete_snippet(&self, snippet_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM snippets WHERE id = ?1", params![snippet_id])?;
         Ok(())
     }
 

@@ -15,27 +15,42 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
+aes-gcm = "0.11"
 alacritty_terminal = "0.26"
 anyhow = "1.0"
+arboard = "3.7"
+argon2 = "0.6"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 cosmic-text = "0.19"
 dirs = "7.0"
+hex = "0.4"
+hmac = "0.13"
+keyring = "4.2"
+notify = "9.0"
+open = "5.3"
 portable-pty = "0.9"
+rand = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rfd = "0.18"
 rusqlite = { version = "0.43", features = ["bundled"] }
 russh = "0.66"
+russh-sftp = "4.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serialport = "4.10"
+sha2 = "0.11"
 slint = { version = "1.19", features = ["unstable-winit-030"] }
 slint-build = "1.19"
+ssh-key = { version = "0.7.0-rc.13", features = ["ed25519", "rsa", "rand_core", "encryption"] }
+tempfile = "3.20"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["full"] }
 tokio-socks = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.16", features = ["v4", "serde"] }
+zeroize = { version = "1.9", features = ["derive"] }
 
 [profile.dev]
 opt-level = 1

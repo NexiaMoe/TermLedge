@@ -1,0 +1,477 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { HostOption, TunnelItem } from "types.slint";
+import { Button, Icon, IconButton, Label, SegmentedControl, Switch, TextField } from "controls.slint";
+import { Settings } from "settings.slint";
+
+export global Tunnels {
+    // Rows are grouped under a host heading wherever `host-id` changes, so keep each host's tunnels adjacent.
+    in property <[TunnelItem]> items;
+    in property <[HostOption]> hosts;
+    // Empty: the form adds a tunnel. Otherwise the tunnel being edited.
+    in-out property <string> editing-id;
+    in-out property <string> form-host-id;
+    // 0=Local -L, 1=Remote -R, 2=Dynamic -D
+    in-out property <int> form-kind: 0;
+    in-out property <string> form-bind-addr: "127.0.0.1";
+    in-out property <string> form-bind-port: "8080";
+    in-out property <string> form-target-host: "127.0.0.1";
+    in-out property <string> form-target-port: "80";
+    in property <string> form-error;
+    in-out property <bool> form-open;
+
+    // (tunnel id, on)
+    callback toggle-tunnel(string, bool);
+    // (host id, on)
+    callback toggle-host-tunnels(string, bool);
+    // Reads the form fields. The handler closes the form by clearing `form-open` once the tunnel is saved.
+    callback save-tunnel();
+    callback delete-tunnel(string);
+}
+
+component HostSelect inherits Rectangle {
+    in property <[HostOption]> options;
+    in property <string> current-id;
+    in property <string> label;
+    callback selected(string);
+
+    height: 30px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: touch.has-hover ? Theme.control-hover : Theme.field;
+
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-action-default => {
+        popup.show();
+    }
+
+    touch := TouchArea {
+        clicked => {
+            popup.show();
+        }
+    }
+
+    Rectangle {
+        x: 10px;
+        width: parent.width - 40px;
+        if root.current-id == "": Label {
+            x: 0;
+            width: parent.width;
+            text: root.options.length == 0 ? "No saved hosts" : "Choose a host";
+            color: Theme.text-3;
+        }
+        for option in root.options: Label {
+            x: 0;
+            width: parent.width;
+            visible: option.id == root.current-id;
+            text: option.label;
+        }
+    }
+
+    Icon {
+        x: parent.width - 22px;
+        source: Icons.chevron-down;
+        size: 14px;
+        colorize: Theme.text-3;
+    }
+
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: root.width;
+        height: min(max(1, root.options.length) * 28px + 8px, 232px);
+        Rectangle {
+            background: Theme.raised;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.border;
+            ListView {
+                x: 4px;
+                y: 4px;
+                width: parent.width - 8px;
+                height: parent.height - 8px;
+                for option in root.options: Rectangle {
+                    height: 28px;
+                    border-radius: 4px;
+                    background: option-touch.has-hover ? Theme.accent-soft : transparent;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 8px;
+                        Label {
+                            horizontal-stretch: 1;
+                            text: option.label;
+                        }
+
+                        if option.id == root.current-id: VerticalLayout {
+                            alignment: center;
+                            Icon {
+                                source: Icons.check;
+                                size: 14px;
+                                colorize: Theme.accent;
+                            }
+                        }
+                    }
+
+                    option-touch := TouchArea {
+                        clicked => {
+                            root.selected(option.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component FormRow inherits Rectangle {
+    in property <string> label;
+    height: 40px;
+    HorizontalLayout {
+        Label {
+            width: 96px;
+            text: root.label;
+            color: Theme.text-2;
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            spacing: 8px;
+            cross-axis-alignment: center;
+            @children
+        }
+    }
+}
+
+component TunnelForm inherits VerticalLayout {
+    padding-left: 20px;
+    padding-right: 20px;
+    padding-top: 6px;
+    padding-bottom: 14px;
+
+    FormRow {
+        label: "Host";
+        HostSelect {
+            width: 296px;
+            label: "Host";
+            options: Tunnels.hosts;
+            current-id: Tunnels.form-host-id;
+            selected(id) => {
+                Tunnels.form-host-id = id;
+            }
+        }
+    }
+
+    FormRow {
+        label: "Type";
+        SegmentedControl {
+            options: ["Local -L", "Remote -R", "Dynamic -D"];
+            current: Tunnels.form-kind;
+            selected(index) => {
+                Tunnels.form-kind = index;
+            }
+        }
+
+        Label {
+            text: Tunnels.form-kind == 0 ? "Listens on this computer, connects from the host" : Tunnels.form-kind == 1 ? "Listens on the host, connects from this computer" : "SOCKS5 proxy on this computer, routed through the host";
+            color: Theme.text-2;
+        }
+    }
+
+    FormRow {
+        label: "Bind";
+        TextField {
+            width: 200px;
+            label: "Bind address";
+            placeholder: "127.0.0.1";
+            text <=> Tunnels.form-bind-addr;
+        }
+
+        Label {
+            text: ":";
+            color: Theme.text-3;
+        }
+
+        TextField {
+            width: 88px;
+            label: "Bind port";
+            placeholder: "Port";
+            numeric: true;
+            text <=> Tunnels.form-bind-port;
+            accepted => {
+                Tunnels.save-tunnel();
+            }
+        }
+    }
+
+    if Tunnels.form-kind != 2: FormRow {
+        label: "Target";
+        TextField {
+            width: 200px;
+            label: "Target host";
+            placeholder: "127.0.0.1";
+            text <=> Tunnels.form-target-host;
+        }
+
+        Label {
+            text: ":";
+            color: Theme.text-3;
+        }
+
+        TextField {
+            width: 88px;
+            label: "Target port";
+            placeholder: "Port";
+            numeric: true;
+            text <=> Tunnels.form-target-port;
+            accepted => {
+                Tunnels.save-tunnel();
+            }
+        }
+    }
+
+    FormRow {
+        Button {
+            text: Tunnels.editing-id == "" ? "Add tunnel" : "Save";
+            kind: 1;
+            clicked => {
+                Tunnels.save-tunnel();
+            }
+        }
+
+        Button {
+            text: "Cancel";
+            clicked => {
+                Tunnels.form-open = false;
+                Tunnels.editing-id = "";
+            }
+        }
+
+        if Tunnels.form-error != "": Label {
+            text: Tunnels.form-error;
+            color: Theme.danger;
+        }
+    }
+}
+
+component KindBadge inherits Rectangle {
+    in property <int> kind;
+    width: 28px;
+    height: 18px;
+    border-radius: 4px;
+    background: Theme.control;
+    Text {
+        text: root.kind == 0 ? "-L" : root.kind == 1 ? "-R" : "-D";
+        color: Theme.text-2;
+        font-size: 11px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component TunnelRow inherits Rectangle {
+    in property <TunnelItem> item;
+    in property <bool> editing;
+    callback edit();
+
+    height: 36px;
+    background: root.editing ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+
+    touch := TouchArea { }
+
+    HorizontalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        KindBadge {
+            kind: root.item.kind;
+        }
+
+        Label {
+            text: root.item.kind == 2 ? "SOCKS5 on " + root.item.bind-addr + ":" + root.item.bind-port : root.item.bind-addr + ":" + root.item.bind-port + " -> " + root.item.target-host + ":" + root.item.target-port;
+            color: root.item.enabled ? Theme.text : Theme.text-2;
+        }
+
+        if root.item.error == "" && root.item.active: Label {
+            text: root.item.active-conns > 1 ? "Active, " + root.item.active-conns + " connections" : root.item.active-conns == 1 ? "Active, 1 connection" : "Active";
+            color: Theme.success;
+            font-size: 12px;
+        }
+        Label {
+            horizontal-stretch: 1;
+            text: root.item.error;
+            color: Theme.danger;
+            font-size: 12px;
+        }
+
+        IconButton {
+            icon: Icons.edit;
+            icon-size: 14px;
+            rest-color: Theme.text-3;
+            label: "Edit tunnel";
+            clicked => {
+                root.edit();
+            }
+        }
+
+        IconButton {
+            icon: Icons.delete;
+            icon-size: 14px;
+            rest-color: Theme.text-3;
+            danger: true;
+            label: "Delete tunnel";
+            clicked => {
+                Tunnels.delete-tunnel(root.item.id);
+            }
+        }
+
+        Switch {
+            checked: root.item.enabled;
+            label: (root.item.enabled ? "Close tunnel on port " : "Open tunnel on port ") + root.item.bind-port;
+            toggled(on) => {
+                Tunnels.toggle-tunnel(root.item.id, on);
+            }
+        }
+    }
+}
+
+component HostHeading inherits Rectangle {
+    in property <string> host-id;
+    in property <string> host-name;
+
+    height: 40px;
+    HorizontalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-top: 6px;
+        spacing: 8px;
+        cross-axis-alignment: center;
+        Icon {
+            source: Icons.ssh-host;
+            size: 14px;
+            colorize: Theme.text-3;
+        }
+
+        Label {
+            horizontal-stretch: 1;
+            text: root.host-name;
+            font-weight: 600;
+        }
+
+        Button {
+            height: 24px;
+            text: "Open all";
+            clicked => {
+                Tunnels.toggle-host-tunnels(root.host-id, true);
+            }
+        }
+
+        Button {
+            height: 24px;
+            text: "Close all";
+            clicked => {
+                Tunnels.toggle-host-tunnels(root.host-id, false);
+            }
+        }
+    }
+}
+
+export component TunnelsPanel inherits Rectangle {
+    function open-new() {
+        Tunnels.editing-id = "";
+        Tunnels.form-kind = 0;
+        Tunnels.form-bind-addr = Settings.default-bind-addr != "" ? Settings.default-bind-addr : "127.0.0.1";
+        Tunnels.form-bind-port = "8080";
+        Tunnels.form-target-host = "127.0.0.1";
+        Tunnels.form-target-port = "80";
+        if (Tunnels.form-host-id == "" && Tunnels.hosts.length > 0) {
+            Tunnels.form-host-id = Tunnels.hosts[0].id;
+        }
+        Tunnels.form-open = true;
+    }
+
+    function open-edit(item: TunnelItem) {
+        Tunnels.editing-id = item.id;
+        Tunnels.form-host-id = item.host-id;
+        Tunnels.form-kind = item.kind;
+        Tunnels.form-bind-addr = item.bind-addr;
+        Tunnels.form-bind-port = item.bind-port;
+        Tunnels.form-target-host = item.target-host;
+        Tunnels.form-target-port = item.target-port;
+        Tunnels.form-open = true;
+    }
+
+    VerticalLayout {
+        HorizontalLayout {
+            height: 52px;
+            padding-left: 20px;
+            padding-right: 20px;
+            spacing: 8px;
+            cross-axis-alignment: center;
+            Label {
+                horizontal-stretch: 1;
+                text: "Port Forwarding";
+                font-size: 16px;
+                font-weight: 600;
+            }
+
+            Button {
+                text: "+ New tunnel";
+                clicked => {
+                    if (Tunnels.form-open && Tunnels.editing-id == "") {
+                        Tunnels.form-open = false;
+                    } else {
+                        root.open-new();
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.hairline;
+        }
+
+        if Tunnels.form-open: TunnelForm { }
+        if Tunnels.form-open: Rectangle {
+            height: 1px;
+            background: Theme.hairline;
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            if Tunnels.items.length == 0 && !Tunnels.form-open: Label {
+                text: "No tunnels";
+                color: Theme.text-2;
+                horizontal-alignment: center;
+            }
+            scroll := ScrollView {
+                width: parent.width;
+                height: parent.height;
+                content-width: self.visible-width;
+                content-height: list.preferred-height + 12px;
+                list := VerticalLayout {
+                    width: scroll.visible-width;
+                    alignment: start;
+                    for item[i] in Tunnels.items: VerticalLayout {
+                        if i == 0 || Tunnels.items[i - 1].host-id != item.host-id: HostHeading {
+                            host-id: item.host-id;
+                            host-name: item.host-name;
+                        }
+                        TunnelRow {
+                            item: item;
+                            editing: Tunnels.form-open && Tunnels.editing-id == item.id;
+                            edit => {
+                                root.open-edit(item);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

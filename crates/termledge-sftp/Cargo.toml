@@ -2,3 +2,16 @@
 name = "termledge-sftp"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+notify.workspace = true
+open.workspace = true
+russh-sftp.workspace = true
+serde.workspace = true
+tempfile.workspace = true
+termledge-core = { path = "../termledge-core" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

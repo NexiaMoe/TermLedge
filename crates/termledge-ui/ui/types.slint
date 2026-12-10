@@ -94,3 +94,49 @@ export struct PaletteItem {
     shortcut: string,
     icon: image,
 }
+
+export struct HostOption {
+    id: string,
+    label: string,
+}
+
+export struct FileEntry {
+    name: string,
+    path: string,
+    is-dir: bool,
+    size-text: string,
+    modified: string,
+    permissions: string,
+    // A remote file that is open in a local editor and is uploaded again on save.
+    editing: bool,
+}
+
+// direction: 0=upload, 1=download
+// progress: 0.0 to 1.0
+// status: 0=active, 1=paused, 2=queued, 3=done, 4=error
+export struct TransferItem {
+    id: string,
+    filename: string,
+    direction: int,
+    progress: float,
+    speed-text: string,
+    size-text: string,
+    status: int,
+    error: string,
+}
+
+// kind: 0=Local -L, 1=Remote -R, 2=Dynamic -D
+export struct TunnelItem {
+    id: string,
+    host-id: string,
+    host-name: string,
+    kind: int,
+    bind-addr: string,
+    bind-port: int,
+    target-host: string,
+    target-port: int,
+    enabled: bool,
+    active: bool,
+    active-conns: int,
+    error: string,
+}
