@@ -1,8 +1,10 @@
 use crate::keymap::encode_terminal_key;
-use crate::renderer::TerminalRasterizer;
-use slint::{Color, ComponentHandle, Image, ModelRc, SharedString, VecModel};
+use crate::renderer::{PaneSurface, TerminalRasterizer};
+use slint::{Color, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use termledge_core::model::{
@@ -77,6 +79,7 @@ pub struct PaneState {
     pub find_matches: Vec<(usize, usize, usize)>,
     pub find_current: usize,
     pub pending_host_key: Option<(HostKeyVerificationRequest, oneshot::Sender<bool>)>,
+    pub surface: PaneSurface,
     pub frame: Image,
     pub frame_w: f32,
     pub frame_h: f32,
@@ -107,9 +110,12 @@ pub struct AppController {
     pub sidebar_filter: String,
     pub workspace_area: (f32, f32),
     pub last_dividers: Vec<DividerRect>,
+    pub pane_model: Rc<VecModel<PaneItem>>,
     pub rasterizer: TerminalRasterizer,
     pub msg_tx: mpsc::UnboundedSender<RuntimeMessage>,
     pub msg_rx: mpsc::UnboundedReceiver<RuntimeMessage>,
+    pub wake_cb: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>,
+    pub wake_pending: Arc<AtomicBool>,
     next_tab_id: TabId,
     next_pane_id: PaneId,
     pub ui_dirty: bool,
@@ -160,13 +166,20 @@ impl AppController {
             sidebar_filter: String::new(),
             workspace_area: (1024.0, 720.0),
             last_dividers: Vec::new(),
+            pane_model: Rc::new(VecModel::default()),
             rasterizer,
             msg_tx,
             msg_rx,
+            wake_cb: Arc::new(Mutex::new(None)),
+            wake_pending: Arc::new(AtomicBool::new(false)),
             next_tab_id: 1,
             next_pane_id: 1,
             ui_dirty: true,
         }
+    }
+
+    fn wake_handle(&self) -> (Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>, Arc<AtomicBool>) {
+        (self.wake_cb.clone(), self.wake_pending.clone())
     }
 
     pub fn active_workspace(&self) -> Option<&WorkspaceProfile> {
@@ -218,6 +231,7 @@ impl AppController {
         let engine = Arc::new(TerminalEngine::new(100, 30, scrollback));
         let (tx, mut rx) = mpsc::unbounded_channel::<SessionEvent>();
         let fwd_tx = self.msg_tx.clone();
+        let (wake_cb, wake_pending) = self.wake_handle();
         self.runtime.spawn(async move {
             while let Some(event) = rx.recv().await {
                 if fwd_tx
@@ -226,6 +240,7 @@ impl AppController {
                 {
                     break;
                 }
+                trigger_wake(&wake_cb, &wake_pending);
             }
         });
 
@@ -266,6 +281,7 @@ impl AppController {
             find_matches: Vec::new(),
             find_current: 0,
             pending_host_key: None,
+            surface: PaneSurface::default(),
             frame: Image::default(),
             frame_w: 0.0,
             frame_h: 0.0,
@@ -287,6 +303,7 @@ impl AppController {
         let engine = Arc::new(TerminalEngine::new(100, 30, scrollback));
         let (tx, mut rx) = mpsc::unbounded_channel::<SessionEvent>();
         let fwd_tx = self.msg_tx.clone();
+        let (wake_cb, wake_pending) = self.wake_handle();
         self.runtime.spawn(async move {
             while let Some(event) = rx.recv().await {
                 if fwd_tx
@@ -295,6 +312,7 @@ impl AppController {
                 {
                     break;
                 }
+                trigger_wake(&wake_cb, &wake_pending);
             }
         });
 
@@ -331,6 +349,7 @@ impl AppController {
             find_matches: Vec::new(),
             find_current: 0,
             pending_host_key: None,
+            surface: PaneSurface::default(),
             frame: Image::default(),
             frame_w: 0.0,
             frame_h: 0.0,
@@ -386,6 +405,7 @@ impl AppController {
             find_matches: Vec::new(),
             find_current: 0,
             pending_host_key: None,
+            surface: PaneSurface::default(),
             frame: Image::default(),
             frame_w: 0.0,
             frame_h: 0.0,
@@ -403,9 +423,11 @@ impl AppController {
     pub fn spawn_ssh_connect(&self, pane_id: PaneId, cfg: SshConnectConfig) {
         let store = self.store.clone();
         let msg_tx = self.msg_tx.clone();
+        let (wake_cb, wake_pending) = self.wake_handle();
         self.runtime.spawn(async move {
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<SessionEvent>();
             let fwd_ev = msg_tx.clone();
+            let (wcb_ev, wp_ev) = (wake_cb.clone(), wake_pending.clone());
             tokio::spawn(async move {
                 while let Some(event) = ev_rx.recv().await {
                     if fwd_ev
@@ -414,11 +436,13 @@ impl AppController {
                     {
                         break;
                     }
+                    trigger_wake(&wcb_ev, &wp_ev);
                 }
             });
 
             let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<PendingHostKeyPrompt>();
             let fwd_prompt = msg_tx.clone();
+            let (wcb_p, wp_p) = (wake_cb.clone(), wake_pending.clone());
             tokio::spawn(async move {
                 while let Some(prompt) = prompt_rx.recv().await {
                     if fwd_prompt
@@ -427,6 +451,7 @@ impl AppController {
                     {
                         break;
                     }
+                    trigger_wake(&wcb_p, &wp_p);
                 }
             });
 
@@ -444,6 +469,7 @@ impl AppController {
                     });
                 }
             }
+            trigger_wake(&wake_cb, &wake_pending);
         });
     }
 
@@ -685,7 +711,8 @@ impl AppController {
     }
 
     pub fn tick(&mut self, app: &AppWindow) {
-        let had_msgs = self.drain_runtime_messages();
+        self.wake_pending.store(false, Ordering::Release);
+        let _had_msgs = self.drain_runtime_messages();
         let now = Instant::now();
         let scale = app.window().scale_factor().max(1.0);
 
@@ -703,7 +730,6 @@ impl AppController {
                     }
                     self.ui_dirty = true;
                 } else {
-                    // Refresh countdown label each tick while waiting.
                     self.ui_dirty = true;
                 }
             }
@@ -739,12 +765,17 @@ impl AppController {
             })
             .unwrap_or_default();
 
-        self.rasterizer.reconfigure(
+        if self.rasterizer.reconfigure(
             &self.settings.font_family,
             self.settings.font_size,
             self.settings.line_height,
             scale,
-        );
+        ) {
+            for p in self.panes.values_mut() {
+                p.surface.invalidate();
+                p.engine.mark_dirty();
+            }
+        }
         let theme = self.active_terminal_theme();
         let bg_alpha = if self.settings.bg_image_path.is_some() {
             ((1.0 - self.settings.bg_image_opacity.clamp(0.0, 0.85)) * 255.0) as u8
@@ -752,7 +783,7 @@ impl AppController {
             (self.settings.window_opacity.clamp(0.5, 1.0) * 255.0) as u8
         };
 
-        let mut frame_updated = false;
+        let mut updated_pane_ids = Vec::new();
         for (pid, focused) in active_panes {
             if let Some(pane) = self.panes.get_mut(&pid)
                 && (pane.engine.take_dirty() || pane.frame_w == 0.0)
@@ -763,7 +794,8 @@ impl AppController {
                 } else {
                     Some(pane.find_current.min(pane.find_matches.len() - 1))
                 };
-                let pix = self.rasterizer.render(
+                let pix = self.rasterizer.render_into(
+                    &mut pane.surface,
                     &snap,
                     &theme,
                     self.settings.cursor_style,
@@ -777,13 +809,30 @@ impl AppController {
                 pane.frame = Image::from_rgba8(pix);
                 pane.frame_w = pw;
                 pane.frame_h = ph;
-                frame_updated = true;
+                updated_pane_ids.push(pid);
             }
         }
 
-        if self.ui_dirty || frame_updated || had_msgs {
+        if self.ui_dirty {
             self.ui_dirty = false;
             self.sync_ui(app);
+        } else if !updated_pane_ids.is_empty() {
+            // Fast path: update ONLY the changed pane frame in-place without rebuilding models,
+            // sidebar, tabs, or recreating FocusScope instances.
+            let count = self.pane_model.row_count();
+            for idx in 0..count {
+                if let Some(mut item) = self.pane_model.row_data(idx) {
+                    let pid = item.id as u64;
+                    if updated_pane_ids.contains(&pid)
+                        && let Some(p) = self.panes.get(&pid)
+                    {
+                        item.frame = p.frame.clone();
+                        item.frame_width = p.frame_w;
+                        item.frame_height = p.frame_h;
+                        self.pane_model.set_row_data(idx, item);
+                    }
+                }
+            }
         }
     }
 
@@ -969,7 +1018,15 @@ impl AppController {
                 })
                 .collect();
 
-            ws_g.set_panes(ModelRc::new(VecModel::from(pane_items)));
+            // Diff-update the persistent `pane_model` in-place so existing PaneHost/FocusScope
+            // instances are preserved whenever pane count matches.
+            if self.pane_model.row_count() == pane_items.len() {
+                for (i, item) in pane_items.into_iter().enumerate() {
+                    self.pane_model.set_row_data(i, item);
+                }
+            } else {
+                self.pane_model.set_vec(pane_items);
+            }
             ws_g.set_dividers(ModelRc::new(VecModel::from(div_items)));
             ws_g.set_can_split(tab.tree.can_split(
                 tab.focused_pane,
@@ -979,7 +1036,7 @@ impl AppController {
                 self.settings.layout_mode,
             ));
         } else {
-            ws_g.set_panes(ModelRc::new(VecModel::from(Vec::<PaneItem>::new())));
+            self.pane_model.set_vec(Vec::new());
             ws_g.set_dividers(ModelRc::new(VecModel::from(Vec::<DividerItem>::new())));
         }
 
@@ -1559,4 +1616,16 @@ pub fn parse_hex_color(hex: &str) -> Color {
 
 pub fn color_to_hex(c: Color) -> String {
     format!("#{:02X}{:02X}{:02X}", c.red(), c.green(), c.blue())
+}
+
+fn trigger_wake(
+    wake_cb: &Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>,
+    wake_pending: &Arc<AtomicBool>,
+) {
+    if !wake_pending.swap(true, Ordering::AcqRel)
+        && let Ok(guard) = wake_cb.lock()
+        && let Some(ref f) = *guard
+    {
+        f();
+    }
 }

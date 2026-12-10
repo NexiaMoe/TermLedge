@@ -3,7 +3,7 @@ mod keymap;
 mod renderer;
 
 use app::{AppController, color_to_hex, int_to_tint, parse_hex_color, tint_to_int};
-use slint::{ComponentHandle, Timer, TimerMode};
+use slint::{ComponentHandle, ModelRc, Timer, TimerMode};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,25 @@ use termledge_ssh::client::SshConnectConfig;
 use termledge_ssh::dialer::parse_user_host_port;
 use termledge_ui::{AppWindow, Overlays, Settings, Shell, SidebarState, Workspace};
 
+thread_local! {
+    static MAIN_CTRL: RefCell<Option<Rc<RefCell<AppController>>>> = const { RefCell::new(None) };
+}
+
+fn configure_platform_backend() {
+    #[cfg(target_os = "macos")]
+    {
+        use slint::winit_030::winit::platform::macos::WindowAttributesExtMacOS;
+        let _ = slint::BackendSelector::new()
+            .with_winit_window_attributes_hook(|attrs| {
+                attrs
+                    .with_titlebar_transparent(true)
+                    .with_title_hidden(true)
+                    .with_fullsize_content_view(true)
+            })
+            .select();
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -24,6 +43,8 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,termledge=info")),
         )
         .init();
+
+    configure_platform_backend();
 
     let db_path = dirs::data_local_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -46,8 +67,30 @@ fn main() -> anyhow::Result<()> {
     app.global::<Shell>().set_platform(platform);
 
     let ctrl = Rc::new(RefCell::new(AppController::new(store, runtime)));
+    MAIN_CTRL.with(|slot| *slot.borrow_mut() = Some(ctrl.clone()));
     {
         let mut c = ctrl.borrow_mut();
+        app.global::<Workspace>()
+            .set_panes(ModelRc::from(c.pane_model.clone()));
+        let wake_weak = app.as_weak();
+        let wake_flag = c.wake_pending.clone();
+        *c.wake_cb.lock().expect("wake lock") = Some(Box::new(move || {
+            let weak = wake_weak.clone();
+            let flag = wake_flag.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(a) = weak.upgrade() {
+                    MAIN_CTRL.with(|slot| {
+                        if let Some(ctrl_rc) = slot.borrow().as_ref()
+                            && let Ok(mut guard) = ctrl_rc.try_borrow_mut()
+                        {
+                            guard.tick(&a);
+                        }
+                    });
+                } else {
+                    flag.store(false, std::sync::atomic::Ordering::Release);
+                }
+            });
+        }));
         c.open_local_tab(None, None);
         c.sync_settings_ui(&app);
         c.sync_ui(&app);
@@ -59,11 +102,12 @@ fn main() -> anyhow::Result<()> {
     wire_settings(&app, ctrl.clone());
     wire_overlays(&app, ctrl.clone());
 
-    // Coalesced ~60fps tick draining async PTY/SSH output and rasterizing dirty visible panes.
+    // Low-frequency housekeeping timer for 50ms resize debounce & reconnect countdowns.
+    // Terminal output wakes `tick` immediately via `invoke_from_event_loop`.
     let timer = Timer::default();
     let tick_ctrl = ctrl.clone();
     let tick_weak = app.as_weak();
-    timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
+    timer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
         if let Some(a) = tick_weak.upgrade() {
             tick_ctrl.borrow_mut().tick(&a);
         }

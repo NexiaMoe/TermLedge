@@ -3,8 +3,9 @@ use cosmic_text::{
 };
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use termledge_core::model::CursorStyle;
-use termledge_core::terminal::TerminalSnapshot;
+use termledge_core::terminal::{RenderCell, TerminalSnapshot};
 use termledge_core::theme::{Rgb, TerminalTheme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -21,6 +22,47 @@ struct CachedGlyph {
     width: usize,
     height: usize,
     alpha: Vec<u8>,
+}
+
+/// Persistent per-pane pixel surface enabling incremental row-diff rasterization.
+pub struct PaneSurface {
+    buffer: SharedPixelBuffer<Rgba8Pixel>,
+    row_hashes: Vec<u64>,
+    last_cols: usize,
+    last_rows: usize,
+    last_cell_w: u32,
+    last_cell_h: u32,
+    last_theme_bg: Rgb,
+    last_bg_alpha: u8,
+    last_cursor_row: Option<usize>,
+}
+
+impl Default for PaneSurface {
+    fn default() -> Self {
+        Self {
+            buffer: SharedPixelBuffer::new(1, 1),
+            row_hashes: Vec::new(),
+            last_cols: 0,
+            last_rows: 0,
+            last_cell_w: 0,
+            last_cell_h: 0,
+            last_theme_bg: Rgb(0, 0, 0),
+            last_bg_alpha: 255,
+            last_cursor_row: None,
+        }
+    }
+}
+
+impl PaneSurface {
+    pub fn invalidate(&mut self) {
+        self.row_hashes.clear();
+        self.last_cols = 0;
+        self.last_rows = 0;
+    }
+
+    pub fn buffer_clone(&self) -> SharedPixelBuffer<Rgba8Pixel> {
+        self.buffer.clone()
+    }
 }
 
 pub struct TerminalRasterizer {
@@ -60,7 +102,7 @@ impl TerminalRasterizer {
         font_size_pt: u16,
         line_height: f32,
         scale_factor: f32,
-    ) {
+    ) -> bool {
         let scale = scale_factor.max(1.0);
         let new_px = (f32::from(font_size_pt.clamp(8, 32)) * scale).round();
         let new_lh = line_height.clamp(1.0, 1.8);
@@ -69,7 +111,7 @@ impl TerminalRasterizer {
             && (self.line_height_ratio - new_lh).abs() < 0.01
             && !self.glyph_cache.is_empty()
         {
-            return;
+            return false;
         }
         self.font_family = font_family.to_string();
         self.font_size_px = new_px;
@@ -95,23 +137,24 @@ impl TerminalRasterizer {
         self.cell_w = measured_w.max(4);
         self.cell_h = ((new_px * new_lh).ceil() as u32).max(8);
         self.baseline = measured_baseline.clamp(4, self.cell_h as i32 - 1);
+        true
     }
 
-    /// Computes terminal `(cols, rows)` from a logical Slint pane size and DPI scale factor.
-    pub fn grid_size_for(&self, logical_w: f32, logical_h: f32, scale: f32) -> (usize, usize) {
+    /// Computes terminal `(cols, rows)` from the Slint grid area (which already excludes padding).
+    pub fn grid_size_for(&self, grid_logical_w: f32, grid_logical_h: f32, scale: f32) -> (usize, usize) {
         let scale = scale.max(1.0);
-        let pad_px = (8.0 * scale).round();
-        let phys_w = (logical_w * scale - pad_px * 2.0).max(0.0);
-        let phys_h = (logical_h * scale - pad_px * 2.0).max(0.0);
+        let phys_w = (grid_logical_w * scale).max(0.0);
+        let phys_h = (grid_logical_h * scale).max(0.0);
         let cols = (phys_w / self.cell_w as f32).floor().max(2.0) as usize;
         let rows = (phys_h / self.cell_h as f32).floor().max(2.0) as usize;
         (cols, rows)
     }
 
-    /// Rasterizes the full terminal snapshot into an RGBA8 pixel buffer ready for `Image::from_rgba8`.
+    /// Incrementally rasterizes only changed rows (plus old/new cursor rows) into `surface`.
     #[allow(clippy::too_many_arguments)]
-    pub fn render(
+    pub fn render_into(
         &mut self,
+        surface: &mut PaneSurface,
         snap: &TerminalSnapshot,
         theme: &TerminalTheme,
         cursor_style: CursorStyle,
@@ -122,153 +165,192 @@ impl TerminalRasterizer {
     ) -> SharedPixelBuffer<Rgba8Pixel> {
         let width = (snap.cols as u32 * self.cell_w).max(1);
         let height = (snap.rows as u32 * self.cell_h).max(1);
-        let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
-        let pixels = buffer.make_mut_slice();
-
         let bg_pixel = Rgba8Pixel::new(theme.bg.0, theme.bg.1, theme.bg.2, default_bg_alpha);
-        pixels.fill(bg_pixel);
+
+        let full_redraw = surface.last_cols != snap.cols
+            || surface.last_rows != snap.rows
+            || surface.last_cell_w != self.cell_w
+            || surface.last_cell_h != self.cell_h
+            || surface.last_theme_bg != theme.bg
+            || surface.last_bg_alpha != default_bg_alpha
+            || !find_matches.is_empty();
+
+        if full_redraw || surface.buffer.width() != width || surface.buffer.height() != height {
+            surface.buffer = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
+            surface.buffer.make_mut_slice().fill(bg_pixel);
+            surface.row_hashes.clear();
+            surface.row_hashes.resize(snap.rows, 0);
+            surface.last_cols = snap.cols;
+            surface.last_rows = snap.rows;
+            surface.last_cell_w = self.cell_w;
+            surface.last_cell_h = self.cell_h;
+            surface.last_theme_bg = theme.bg;
+            surface.last_bg_alpha = default_bg_alpha;
+        }
+
+        let new_cursor_row = (snap.cursor_visible && snap.display_offset == 0).then_some(snap.cursor_row);
+        let prev_cursor_row = surface.last_cursor_row;
+
+        // Pre-hash each row and decide which rows actually need rasterization.
+        let mut dirty_rows = Vec::new();
+        for row in 0..snap.rows {
+            let row_slice = &snap.cells[row * snap.cols..(row + 1) * snap.cols];
+            let h = hash_row(row_slice, new_cursor_row == Some(row), snap.cursor_col, focused, cursor_style);
+            let must_draw = full_redraw
+                || surface.row_hashes.get(row).copied() != Some(h)
+                || prev_cursor_row == Some(row)
+                || new_cursor_row == Some(row);
+            if must_draw {
+                dirty_rows.push(row);
+                if row < surface.row_hashes.len() {
+                    surface.row_hashes[row] = h;
+                }
+            }
+        }
+        surface.last_cursor_row = new_cursor_row;
+
+        if dirty_rows.is_empty() {
+            return surface.buffer_clone();
+        }
+
+        // Pre-warm glyphs for dirty rows before taking mutable slice on the pixel buffer.
+        for &row in &dirty_rows {
+            let row_slice = &snap.cells[row * snap.cols..(row + 1) * snap.cols];
+            for cell in row_slice {
+                if !cell.is_wide_spacer && cell.ch != ' ' && cell.ch != '\0' && !is_box_drawing(cell.ch) {
+                    self.ensure_glyph(cell.ch, cell.bold, cell.italic);
+                }
+            }
+        }
 
         let cw = self.cell_w as usize;
         let ch_h = self.cell_h as usize;
         let stride = width as usize;
+        let max_h = height as usize;
+        let has_find = !find_matches.is_empty();
+        let baseline = self.baseline;
 
-        for row in 0..snap.rows {
+        let pixels = surface.buffer.make_mut_slice();
+
+        for &row in &dirty_rows {
             let py0 = row * ch_h;
-            for col in 0..snap.cols {
-                let cell = snap.cells[row * snap.cols + col];
+            if !full_redraw {
+                fill_rect(pixels, stride, max_h, 0, py0, stride, ch_h, bg_pixel);
+            }
+
+            let row_slice = &snap.cells[row * snap.cols..(row + 1) * snap.cols];
+            for (col, cell) in row_slice.iter().enumerate() {
                 if cell.is_wide_spacer {
                     continue;
                 }
                 let px0 = col * cw;
 
-                // Cell background (only overwrite default when explicitly colored or find-highlighted).
                 let mut cell_bg = if cell.is_default_bg {
                     None
                 } else {
                     Some(Rgba8Pixel::new(cell.bg.0, cell.bg.1, cell.bg.2, 255))
                 };
 
-                for (idx, &(mr, ms, me)) in find_matches.iter().enumerate() {
-                    if mr == row && col >= ms && col < me {
-                        let is_active = active_match == Some(idx);
-                        cell_bg = Some(if is_active {
-                            Rgba8Pixel::new(212, 132, 90, 255)
-                        } else {
-                            Rgba8Pixel::new(112, 82, 54, 255)
-                        });
-                        break;
+                if has_find {
+                    for (idx, &(mr, ms, me)) in find_matches.iter().enumerate() {
+                        if mr == row && col >= ms && col < me {
+                            let is_active = active_match == Some(idx);
+                            cell_bg = Some(if is_active {
+                                Rgba8Pixel::new(212, 132, 90, 255)
+                            } else {
+                                Rgba8Pixel::new(112, 82, 54, 255)
+                            });
+                            break;
+                        }
                     }
                 }
 
                 if let Some(bg_p) = cell_bg {
-                    fill_rect(pixels, stride, height as usize, px0, py0, cw, ch_h, bg_p);
+                    fill_rect(pixels, stride, max_h, px0, py0, cw, ch_h, bg_p);
                 }
 
                 if cell.ch != ' ' && cell.ch != '\0' {
-                    if !draw_box_drawing(
-                        pixels,
-                        stride,
-                        height as usize,
-                        px0,
-                        py0,
-                        cw,
-                        ch_h,
-                        cell.ch,
-                        cell.fg,
-                    ) {
-                        if let Some(glyph) = self.rasterize_glyph(cell.ch, cell.bold, cell.italic) {
-                            blit_glyph(
-                                pixels,
-                                stride,
-                                height as usize,
-                                px0 as i32 + glyph.left,
-                                py0 as i32 + self.baseline - glyph.top,
-                                &glyph,
-                                cell.fg,
-                            );
-                        }
+                    if !draw_box_drawing(pixels, stride, max_h, px0, py0, cw, ch_h, cell.ch, cell.fg)
+                        && let Some(Some(glyph)) = self.glyph_cache.get(&GlyphKey {
+                            ch: cell.ch,
+                            bold: cell.bold,
+                            italic: cell.italic,
+                        })
+                    {
+                        blit_glyph(
+                            pixels,
+                            stride,
+                            max_h,
+                            px0 as i32 + glyph.left,
+                            py0 as i32 + baseline - glyph.top,
+                            glyph,
+                            cell.fg,
+                        );
                     }
                 }
 
                 if cell.underline {
-                    let uy = (py0 + ch_h.saturating_sub(2)).min(height as usize - 1);
+                    let uy = (py0 + ch_h.saturating_sub(2)).min(max_h - 1);
                     let fg_p = Rgba8Pixel::new(cell.fg.0, cell.fg.1, cell.fg.2, 255);
-                    fill_rect(pixels, stride, height as usize, px0, uy, cw, 1, fg_p);
+                    fill_rect(pixels, stride, max_h, px0, uy, cw, 1, fg_p);
                 }
             }
-        }
 
-        // Composite cursor directly into frame so alignment is exact.
-        if snap.cursor_visible && snap.display_offset == 0 {
-            let cx = snap.cursor_col * cw;
-            let cy = snap.cursor_row * ch_h;
-            let cur_p = Rgba8Pixel::new(theme.cursor.0, theme.cursor.1, theme.cursor.2, 255);
-            if !focused {
-                // Hollow 1px outline when pane is unfocused.
-                fill_rect(pixels, stride, height as usize, cx, cy, cw, 1, cur_p);
-                fill_rect(
-                    pixels,
-                    stride,
-                    height as usize,
-                    cx,
-                    cy + ch_h.saturating_sub(1),
-                    cw,
-                    1,
-                    cur_p,
-                );
-                fill_rect(pixels, stride, height as usize, cx, cy, 1, ch_h, cur_p);
-                fill_rect(
-                    pixels,
-                    stride,
-                    height as usize,
-                    cx + cw.saturating_sub(1),
-                    cy,
-                    1,
-                    ch_h,
-                    cur_p,
-                );
-            } else {
-                match cursor_style {
-                    CursorStyle::Block => {
-                        fill_rect(pixels, stride, height as usize, cx, cy, cw, ch_h, cur_p);
-                        let cell = snap.cells[snap.cursor_row * snap.cols + snap.cursor_col];
-                        if cell.ch != ' ' && cell.ch != '\0'
-                            && let Some(glyph) =
-                                self.rasterize_glyph(cell.ch, cell.bold, cell.italic)
-                        {
-                            blit_glyph(
+            if new_cursor_row == Some(row) {
+                let cx = snap.cursor_col * cw;
+                let cy = row * ch_h;
+                let cur_p = Rgba8Pixel::new(theme.cursor.0, theme.cursor.1, theme.cursor.2, 255);
+                if !focused {
+                    fill_rect(pixels, stride, max_h, cx, cy, cw, 1, cur_p);
+                    fill_rect(pixels, stride, max_h, cx, cy + ch_h.saturating_sub(1), cw, 1, cur_p);
+                    fill_rect(pixels, stride, max_h, cx, cy, 1, ch_h, cur_p);
+                    fill_rect(pixels, stride, max_h, cx + cw.saturating_sub(1), cy, 1, ch_h, cur_p);
+                } else {
+                    match cursor_style {
+                        CursorStyle::Block => {
+                            fill_rect(pixels, stride, max_h, cx, cy, cw, ch_h, cur_p);
+                            let cell = row_slice[snap.cursor_col];
+                            if cell.ch != ' ' && cell.ch != '\0'
+                                && let Some(Some(glyph)) = self.glyph_cache.get(&GlyphKey {
+                                    ch: cell.ch,
+                                    bold: cell.bold,
+                                    italic: cell.italic,
+                                })
+                            {
+                                blit_glyph(
+                                    pixels,
+                                    stride,
+                                    max_h,
+                                    cx as i32 + glyph.left,
+                                    cy as i32 + baseline - glyph.top,
+                                    glyph,
+                                    theme.bg,
+                                );
+                            }
+                        }
+                        CursorStyle::Bar => {
+                            let bar_w = (cw / 6).max(2);
+                            fill_rect(pixels, stride, max_h, cx, cy, bar_w, ch_h, cur_p);
+                        }
+                        CursorStyle::Underline => {
+                            let bar_h = (ch_h / 10).max(2);
+                            fill_rect(
                                 pixels,
                                 stride,
-                                height as usize,
-                                cx as i32 + glyph.left,
-                                cy as i32 + self.baseline - glyph.top,
-                                &glyph,
-                                theme.bg,
+                                max_h,
+                                cx,
+                                cy + ch_h.saturating_sub(bar_h),
+                                cw,
+                                bar_h,
+                                cur_p,
                             );
                         }
                     }
-                    CursorStyle::Bar => {
-                        let bar_w = (cw / 6).max(2);
-                        fill_rect(pixels, stride, height as usize, cx, cy, bar_w, ch_h, cur_p);
-                    }
-                    CursorStyle::Underline => {
-                        let bar_h = (ch_h / 10).max(2);
-                        fill_rect(
-                            pixels,
-                            stride,
-                            height as usize,
-                            cx,
-                            cy + ch_h.saturating_sub(bar_h),
-                            cw,
-                            bar_h,
-                            cur_p,
-                        );
-                    }
                 }
             }
         }
 
-        buffer
+        surface.buffer_clone()
     }
 
     fn make_attrs(&self, bold: bool, italic: bool) -> Attrs<'_> {
@@ -286,10 +368,10 @@ impl TerminalRasterizer {
         attrs
     }
 
-    fn rasterize_glyph(&mut self, ch: char, bold: bool, italic: bool) -> Option<CachedGlyph> {
+    fn ensure_glyph(&mut self, ch: char, bold: bool, italic: bool) {
         let key = GlyphKey { ch, bold, italic };
-        if let Some(entry) = self.glyph_cache.get(&key) {
-            return entry.clone();
+        if self.glyph_cache.contains_key(&key) {
+            return;
         }
 
         let metrics = Metrics::new(self.font_size_px, self.cell_h as f32);
@@ -318,11 +400,7 @@ impl TerminalRasterizer {
             {
                 let alpha = match img.content {
                     SwashContent::Mask => img.data.clone(),
-                    SwashContent::Color => img
-                        .data
-                        .chunks_exact(4)
-                        .map(|px| px[3])
-                        .collect(),
+                    SwashContent::Color => img.data.chunks_exact(4).map(|px| px[3]).collect(),
                     SwashContent::SubpixelMask => img
                         .data
                         .chunks_exact(4)
@@ -339,13 +417,46 @@ impl TerminalRasterizer {
             }
         }
 
-        // Prevent unbounded cache growth on exotic Unicode streams.
         if self.glyph_cache.len() > 4096 {
             self.glyph_cache.clear();
         }
-        self.glyph_cache.insert(key, cached.clone());
-        cached
+        self.glyph_cache.insert(key, cached);
     }
+}
+
+fn hash_row(
+    row: &[RenderCell],
+    has_cursor: bool,
+    cursor_col: usize,
+    focused: bool,
+    cursor_style: CursorStyle,
+) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    has_cursor.hash(&mut h);
+    if has_cursor {
+        cursor_col.hash(&mut h);
+        focused.hash(&mut h);
+        (cursor_style as u8).hash(&mut h);
+    }
+    for c in row {
+        (c.ch as u32).hash(&mut h);
+        (c.fg.0, c.fg.1, c.fg.2).hash(&mut h);
+        (c.bg.0, c.bg.1, c.bg.2).hash(&mut h);
+        let flags = (c.bold as u8)
+            | ((c.italic as u8) << 1)
+            | ((c.underline as u8) << 2)
+            | ((c.is_default_bg as u8) << 3);
+        flags.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn is_box_drawing(ch: char) -> bool {
+    matches!(
+        ch,
+        '─' | '━' | '│' | '┃' | '┌' | '┏' | '┐' | '┓' | '└' | '┗' | '┘' | '┛'
+            | '├' | '┣' | '┤' | '┫' | '┬' | '┳' | '┴' | '┻' | '┼' | '╋'
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -409,8 +520,6 @@ fn blit_glyph(
     }
 }
 
-/// Procedurally renders crisp pixel-aligned box-drawing glyphs so `tmux`/`htop`/`systemctl`
-/// trees have zero subpixel seams across HiDPI displays.
 #[allow(clippy::too_many_arguments)]
 fn draw_box_drawing(
     pixels: &mut [Rgba8Pixel],
