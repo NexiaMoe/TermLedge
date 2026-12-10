@@ -181,6 +181,13 @@ export struct HostCardItem {
     protocol: int,
 }
 
+// One folder of the Hosts Launcher grid view. `heading` is empty when no title is shown
+// (e.g. the leading ungrouped hosts); `hosts` uses the same items and order as HostsHome.hosts.
+export struct HostGroupItem {
+    heading: string,
+    hosts: [HostCardItem],
+}
+
 // editing: a remote file that is open in a local editor and is uploaded again on save.
 export struct ExplorerEntry {
     name: string,

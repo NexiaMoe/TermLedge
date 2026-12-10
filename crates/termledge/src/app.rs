@@ -37,9 +37,9 @@ use termledge_sync::{
 };
 use termledge_ui::{
     AppWindow, DividerItem, ExplorerEntry, FileEntry, FileExplorer, FileTransfer, HostCardItem,
-    HostOption, HostsHome, Icons, Overlays, PaletteItem, PaneItem, Settings, Shell, SnippetItem,
-    SnippetVarItem, Snippets, SyncState, TabItem, Theme, ThemeSwatch, TransferItem, TunnelItem,
-    Tunnels, Vault as VaultUi, VaultSecretItem, Workspace, WorkspaceItem,
+    HostGroupItem, HostOption, HostsHome, Icons, Overlays, PaletteItem, PaneItem, Settings, Shell,
+    SnippetItem, SnippetVarItem, Snippets, SyncState, TabItem, Theme, ThemeSwatch, TransferItem,
+    TunnelItem, Tunnels, Vault as VaultUi, VaultSecretItem, Workspace, WorkspaceItem,
 };
 use termledge_vault::{KeypairAlgo, Vault, VaultSecretKind, keychain, keygen};
 use tokio::sync::{mpsc, oneshot};
@@ -221,6 +221,7 @@ pub struct AppController {
     pub last_dividers: Vec<DividerRect>,
     pub tab_model: Rc<VecModel<TabItem>>,
     pub hosts_model: Rc<VecModel<HostCardItem>>,
+    pub host_groups_model: Rc<VecModel<HostGroupItem>>,
     pub explorer_model: Rc<VecModel<ExplorerEntry>>,
     pub pane_model: Rc<VecModel<PaneItem>>,
     pub rasterizer: TerminalRasterizer,
@@ -362,6 +363,7 @@ impl AppController {
             last_dividers: Vec::new(),
             tab_model: Rc::new(VecModel::default()),
             hosts_model: Rc::new(VecModel::default()),
+            host_groups_model: Rc::new(VecModel::default()),
             explorer_model: Rc::new(VecModel::default()),
             pane_model: Rc::new(VecModel::default()),
             rasterizer,
@@ -1910,6 +1912,26 @@ impl AppController {
             })
             .collect();
 
+        // Build folder groups for Grid view (matching List view heading rules).
+        let mut grouped: Vec<(String, Vec<HostCardItem>)> = Vec::new();
+        for card in &cards {
+            let folder = card.folder.as_str();
+            let heading = if !folder.is_empty() {
+                folder.to_string()
+            } else if grouped.is_empty() {
+                String::new()
+            } else {
+                "Ungrouped".to_string()
+            };
+            if let Some((last_heading, last_hosts)) = grouped.last_mut()
+                && *last_heading == heading
+            {
+                last_hosts.push(card.clone());
+            } else {
+                grouped.push((heading, vec![card.clone()]));
+            }
+        }
+
         // Diff-update the persistent `hosts_model` in-place.
         let old_len = self.hosts_model.row_count();
         let new_len = cards.len();
@@ -1927,6 +1949,40 @@ impl AppController {
         } else if old_len > new_len {
             for i in (new_len..old_len).rev() {
                 self.hosts_model.remove(i);
+            }
+        }
+
+        // Diff-update the persistent `host_groups_model` in-place to avoid tearing down TouchAreas.
+        let old_groups = self.host_groups_model.row_count();
+        let new_groups = grouped.len();
+        let common_groups = old_groups.min(new_groups);
+        let mut g_iter = grouped.into_iter();
+        for (i, (heading, items)) in g_iter.by_ref().take(common_groups).enumerate() {
+            let unchanged = self.host_groups_model.row_data(i).is_some_and(|existing| {
+                existing.heading.as_str() == heading.as_str()
+                    && existing.hosts.row_count() == items.len()
+                    && (0..items.len()).all(|j| existing.hosts.row_data(j).as_ref() == Some(&items[j]))
+            });
+            if !unchanged {
+                self.host_groups_model.set_row_data(
+                    i,
+                    HostGroupItem {
+                        heading: heading.into(),
+                        hosts: ModelRc::new(VecModel::from(items)),
+                    },
+                );
+            }
+        }
+        if new_groups > old_groups {
+            for (heading, items) in g_iter {
+                self.host_groups_model.push(HostGroupItem {
+                    heading: heading.into(),
+                    hosts: ModelRc::new(VecModel::from(items)),
+                });
+            }
+        } else if old_groups > new_groups {
+            for i in (new_groups..old_groups).rev() {
+                self.host_groups_model.remove(i);
             }
         }
     }
@@ -2651,6 +2707,8 @@ impl AppController {
         s.set_default_local_dir(self.settings.default_local_dir.clone().into());
         s.set_transfer_concurrency(i32::from(self.settings.transfer_concurrency));
         s.set_sftp_open_in_tab(self.settings.sftp_open_in_tab);
+        app.global::<HostsHome>()
+            .set_grid_view(self.settings.hosts_grid_view);
         s.set_default_bind_addr(self.settings.default_bind_addr.clone().into());
         s.set_vault_auto_lock_mins(i32::from(self.settings.vault_auto_lock_mins));
         s.set_vault_use_keychain(self.settings.vault_use_keychain);

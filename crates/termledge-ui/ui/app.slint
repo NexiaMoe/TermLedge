@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { WorkspaceItem, TabItem, PaneItem, DividerItem, SidebarRow, ThemeSwatch, PaletteItem, HostOption, FileEntry, TransferItem, TunnelItem, VaultSecretItem, SnippetItem, SnippetVarItem, HostCardItem, ExplorerEntry } from "types.slint";
+import { WorkspaceItem, TabItem, PaneItem, DividerItem, SidebarRow, ThemeSwatch, PaletteItem, HostOption, FileEntry, TransferItem, TunnelItem, VaultSecretItem, SnippetItem, SnippetVarItem, HostCardItem, HostGroupItem, ExplorerEntry } from "types.slint";
 import { Button, Card, IconButton, Label, SegmentedControl } from "controls.slint";
 import { Shell, TopBar } from "chrome.slint";
 import { FileExplorer, Sidebar, ExplorerContextMenu } from "sidebar.slint";
@@ -20,7 +20,7 @@ export { WorkspaceItem, TabItem, PaneItem, DividerItem, SidebarRow, ThemeSwatch,
 export { FileTransfer, Tunnels, HostOption, FileEntry, TransferItem, TunnelItem }
 export { Vault, Snippets, VaultSecretItem, SnippetItem, SnippetVarItem }
 export { SyncState }
-export { HostCardItem, ExplorerEntry }
+export { HostCardItem, HostGroupItem, ExplorerEntry }
 
 component ToolModal inherits Card {
     property <length> header-height: 48px;

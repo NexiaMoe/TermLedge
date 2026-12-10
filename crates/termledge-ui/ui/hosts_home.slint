@@ -1,7 +1,7 @@
-import { ListView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { HostCardItem } from "types.slint";
+import { HostCardItem, HostGroupItem } from "types.slint";
 import { Button, Icon, IconButton, Label, TextField } from "controls.slint";
 import { Settings } from "settings.slint";
 
@@ -11,6 +11,10 @@ export global HostsHome {
     in property <[HostCardItem]> hosts;
     // Saved servers in the workspace before filtering.
     in property <int> total-host-count;
+    // false = List, true = Grid. The page flips it on click; the host persists it.
+    in-out property <bool> grid-view;
+    // The same hosts as `hosts`, split into folders for the Grid view.
+    in property <[HostGroupItem]> host-groups;
 
     callback filter-changed(string);
     // (host id, true when Cmd/Ctrl was held: open in a split instead of this tab)
@@ -18,6 +22,7 @@ export global HostsHome {
     callback edit-host(string);
     callback add-server();
     callback open-local-terminal();
+    callback set-grid-view(bool);
 }
 
 component HostCard inherits Rectangle {
@@ -140,9 +145,240 @@ component HostRow inherits Rectangle {
     }
 }
 
+component HostGridCard inherits Rectangle {
+    in property <HostCardItem> host;
+    property <bool> modifier-held;
+    property <length> pad: 12px;
+    property <length> tile-size: 30px;
+
+    height: 96px;
+    border-radius: 8px;
+    background: Theme.chrome-solid;
+
+    accessible-role: button;
+    accessible-label: (root.host.env-label != "" ? root.host.name + ", " + root.host.env-label : root.host.name) + ", " + root.host.detail;
+    accessible-action-default => {
+        HostsHome.connect-host(root.host.id, false);
+    }
+
+    Rectangle {
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.hairline;
+        background: touch.pressed ? Theme.pressed : touch.has-hover || edit.has-hover ? Theme.hover : transparent;
+    }
+
+    touch := TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                root.modifier-held = event.modifiers.control || event.modifiers.meta;
+            }
+        }
+        clicked => {
+            HostsHome.connect-host(root.host.id, root.modifier-held);
+        }
+    }
+
+    // OS / protocol glyph on a small matte tile.
+    Rectangle {
+        x: root.pad;
+        y: root.pad;
+        width: root.tile-size;
+        height: root.tile-size;
+        border-radius: 7px;
+        border-width: 1px;
+        border-color: Theme.hairline;
+        background: Theme.control;
+        Icon {
+            source: root.host.icon;
+            size: 16px;
+        }
+    }
+
+    if root.host.env-label != "": Rectangle {
+        property <length> max-pill-width: max(0px, root.width - root.pad - root.tile-size - 8px - 44px);
+        x: root.pad + root.tile-size + 8px;
+        y: root.pad + (root.tile-size - self.height) / 2;
+        width: min(env-text.preferred-width + 12px, self.max-pill-width);
+        height: 18px;
+        border-radius: 4px;
+        background: root.host.env-tint.with-alpha(0.18);
+        env-text := Text {
+            x: 6px;
+            width: max(0px, parent.width - 12px);
+            text: root.host.env-label;
+            color: root.host.env-tint;
+            font-size: 11px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    Label {
+        x: root.pad;
+        y: root.pad + root.tile-size + 6px;
+        width: max(0px, root.width - 2 * root.pad);
+        height: 20px;
+        text: root.host.name;
+        font-size: 14px;
+        font-weight: 600;
+    }
+
+    Label {
+        x: root.pad;
+        y: root.pad + root.tile-size + 26px;
+        width: max(0px, root.width - 2 * root.pad);
+        height: 16px;
+        text: root.host.detail;
+        color: Theme.text-2;
+        font-size: 12px;
+        font-family: Settings.font-family;
+    }
+
+    edit := IconButton {
+        x: parent.width - self.width - 8px;
+        y: 8px;
+        icon: Icons.edit;
+        icon-size: 14px;
+        rest-color: Theme.text-3;
+        label: "Edit " + root.host.name;
+        clicked => {
+            HostsHome.edit-host(root.host.id);
+        }
+    }
+}
+
+// One folder of the Grid view: its heading (when it has one) above a wrapped grid of cards.
+component HostGridGroup inherits Rectangle {
+    in property <HostGroupItem> group;
+    in property <int> columns: 1;
+    in property <length> gap: 10px;
+
+    property <length> heading-height: root.group.heading != "" ? 34px : 0px;
+    property <length> card-height: 96px;
+    property <length> card-width: (root.width - (root.columns - 1) * root.gap) / root.columns;
+    property <int> rows: ceil(root.group.hosts.length / root.columns);
+
+    // The trailing gap keeps the next folder's heading off the last row.
+    height: root.heading-height + root.rows * (root.card-height + root.gap);
+
+    if root.group.heading != "": Label {
+        x: 2px;
+        y: 8px;
+        width: max(0px, root.width - 4px);
+        height: 22px;
+        text: root.group.heading;
+        color: Theme.text-2;
+        font-size: 12px;
+        font-weight: 600;
+    }
+
+    for host[i] in root.group.hosts: HostGridCard {
+        x: mod(i, root.columns) * (root.card-width + root.gap);
+        y: root.heading-height + floor(i / root.columns) * (root.card-height + root.gap);
+        width: root.card-width;
+        height: root.card-height;
+        host: host;
+    }
+}
+
+component ViewToggleSegment inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> checked;
+    callback clicked;
+
+    width: 28px;
+    border-radius: 4px;
+    border-width: root.checked ? 1px : 0px;
+    border-color: Theme.border;
+    background: root.checked ? (Theme.dark ? Theme.control-hover : Theme.raised) : touch.pressed ? Theme.pressed : touch.has-hover ? Theme.hover : transparent;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    Image {
+        source: root.icon;
+        width: 14px;
+        height: 14px;
+        colorize: root.checked || touch.has-hover ? Theme.text : Theme.text-2;
+        accessible-role: none;
+    }
+
+    Tooltip {
+        Rectangle {
+            background: Theme.raised;
+            border-radius: 5px;
+            border-width: 1px;
+            border-color: Theme.border;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 5px;
+                padding-bottom: 5px;
+                Text {
+                    text: root.label;
+                    color: Theme.text;
+                    font-size: 12px;
+                }
+            }
+        }
+    }
+}
+
+// Compact List / Grid icon switch, sized to sit beside the 30px search field and buttons.
+component ViewToggle inherits Rectangle {
+    width: 64px;
+    height: 30px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.dark ? Theme.field : Theme.chrome-solid;
+
+    function choose(grid: bool) {
+        HostsHome.grid-view = grid;
+        HostsHome.set-grid-view(grid);
+    }
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 2px;
+        ViewToggleSegment {
+            icon: Icons.view-list;
+            label: "List view";
+            checked: !HostsHome.grid-view;
+            clicked => {
+                root.choose(false);
+            }
+        }
+
+        ViewToggleSegment {
+            icon: Icons.view-grid;
+            label: "Grid view";
+            checked: HostsHome.grid-view;
+            clicked => {
+                root.choose(true);
+            }
+        }
+    }
+}
+
 component HostList inherits Rectangle {
     property <length> content-width: max(0px, min(880px, root.width - 48px));
     property <length> content-x: (root.width - root.content-width) / 2;
+    property <length> grid-gap: 10px;
+    property <int> grid-columns: root.content-width >= 720px ? 3 : root.content-width >= 460px ? 2 : 1;
 
     HorizontalLayout {
         x: root.content-x;
@@ -171,6 +407,8 @@ component HostList inherits Rectangle {
             }
         }
 
+        ViewToggle { }
+
         Button {
             text: "Local terminal";
             clicked => {
@@ -187,7 +425,7 @@ component HostList inherits Rectangle {
         }
     }
 
-    ListView {
+    if !HostsHome.grid-view: ListView {
         y: 70px;
         height: max(0px, root.height - self.y);
         for host[i] in HostsHome.hosts: HostRow {
@@ -195,6 +433,25 @@ component HostList inherits Rectangle {
             heading: i > 0 && HostsHome.hosts[i - 1].folder == host.folder ? "" : host.folder != "" ? host.folder : i > 0 ? "Ungrouped" : "";
             content-x: root.content-x;
             content-width: root.content-width;
+        }
+    }
+
+    if HostsHome.grid-view && HostsHome.hosts.length > 0: grid-scroll := ScrollView {
+        y: 70px;
+        height: max(0px, root.height - self.y);
+        content-width: self.visible-width;
+        content-height: grid-page.preferred-height;
+        grid-page := VerticalLayout {
+            x: root.content-x;
+            width: root.content-width;
+            alignment: start;
+            // The last row breathes above the page edge.
+            padding-bottom: 14px;
+            for group in HostsHome.host-groups: HostGridGroup {
+                group: group;
+                columns: root.grid-columns;
+                gap: root.grid-gap;
+            }
         }
     }
 

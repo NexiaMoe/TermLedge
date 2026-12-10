@@ -570,6 +570,7 @@ fn e2e_all_four_phases_slint_callback_and_a11y_audit() {
         "HostsHome.edit_host",
         "HostsHome.add_server",
         "HostsHome.open_local_terminal",
+        "HostsHome.set_grid_view",
         "FileExplorer.navigate",
         "FileExplorer.filter_changed",
         "FileExplorer.refresh",

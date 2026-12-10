@@ -88,6 +88,8 @@ fn main() -> anyhow::Result<()> {
             .set_panes(ModelRc::from(c.pane_model.clone()));
         app.global::<HostsHome>()
             .set_hosts(ModelRc::from(c.hosts_model.clone()));
+        app.global::<HostsHome>()
+            .set_host_groups(ModelRc::from(c.host_groups_model.clone()));
         app.global::<FileExplorer>()
             .set_entries(ModelRc::from(c.explorer_model.clone()));
         app.global::<Workspace>()
@@ -723,6 +725,13 @@ fn wire_hosts_home(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
             let wg = a.global::<Workspace>();
             wg.set_focus_epoch(wg.get_focus_epoch() + 1);
         }
+    });
+
+    let c = ctrl.clone();
+    hh.on_set_grid_view(move |grid| {
+        let mut st = c.borrow_mut();
+        st.settings.hosts_grid_view = grid;
+        st.save_settings();
     });
 }
 

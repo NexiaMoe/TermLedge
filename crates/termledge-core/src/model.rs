@@ -271,6 +271,7 @@ pub struct AppSettings {
     pub vault_auto_lock_mins: u16,
     pub vault_use_keychain: bool,
     pub sftp_open_in_tab: bool,
+    pub hosts_grid_view: bool,
 }
 
 impl Default for AppSettings {
@@ -307,6 +308,7 @@ impl Default for AppSettings {
             vault_auto_lock_mins: 15,
             vault_use_keychain: false,
             sftp_open_in_tab: false,
+            hosts_grid_view: false,
         }
     }
 }
