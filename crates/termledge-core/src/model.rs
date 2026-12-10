@@ -284,6 +284,21 @@ pub struct AppSettings {
     pub terminal_alert_error_secs: u16,
 }
 
+fn default_mono_font() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Menlo"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Cascadia Mono"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "JetBrains Mono"
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -293,7 +308,7 @@ impl Default for AppSettings {
             light_theme_id: "light-copper".to_string(),
             layout_mode: LayoutMode::Flush,
             tool_panels: ToolPanelPlacement::Sidebar,
-            font_family: "Menlo".to_string(),
+            font_family: default_mono_font().to_string(),
             font_size: 13,
             line_height: 1.3,
             cursor_style: CursorStyle::Block,

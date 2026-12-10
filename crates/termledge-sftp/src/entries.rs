@@ -164,9 +164,25 @@ pub fn parent_entry_local(path: &Path) -> Option<FileEntryInfo> {
     })
 }
 
+/// Strips the Windows extended-length verbatim path prefix (`\\?\` or `\\?\UNC\`)
+/// returned by `std::fs::canonicalize` on Windows so paths display cleanly (`C:\Users\...`)
+/// and work with shells like `cmd.exe` and PowerShell.
+pub fn clean_local_path(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(stripped);
+    }
+    path
+}
+
 /// Lists entries in a local directory, sorted directories-first then alphabetically.
 pub fn list_local_dir(path: &Path) -> Result<Vec<FileEntryInfo>, SftpError> {
-    let base = std::fs::canonicalize(path).unwrap_or_else(|_| normalize_local_path(path));
+    let base = clean_local_path(
+        std::fs::canonicalize(path).unwrap_or_else(|_| normalize_local_path(path)),
+    );
     let read_dir = std::fs::read_dir(&base)?;
     let mut entries = Vec::new();
 
@@ -535,6 +551,22 @@ mod tests {
         assert_eq!(
             std::fs::read(dir_dup2.join("sub").join("deep.txt")).unwrap(),
             b"deep"
+        );
+    }
+
+    #[test]
+    fn test_clean_local_path_strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            clean_local_path(PathBuf::from(r"\\?\C:\Users\nexia")),
+            PathBuf::from(r"C:\Users\nexia")
+        );
+        assert_eq!(
+            clean_local_path(PathBuf::from(r"\\?\UNC\server\share\docs")),
+            PathBuf::from(r"\\server\share\docs")
+        );
+        assert_eq!(
+            clean_local_path(PathBuf::from("/Users/nexia/code")),
+            PathBuf::from("/Users/nexia/code")
         );
     }
 }

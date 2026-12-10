@@ -23,13 +23,14 @@ use termledge_core::terminal::{
 };
 use termledge_core::theme::{TerminalTheme, builtin_themes, theme_by_id};
 use termledge_core::transport::{
-    LocalPtySession, SerialSession, SessionEvent, SessionTransport, list_serial_ports,
+    LocalPtySession, SerialSession, SessionEvent, SessionTransport, default_shell,
+    list_serial_ports,
 };
 use termledge_core::workspace::{DividerId, DividerRect, PaneId, SplitTree};
 use termledge_sftp::{
     FileEntryInfo, RemoteEditEvent, RemoteEditManager, SftpClient, TransferDirection,
-    TransferQueue, TransferStatus, format_size, format_speed, format_timestamp, join_remote_path,
-    list_local_dir, local_delete, local_duplicate, local_mkdir, local_rename,
+    TransferQueue, TransferStatus, clean_local_path, format_size, format_speed, format_timestamp,
+    join_remote_path, list_local_dir, local_delete, local_duplicate, local_mkdir, local_rename,
     normalize_local_path, normalize_remote_path, parent_remote_path, shell_quote_single,
 };
 use termledge_ssh::client::{SshConnectConfig, SshSession, open_sftp_stream};
@@ -245,7 +246,7 @@ pub struct AppController {
     pub wake_pending: Arc<AtomicBool>,
     next_tab_id: TabId,
     next_pane_id: PaneId,
-    pub last_applied_blur: Option<bool>,
+    pub last_applied_blur: Option<(bool, bool)>,
     pub cursor_blink_epoch: Instant,
     pub last_cursor_blink_on: bool,
     pub ui_dirty: bool,
@@ -516,13 +517,16 @@ impl AppController {
             }
         });
 
-        let default_shell = self.settings.default_shell.trim();
-        let effective_shell = shell.or((!default_shell.is_empty()).then_some(default_shell));
+        let configured_shell = self.settings.default_shell.trim();
+        let effective_shell = shell.or((!configured_shell.is_empty()).then_some(configured_shell));
+        let resolved_shell = effective_shell
+            .map(String::from)
+            .unwrap_or_else(default_shell);
         let (transport, conn_state, last_error): (
             Option<Arc<dyn SessionTransport>>,
             PaneConnState,
             Option<String>,
-        ) = match LocalPtySession::spawn(100, 30, effective_shell, tx) {
+        ) = match LocalPtySession::spawn(100, 30, Some(&resolved_shell), tx) {
             Ok(pty) => (Some(Arc::new(pty)), PaneConnState::Connected, None),
             Err(e) => {
                 engine.advance(format!("Failed to start local shell: {e}\r\n").as_bytes());
@@ -530,15 +534,20 @@ impl AppController {
             }
         };
 
-        let title = shell
-            .and_then(|s| PathBuf::from(s).file_name().map(|f| f.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "local · zsh".to_string());
+        let shell_label = Path::new(&resolved_shell)
+            .file_stem()
+            .and_then(|f| f.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("shell");
+        let title = format!("local · {shell_label}");
 
         let pane = PaneState {
             id: pane_id,
             host_id: None,
             title,
-            subtitle: std::env::var("HOME").unwrap_or_default(),
+            subtitle: std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_default(),
             icon_id: "terminal".to_string(),
             env_tag: EnvTag::None,
             engine,
@@ -1032,7 +1041,7 @@ impl AppController {
                                     && pane.host_id.is_none()
                                     && !new_title.trim().is_empty()
                                 {
-                                    pane.title = new_title;
+                                    pane.title = friendly_terminal_title(&new_title);
                                     self.ui_dirty = true;
                                 }
                                 if let Some(attn) = pane.engine.take_attention_event() {
@@ -2461,7 +2470,7 @@ impl AppController {
         };
         match list_local_dir(&next) {
             Ok(entries) => {
-                let canon = std::fs::canonicalize(&next).unwrap_or(next);
+                let canon = clean_local_path(std::fs::canonicalize(&next).unwrap_or(next));
                 if let Some(prev) = self.explorer_local_dirs.get(&pid)
                     && prev != &canon
                 {
@@ -4254,7 +4263,7 @@ impl AppController {
         if !candidate.is_dir() {
             return;
         }
-        let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        let canon = clean_local_path(std::fs::canonicalize(&candidate).unwrap_or(candidate));
         if self.explorer_local_dirs.get(&pane_id) == Some(&canon) {
             return;
         }
@@ -4271,20 +4280,31 @@ impl AppController {
     }
 
     /// Applies native OS window backdrop blur (macOS `CGSSetWindowBackgroundBlurRadius`,
-    /// Windows/Wayland blur via winit `Window::set_blur`) whenever blur or opacity changes.
+    /// Windows 11 DWM Acrylic `DWMSBT_TRANSIENTWINDOW` + `DwmExtendFrameIntoClientArea`,
+    /// Wayland/Linux blur via winit `Window::set_blur`) whenever blur, opacity, or theme changes.
     pub fn sync_window_blur(&mut self, app: &AppWindow) {
         let want_blur = self.settings.window_blur && self.settings.window_opacity < 0.999;
-        if self.last_applied_blur == Some(want_blur) {
+        let is_dark = self.effective_is_dark();
+        let target_state = (want_blur, is_dark);
+        if self.last_applied_blur == Some(target_state) {
             return;
         }
         let applied = app
             .window()
             .with_winit_window(|winit_win| {
-                winit_win.set_blur(want_blur);
+                #[cfg(target_os = "windows")]
+                {
+                    apply_windows_backdrop_blur(winit_win, want_blur, is_dark);
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = is_dark;
+                    winit_win.set_blur(want_blur);
+                }
             })
             .is_some();
         if applied {
-            self.last_applied_blur = Some(want_blur);
+            self.last_applied_blur = Some(target_state);
         }
     }
 
@@ -4344,7 +4364,7 @@ impl AppController {
 
         match list_local_dir(&next) {
             Ok(entries) => {
-                let canon = std::fs::canonicalize(&next).unwrap_or(next);
+                let canon = clean_local_path(std::fs::canonicalize(&next).unwrap_or(next));
                 self.ft_local_dir = canon.clone();
                 self.ft_local_entries = entries;
                 self.ft_error = None;
@@ -6532,13 +6552,98 @@ fn resolve_default_local_dir(configured: &str) -> PathBuf {
     if !trimmed.is_empty() {
         let p = expand_local_tilde(trimmed);
         if p.is_dir() {
-            return std::fs::canonicalize(&p).unwrap_or_else(|_| normalize_local_path(&p));
+            return clean_local_path(
+                std::fs::canonicalize(&p).unwrap_or_else(|_| normalize_local_path(&p)),
+            );
         }
     }
     if let Some(home) = dirs::home_dir() {
-        return std::fs::canonicalize(&home).unwrap_or(home);
+        return clean_local_path(std::fs::canonicalize(&home).unwrap_or(home));
     }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    clean_local_path(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+/// Shortens raw Windows executable paths emitted by ConPTY OSC 0/2 (e.g.
+/// `C:\WINDOWS\system32\cmd.exe` -> `local · cmd`) while keeping normal titles intact.
+fn friendly_terminal_title(raw: &str) -> String {
+    let t = raw.trim();
+    let lower = t.to_ascii_lowercase();
+    if lower.ends_with(".exe") && (t.contains('\\') || t.contains('/')) {
+        let stem = t
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(t)
+            .strip_suffix(".exe")
+            .or_else(|| t.rsplit(['\\', '/']).next().and_then(|s| s.strip_suffix(".EXE")))
+            .unwrap_or(t);
+        if !stem.is_empty() {
+            return format!("local · {stem}");
+        }
+    }
+    t.to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_backdrop_blur(
+    winit_win: &slint::winit_030::winit::window::Window,
+    want_blur: bool,
+    is_dark: bool,
+) {
+    use slint::winit_030::winit::platform::windows::{
+        BackdropType, CornerPreference, WindowExtWindows,
+    };
+    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use slint::winit_030::winit::window::Theme as WinitTheme;
+
+    #[repr(C)]
+    struct Margins {
+        cx_left_width: i32,
+        cx_right_width: i32,
+        cy_top_height: i32,
+        cy_bottom_height: i32,
+    }
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmExtendFrameIntoClientArea(hwnd: isize, p_mar_inset: *const Margins) -> i32;
+    }
+
+    winit_win.set_theme(Some(if is_dark {
+        WinitTheme::Dark
+    } else {
+        WinitTheme::Light
+    }));
+    winit_win.set_corner_preference(CornerPreference::Round);
+
+    if let Ok(handle) = winit_win.window_handle()
+        && let RawWindowHandle::Win32(win32) = handle.as_raw()
+    {
+        let hwnd = win32.hwnd.get();
+        let margins = if want_blur {
+            Margins {
+                cx_left_width: -1,
+                cx_right_width: -1,
+                cy_top_height: -1,
+                cy_bottom_height: -1,
+            }
+        } else {
+            Margins {
+                cx_left_width: 0,
+                cx_right_width: 0,
+                cy_top_height: 0,
+                cy_bottom_height: 0,
+            }
+        };
+        unsafe {
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        }
+    }
+
+    winit_win.set_system_backdrop(if want_blur {
+        BackdropType::TransientWindow
+    } else {
+        BackdropType::None
+    });
 }
 
 pub fn icon_for_id(icons: &Icons<'_>, id: &str) -> Image {

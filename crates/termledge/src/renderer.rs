@@ -73,6 +73,7 @@ pub struct TerminalRasterizer {
     swash_cache: SwashCache,
     glyph_cache: HashMap<GlyphKey, Option<CachedGlyph>>,
     font_family: String,
+    resolved_family: Option<String>,
     font_size_px: f32,
     line_height_ratio: f32,
     pub cell_w: u32,
@@ -89,6 +90,7 @@ impl TerminalRasterizer {
             swash_cache,
             glyph_cache: HashMap::with_capacity(512),
             font_family: font_family.to_string(),
+            resolved_family: None,
             font_size_px: 13.0,
             line_height_ratio: line_height.clamp(1.0, 1.8),
             cell_w: 8,
@@ -117,6 +119,7 @@ impl TerminalRasterizer {
             return false;
         }
         self.font_family = font_family.to_string();
+        self.resolved_family = resolve_installed_mono_family(&self.font_system, font_family);
         self.font_size_px = new_px;
         self.line_height_ratio = new_lh;
         self.glyph_cache.clear();
@@ -370,10 +373,9 @@ impl TerminalRasterizer {
     }
 
     fn make_attrs(&self, bold: bool, italic: bool) -> Attrs<'_> {
-        let mut attrs = Attrs::new().family(if self.font_family.is_empty() {
-            Family::Monospace
-        } else {
-            Family::Name(&self.font_family)
+        let mut attrs = Attrs::new().family(match self.resolved_family.as_deref() {
+            Some(name) => Family::Name(name),
+            None => Family::Monospace,
         });
         if bold {
             attrs = attrs.weight(Weight::BOLD);
@@ -395,10 +397,9 @@ impl TerminalRasterizer {
         let mut tmp = [0u8; 4];
         let s = ch.encode_utf8(&mut tmp);
         let attrs = Attrs::new()
-            .family(if self.font_family.is_empty() {
-                Family::Monospace
-            } else {
-                Family::Name(&self.font_family)
+            .family(match self.resolved_family.as_deref() {
+                Some(name) => Family::Name(name),
+                None => Family::Monospace,
             })
             .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
             .style(if italic { Style::Italic } else { Style::Normal });
@@ -446,6 +447,49 @@ impl TerminalRasterizer {
         }
         self.glyph_cache.insert(key, cached);
     }
+}
+
+fn resolve_installed_mono_family(font_system: &FontSystem, requested: &str) -> Option<String> {
+    let find_exact = |name: &str| -> Option<String> {
+        let needle = name.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        for face in font_system.db().faces() {
+            for (fam, _) in &face.families {
+                if fam.eq_ignore_ascii_case(needle) {
+                    return Some(fam.clone());
+                }
+            }
+        }
+        None
+    };
+
+    if let Some(found) = find_exact(requested) {
+        return Some(found);
+    }
+
+    // Fallback chain of real monospace fonts across macOS, Windows, and Linux so cosmic-text
+    // never falls back to a proportional UI font (like Segoe UI on Windows).
+    const FALLBACKS: &[&str] = &[
+        "Cascadia Mono",
+        "Cascadia Code",
+        "Consolas",
+        "JetBrains Mono",
+        "SF Mono",
+        "Menlo",
+        "Fira Code",
+        "DejaVu Sans Mono",
+        "Liberation Mono",
+        "Ubuntu Mono",
+        "Courier New",
+    ];
+    for candidate in FALLBACKS {
+        if let Some(found) = find_exact(candidate) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn hash_row(

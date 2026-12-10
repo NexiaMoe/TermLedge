@@ -252,11 +252,14 @@ export component Switch inherits Rectangle {
     in property <bool> enabled: true;
     callback toggled(bool);
 
+    property <length> stretch: 3px;
+
     width: 26px;
     height: 16px;
     border-radius: 8px;
     background: root.checked ? Theme.success : Theme.switch-off;
     opacity: root.enabled ? 1 : 0.5;
+    animate background { duration: 160ms; easing: ease-out; }
 
     accessible-role: switch;
     accessible-label: root.label;
@@ -267,16 +270,28 @@ export component Switch inherits Rectangle {
         root.toggled(!root.checked);
     }
 
+    // The slot slides between the two rest positions on a light spring; its overshoot
+    // is under half a pixel, so the knob never leaves the track. The knob inside it stretches
+    // while pressed, growing away from the edge it rests against.
     Rectangle {
         x: root.checked ? 12px : 2px;
         y: 2px;
         width: 12px;
         height: 12px;
-        border-radius: 6px;
-        background: Theme.knob;
+        animate x { duration: 200ms; easing: cubic-bezier(0.32, 1.28, 0.36, 1.0); }
+
+        Rectangle {
+            x: touch.pressed && root.checked ? -root.stretch : 0px;
+            y: 0px;
+            width: touch.pressed ? 12px + root.stretch : 12px;
+            height: 12px;
+            border-radius: 6px;
+            background: Theme.knob;
+            animate x, width { duration: 110ms; easing: ease-out; }
+        }
     }
 
-    TouchArea {
+    touch := TouchArea {
         enabled: root.enabled;
         clicked => {
             root.toggled(!root.checked);
@@ -307,9 +322,10 @@ export component Checkbox inherits Rectangle {
                 width: 16px;
                 height: 16px;
                 border-radius: 4px;
-                border-width: root.checked ? 0px : 1px;
-                border-color: Theme.border;
+                border-width: 1px;
+                border-color: root.checked ? Theme.accent : Theme.border;
                 background: root.checked ? Theme.accent : Theme.field;
+                animate background, border-color { duration: 140ms; easing: ease-out; }
                 if root.checked: Icon {
                     source: Icons.check;
                     size: 12px;

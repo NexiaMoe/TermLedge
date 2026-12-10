@@ -64,7 +64,7 @@ impl LocalPtySession {
         let mut cmd = CommandBuilder::new(&shell);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        if let Ok(home) = std::env::var("HOME") {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
             cmd.cwd(home);
         }
 
@@ -247,13 +247,32 @@ pub fn list_serial_ports() -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn default_shell() -> String {
+pub fn default_shell() -> String {
     #[cfg(windows)]
     {
-        std::env::var("COMSPEC").unwrap_or_else(|_| "powershell.exe".to_string())
+        // Prefer PowerShell 7 (`pwsh.exe`), then Windows PowerShell (`powershell.exe`),
+        // falling back to `COMSPEC` (`cmd.exe`) if neither is installed.
+        for candidate in ["pwsh.exe", "powershell.exe"] {
+            if find_in_path(candidate).is_some() {
+                return candidate.to_string();
+            }
+        }
+        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
     }
     #[cfg(not(windows))]
     {
         std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string())
     }
+}
+
+#[cfg(windows)]
+fn find_in_path(exe: &str) -> Option<std::path::PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(exe);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
