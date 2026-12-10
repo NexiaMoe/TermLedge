@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icons/termledge-mark.svg" alt="TermLedge" width="56" height="56" />
+  <img src="assets/icons/termledge-icon.svg" alt="TermLedge" width="64" height="64" />
 </p>
 
 <h1 align="center">TermLedge</h1>
