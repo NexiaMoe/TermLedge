@@ -76,6 +76,7 @@ fn e2e_tunnel_crud_and_workspace_scoping() {
     let host_secondary = make_ssh_host(&ws_work, "homelab", "192.168.10.250", "nexia");
 
     let t_local = TunnelConfig {
+        updated_at_us: 0,
         id: "tun-local-1".into(),
         host_id: host_primary.id.clone(),
         kind: TunnelKind::Local,
@@ -86,6 +87,7 @@ fn e2e_tunnel_crud_and_workspace_scoping() {
         enabled: false,
     };
     let t_remote = TunnelConfig {
+        updated_at_us: 0,
         id: "tun-remote-1".into(),
         host_id: host_primary.id.clone(),
         kind: TunnelKind::Remote,
@@ -96,6 +98,7 @@ fn e2e_tunnel_crud_and_workspace_scoping() {
         enabled: true,
     };
     let t_dynamic = TunnelConfig {
+        updated_at_us: 0,
         id: "tun-dyn-1".into(),
         host_id: host_secondary.id.clone(),
         kind: TunnelKind::Dynamic,

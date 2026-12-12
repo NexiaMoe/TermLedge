@@ -4,11 +4,16 @@ set -euo pipefail
 # Build TermLedge.app on macOS and optionally upload it to a GitHub Release.
 # Usage:
 #   ./scripts/release-macos.sh              # builds dist/termledge-macos-<arch>.tar.gz locally
-#   ./scripts/release-macos.sh v0.1.0       # builds and uploads to GitHub release v0.1.0
+#   ./scripts/release-macos.sh v0.1.1       # builds and uploads to GitHub release v0.1.1
 
 TAG="${1:-}"
-VERSION="${TAG#v}"
-VERSION="${VERSION:-0.1.0}"
+PACKAGE_ID="$(cargo pkgid --locked -p termledge)"
+VERSION="${PACKAGE_ID##*#}"
+VERSION="${VERSION##*@}"
+if [[ -z "$VERSION" || ( -n "$TAG" && "$TAG" != "v$VERSION" ) ]]; then
+  echo "Expected release tag v$VERSION for this workspace" >&2
+  exit 1
+fi
 ARCH="$(uname -m)"
 if [ "$ARCH" = "arm64" ]; then
   TARGET="aarch64-apple-darwin"

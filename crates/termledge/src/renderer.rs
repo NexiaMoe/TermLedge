@@ -286,7 +286,12 @@ impl TerminalRasterizer {
                 }
 
                 if let Some(bg_p) = cell_bg {
-                    fill_rect(pixels, stride, max_h, px0, py0, cw, ch_h, bg_p);
+                    let width = if row_slice.get(col + 1).is_some_and(|c| c.is_wide_spacer) {
+                        2 * cw
+                    } else {
+                        cw
+                    };
+                    fill_rect(pixels, stride, max_h, px0, py0, width, ch_h, bg_p);
                 }
 
                 if cell.ch != ' ' && cell.ch != '\0'

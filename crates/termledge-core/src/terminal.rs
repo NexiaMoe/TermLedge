@@ -111,6 +111,7 @@ pub struct TerminalSnapshot {
     pub cols: usize,
     pub rows: usize,
     pub cells: Vec<RenderCell>,
+    pub wrapped_rows: Vec<bool>,
     pub cursor_col: usize,
     pub cursor_row: usize,
     pub cursor_visible: bool,
@@ -128,9 +129,7 @@ impl TerminalSnapshot {
         self.cells.get(row * self.cols + col)
     }
 
-    /// Extracts selected characters across the inclusive `[start, end]` range,
-    /// skipping wide-char spacers, trimming trailing ASCII spaces on each line,
-    /// and joining multiple rows with `'\n'`.
+    /// Copy soft-wrapped rows as one logical line, preserving spaces at wrap boundaries.
     pub fn extract_text(&self, sel: TextSelection) -> String {
         if self.rows == 0 || self.cols == 0 {
             return String::new();
@@ -140,7 +139,7 @@ impl TerminalSnapshot {
             return String::new();
         }
         let end_row = end.row.min(self.rows - 1);
-        let mut lines = Vec::with_capacity(end_row - start.row + 1);
+        let mut text = String::new();
 
         for row in start.row..=end_row {
             let col_start = if row == start.row { start.col } else { 0 };
@@ -159,10 +158,16 @@ impl TerminalSnapshot {
                     }
                 }
             }
-            lines.push(line.trim_end_matches(' ').to_string());
+            if row < end_row && self.wrapped_rows[row] {
+                text.push_str(&line);
+            } else {
+                text.push_str(line.trim_end_matches(' '));
+                if row < end_row {
+                    text.push('\n');
+                }
+            }
         }
-
-        lines.join("\n")
+        text
     }
 
     /// Finds contiguous word characters around `(row, col)` (alphanumeric plus
@@ -1750,33 +1755,37 @@ impl TerminalEngine {
         } else {
             query.to_lowercase()
         };
-        let content = state.term.renderable_content();
-        let cols = state.cols;
-        let rows = state.rows;
-        let mut grid_chars = vec![vec![' '; cols]; rows];
-        for cell in content.display_iter {
-            let row = (cell.point.line.0 + content.display_offset as i32) as usize;
-            let col = cell.point.column.0;
-            if row < rows && col < cols {
-                grid_chars[row][col] = cell.cell.c;
-            }
-        }
-
+        let grid = state.term.grid();
         let mut matches = Vec::new();
-        let needle_len = needle.chars().count();
-        for (r, row_chars) in grid_chars.iter().enumerate() {
-            let line_str: String = row_chars.iter().collect();
-            let hay = if case_sensitive {
-                line_str
-            } else {
-                line_str.to_lowercase()
-            };
-            let mut byte_pos = 0;
-            while let Some(found) = hay[byte_pos..].find(&needle) {
-                let start_byte = byte_pos + found;
-                let start_col = hay[..start_byte].chars().count();
-                matches.push((r, start_col, start_col + needle_len));
-                byte_pos = start_byte + needle.len().max(1);
+        let mut text = String::with_capacity(state.cols);
+        let mut spans = Vec::with_capacity(state.cols);
+        for row in 0..state.rows {
+            let line = &grid[Line(row as i32 - grid.display_offset() as i32)];
+            text.clear();
+            spans.clear();
+            for col in 0..state.cols {
+                let cell = &line[Column(col)];
+                if cell
+                    .flags
+                    .intersects(CellFlags::WIDE_CHAR_SPACER | CellFlags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                if case_sensitive {
+                    text.push(cell.c);
+                } else {
+                    text.extend(cell.c.to_lowercase());
+                }
+                // A match uses UTF-8 byte offsets, while the highlight uses terminal columns.
+                let width = if cell.flags.contains(CellFlags::WIDE_CHAR) {
+                    2
+                } else {
+                    1
+                };
+                spans.resize(text.len(), (col, (col + width).min(state.cols)));
+            }
+            for (start, _) in text.match_indices(&needle) {
+                matches.push((row, spans[start].0, spans[start + needle.len() - 1].1));
             }
         }
         matches
@@ -1800,6 +1809,7 @@ impl TerminalEngine {
             is_wide_spacer: false,
         };
         let mut cells = vec![default_cell; cols * rows];
+        let mut wrapped_rows = vec![false; rows];
 
         for indexed in content.display_iter {
             let line_i = indexed.point.line.0 + display_offset as i32;
@@ -1813,6 +1823,9 @@ impl TerminalEngine {
             }
             let cell = indexed.cell;
             let flags = cell.flags;
+            if flags.contains(CellFlags::WRAPLINE) {
+                wrapped_rows[r] = true;
+            }
             let (mut bg, mut is_default_bg) = resolve_bg(cell.bg, theme);
             let mut fg = resolve_color(cell.fg, theme, true, flags.contains(CellFlags::BOLD));
             if flags.contains(CellFlags::DIM) && !is_named_dim_color(cell.fg) {
@@ -1830,7 +1843,8 @@ impl TerminalEngine {
                 italic: flags.contains(CellFlags::ITALIC),
                 underline: flags.contains(CellFlags::UNDERLINE),
                 is_default_bg,
-                is_wide_spacer: flags.contains(CellFlags::WIDE_CHAR_SPACER),
+                is_wide_spacer: flags
+                    .intersects(CellFlags::WIDE_CHAR_SPACER | CellFlags::LEADING_WIDE_CHAR_SPACER),
             };
         }
 
@@ -1845,6 +1859,7 @@ impl TerminalEngine {
             cols,
             rows,
             cells,
+            wrapped_rows,
             cursor_col: cursor_point.column.0.min(cols.saturating_sub(1)),
             cursor_row: cursor_row_i.clamp(0, rows.saturating_sub(1) as i32) as usize,
             cursor_visible,
@@ -1980,6 +1995,27 @@ mod tests {
         let snap = engine.snapshot(&theme_by_id("dark-copper"));
         assert_eq!(snap.cells[0].ch, 'E');
         assert_eq!(snap.cells[0].fg, theme_by_id("dark-copper").ansi[1]);
+    }
+
+    #[test]
+    fn copy_preserves_soft_wraps_and_explicit_line_breaks() {
+        let engine = TerminalEngine::new(5, 5, 100);
+        engine.advance(b"abcdefgh\r\nword next");
+        let snap = engine.snapshot(&theme_by_id("dark-copper"));
+        let sel = TextSelection {
+            anchor: CellPoint { row: 3, col: 3 },
+            focus: CellPoint { row: 0, col: 0 },
+        };
+        assert_eq!(snap.extract_text(sel), "abcdefgh\nword next");
+    }
+
+    #[test]
+    fn search_returns_physical_columns_for_wide_text() {
+        let engine = TerminalEngine::new(20, 3, 100);
+        engine.advance("a你好B日本語".as_bytes());
+        assert_eq!(engine.find_visible_matches("你好", true), [(0, 1, 5)]);
+        assert_eq!(engine.find_visible_matches("好b日", false), [(0, 3, 8)]);
+        assert_eq!(engine.find_visible_matches("日本語", true), [(0, 6, 12)]);
     }
 
     #[test]

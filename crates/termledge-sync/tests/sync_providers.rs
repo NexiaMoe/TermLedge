@@ -42,6 +42,7 @@ fn sample_host(id: &str, name: &str, hostname: &str, updated_at: i64) -> Host {
 
 fn sample_tunnel(id: &str, host_id: &str, bind_port: u16) -> TunnelConfig {
     TunnelConfig {
+        updated_at_us: 0,
         id: id.to_string(),
         host_id: host_id.to_string(),
         kind: TunnelKind::Local,
@@ -55,6 +56,7 @@ fn sample_tunnel(id: &str, host_id: &str, bind_port: u16) -> TunnelConfig {
 
 fn sample_snippet(id: &str, name: &str, body: &str) -> Snippet {
     Snippet {
+        updated_at_us: 0,
         id: id.to_string(),
         workspace_id: Some("ws-work".to_string()),
         name: name.to_string(),
@@ -332,6 +334,27 @@ fn e2ee_passphrase_and_raw_key_roundtrip_and_tamper_detection() {
 }
 
 #[test]
+fn legacy_bundles_without_edit_times_are_readable() {
+    let mut bundle = sample_bundle(100, vec![sample_host("h", "host", "test", 90)]);
+    bundle.tunnels.push(sample_tunnel("t", "h", 5432));
+    bundle.snippets.push(sample_snippet("s", "name", "old"));
+    let mut json = serde_json::to_value(&bundle).unwrap();
+    for key in ["snippets", "tunnels"] {
+        json[key][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("updated_at_us");
+    }
+    let old: SyncBundle = serde_json::from_value(json).unwrap();
+    assert_eq!(old.snippets[0].updated_at_us, 0);
+    assert_eq!(old.tunnels[0].updated_at_us, 0);
+    bundle.snippets[0].updated_at_us = 1;
+    bundle.snippets[0].body = "new".into();
+    assert_eq!(merge_bundles(&bundle, &old).snippets[0].body, "new");
+    assert_eq!(merge_bundles(&old, &bundle).snippets[0].body, "new");
+}
+
+#[test]
 fn lww_and_tombstone_conflict_merge_is_deterministic() {
     let mut local = SyncBundle {
         version: SYNC_BUNDLE_VERSION,
@@ -598,6 +621,15 @@ async fn rest_provider_verifies_bearer_auth_and_two_device_merge() {
         .await
         .expect("dev A push");
     assert!(!out_a1.had_remote);
+
+    let saved = storage.lock().unwrap().clone();
+    let mut divergent = dev_a.clone();
+    divergent.snippets[0].body = "old local edit".into();
+    assert!(matches!(
+        sync_workspace(&divergent, &config, &key).await,
+        Err(SyncError::Conflict(_))
+    ));
+    assert_eq!(*storage.lock().unwrap(), saved);
 
     // Device B has its own host + newer version of h-a + its own snippet
     let mut dev_b = sample_bundle(

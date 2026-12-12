@@ -191,6 +191,7 @@ fn e2e_two_device_workspace_e2ee_sync_via_store_and_http() {
     // 1. Device A adds host `prod-eu-1`, a tunnel, and a snippet, then syncs to mock WebDAV server.
     let host_a = make_ssh_host("host-prod-eu-1", &ws_id, "prod-eu-1", "10.10.0.1", now);
     let tunnel_a = TunnelConfig {
+        updated_at_us: 0,
         id: "tun-prod-pg".into(),
         host_id: host_a.id.clone(),
         kind: TunnelKind::Local,
@@ -201,6 +202,7 @@ fn e2e_two_device_workspace_e2ee_sync_via_store_and_http() {
         enabled: true,
     };
     let snippet_a = Snippet {
+        updated_at_us: 0,
         id: "snip-eu-logs".into(),
         workspace_id: Some(ws_id.clone()),
         name: "Tail EU Logs".into(),
@@ -216,7 +218,7 @@ fn e2e_two_device_workspace_e2ee_sync_via_store_and_http() {
     dev_a.tunnels.push(tunnel_a.clone());
     dev_a.snippets.push(snippet_a.clone());
 
-    let bundle_a1 = dev_a.build_workspace_sync_bundle(&ws_id);
+    let bundle_a1 = dev_a.build_workspace_sync_bundle(&ws_id).unwrap();
     let out_a1 = srv_rt
         .block_on(sync_workspace(&bundle_a1, &sync_cfg, &key))
         .expect("device A initial sync");
@@ -261,7 +263,7 @@ fn e2e_two_device_workspace_e2ee_sync_via_store_and_http() {
     }
     dev_b.hosts.push(host_b.clone());
 
-    let bundle_b1 = dev_b.build_workspace_sync_bundle(&ws_id);
+    let bundle_b1 = dev_b.build_workspace_sync_bundle(&ws_id).unwrap();
     let out_b1 = srv_rt
         .block_on(sync_workspace(&bundle_b1, &sync_cfg, &key))
         .expect("device B merge sync");
@@ -283,7 +285,7 @@ fn e2e_two_device_workspace_e2ee_sync_via_store_and_http() {
     assert!(dev_b.hosts.iter().any(|h| h.id == "host-staging-ap-1"));
 
     // 3. Device A syncs again and now ALSO has `staging-ap-1`.
-    let bundle_a2 = dev_a.build_workspace_sync_bundle(&ws_id);
+    let bundle_a2 = dev_a.build_workspace_sync_bundle(&ws_id).unwrap();
     let out_a2 = srv_rt
         .block_on(sync_workspace(&bundle_a2, &sync_cfg, &key))
         .expect("device A second sync");
@@ -307,19 +309,20 @@ fn e2e_two_device_workspace_e2ee_sync_via_store_and_http() {
     assert!(!dev_a.hosts.iter().any(|h| h.id == "host-staging-ap-1"));
     assert!(
         dev_a
+            .build_workspace_sync_bundle(&ws_id)
+            .unwrap()
             .deleted_host_ids
-            .get(&ws_id)
-            .is_some_and(|m| m.contains_key("host-staging-ap-1")),
+            .contains_key("host-staging-ap-1"),
         "delete_host must record a sync tombstone"
     );
 
-    let bundle_a3 = dev_a.build_workspace_sync_bundle(&ws_id);
+    let bundle_a3 = dev_a.build_workspace_sync_bundle(&ws_id).unwrap();
     let out_a3 = srv_rt
         .block_on(sync_workspace(&bundle_a3, &sync_cfg, &key))
         .expect("device A tombstone sync");
     dev_a.apply_sync_outcome(&ws_id, out_a3);
 
-    let bundle_b2 = dev_b.build_workspace_sync_bundle(&ws_id);
+    let bundle_b2 = dev_b.build_workspace_sync_bundle(&ws_id).unwrap();
     let out_b2 = srv_rt
         .block_on(sync_workspace(&bundle_b2, &sync_cfg, &key))
         .expect("device B tombstone sync");
@@ -344,7 +347,104 @@ fn e2e_two_device_workspace_e2ee_sync_via_store_and_http() {
         "unrelated host prod-eu-1 must remain intact on Device B"
     );
 
+    // B syncs later with stale data. Opening or syncing a record must not count as editing it.
+    let mut changed_snippet = snippet_a.clone();
+    changed_snippet.body = "journalctl -u api -n 200".into();
+    let mut changed_tunnel = tunnel_a.clone();
+    changed_tunnel.bind_port = 15432;
+    {
+        let db = store_a.lock().unwrap();
+        db.upsert_snippet(&changed_snippet).unwrap();
+        db.upsert_tunnel(&changed_tunnel).unwrap();
+    }
+    let edited = dev_a.build_workspace_sync_bundle(&ws_id).unwrap();
+    let out = srv_rt
+        .block_on(sync_workspace(&edited, &sync_cfg, &key))
+        .unwrap();
+    dev_a.apply_sync_outcome(&ws_id, out);
+    let mut stale = dev_b.build_workspace_sync_bundle(&ws_id).unwrap();
+    stale.updated_at = edited.updated_at + 60;
+    let out = srv_rt
+        .block_on(sync_workspace(&stale, &sync_cfg, &key))
+        .unwrap();
+    dev_b.apply_sync_outcome(&ws_id, out);
+    let refreshed = dev_b.build_workspace_sync_bundle(&ws_id).unwrap();
+    assert_eq!(refreshed.snippets[0].body, changed_snippet.body);
+    assert_eq!(
+        refreshed.snippets[0].updated_at_us,
+        edited.snippets[0].updated_at_us
+    );
+    assert_eq!(refreshed.tunnels[0].bind_port, 15432);
+    assert_eq!(
+        refreshed.tunnels[0].updated_at_us,
+        edited.tunnels[0].updated_at_us
+    );
+
     srv_handle.abort();
+}
+
+#[test]
+fn sync_deletions_survive_restart_and_an_inflight_sync() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("test.db");
+    let open = || {
+        let db = Store::open(&path).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        AppController::new(Arc::new(Mutex::new(db)), rt)
+    };
+    let mut ctrl = open();
+    let ws = "ws-personal";
+    let host = make_ssh_host("host", ws, "test", "test", 100);
+    ctrl.persist_host(host);
+    {
+        let db = ctrl.store.lock().unwrap();
+        db.upsert_snippet(&Snippet {
+            updated_at_us: 0,
+            id: "snippet".into(),
+            workspace_id: Some(ws.into()),
+            name: "test".into(),
+            body: "date".into(),
+        })
+        .unwrap();
+        db.upsert_tunnel(&TunnelConfig {
+            updated_at_us: 0,
+            id: "tunnel".into(),
+            host_id: "host".into(),
+            kind: TunnelKind::Local,
+            bind_addr: "127.0.0.1".into(),
+            bind_port: 1234,
+            target_host: "localhost".into(),
+            target_port: 1234,
+            enabled: false,
+        })
+        .unwrap();
+    }
+    let old = ctrl.build_workspace_sync_bundle(ws).unwrap();
+    ctrl.delete_snippet("snippet");
+    ctrl.delete_host("host");
+    drop(ctrl);
+    let mut ctrl = open();
+    let snapshot = ctrl.build_workspace_sync_bundle(ws).unwrap();
+    assert!(snapshot.deleted_host_ids.contains_key("host"));
+    assert!(snapshot.deleted_tunnel_ids.contains_key("tunnel"));
+    assert!(snapshot.deleted_snippet_ids.contains_key("snippet"));
+    let merged = termledge_sync::merge_bundles(&snapshot, &old);
+    assert!(merged.hosts.is_empty() && merged.tunnels.is_empty() && merged.snippets.is_empty());
+    ctrl.apply_sync_outcome(
+        ws,
+        termledge_sync::SyncOutcome {
+            merged: old,
+            had_remote: true,
+            synced_at: 200,
+            updated_config: SyncTargetConfig::Off,
+        },
+    );
+    assert!(ctrl.sync_error.is_none());
+    let after = ctrl.build_workspace_sync_bundle(ws).unwrap();
+    assert!(after.hosts.is_empty() && after.tunnels.is_empty() && after.snippets.is_empty());
 }
 
 /// E2E 2: Per-workspace sync target isolation (`Work` -> S3, `Personal` -> WebDAV / Off)

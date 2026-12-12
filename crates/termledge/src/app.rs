@@ -16,7 +16,7 @@ use termledge_core::model::{
 };
 use termledge_core::snippets::{extract_variables, render_snippet, snippet_preview};
 use termledge_core::ssh_config::{export_ssh_config, import_ssh_config};
-use termledge_core::store::Store;
+use termledge_core::store::{Store, SyncDeletions};
 use termledge_core::terminal::{
     CellPoint, ProgressKind, SmartCdTarget, TerminalAttention, TerminalEngine, TextSelection,
     extract_command_from_prompt_line, is_idle_shell_prompt, parse_smart_cd_command,
@@ -40,7 +40,7 @@ use termledge_ssh::reconnect::ReconnectBackoff;
 use termledge_ssh::tunnels::TunnelManager;
 use termledge_sync::{
     OAuthTokens, SYNC_BUNDLE_VERSION, SyncBundle, SyncKeyMaterial, SyncOutcome, SyncTargetConfig,
-    providers::run_loopback_pkce_flow, sync_workspace,
+    merge_bundles, providers::run_loopback_pkce_flow, sync_workspace,
 };
 use termledge_ui::{
     AppWindow, DividerItem, ExplorerEntry, FileEntry, FileExplorer, FileTransfer, HostCardItem,
@@ -206,9 +206,6 @@ pub struct AppController {
     pub sync_status_msg: Option<String>,
     pub sync_error: Option<String>,
     pub sync_passphrases: HashMap<String, String>,
-    pub deleted_host_ids: HashMap<String, HashMap<String, i64>>,
-    pub deleted_tunnel_ids: HashMap<String, HashMap<String, i64>>,
-    pub deleted_snippet_ids: HashMap<String, HashMap<String, i64>>,
     pub sync_ui_dirty: bool,
     pub tunnel_manager: TunnelManager,
     pub tunnel_errors: HashMap<String, String>,
@@ -357,9 +354,6 @@ impl AppController {
             sync_status_msg: None,
             sync_error: None,
             sync_passphrases: HashMap::new(),
-            deleted_host_ids: HashMap::new(),
-            deleted_tunnel_ids: HashMap::new(),
-            deleted_snippet_ids: HashMap::new(),
             sync_ui_dirty: true,
             tunnel_manager: TunnelManager::new(),
             tunnel_errors: HashMap::new(),
@@ -939,19 +933,12 @@ impl AppController {
             return;
         };
         if let Some(next_focus) = self.tabs[tab_idx].tree.close_pane(pane_id) {
-            self.tabs[tab_idx].focused_pane = next_focus;
+            if self.tabs[tab_idx].focused_pane == pane_id {
+                self.tabs[tab_idx].focused_pane = next_focus;
+            }
         } else {
             let removed = self.tabs.remove(tab_idx);
-            let fallback = self
-                .tabs
-                .iter()
-                .find(|t| t.workspace_id == removed.workspace_id)
-                .map(|t| t.id);
-            if let Some(id) = fallback {
-                self.active_tab_by_ws.insert(removed.workspace_id, id);
-            } else {
-                self.active_tab_by_ws.remove(&removed.workspace_id);
-            }
+            self.select_fallback_after_close(&removed.workspace_id, removed.id);
         }
         self.ui_dirty = true;
     }
@@ -978,19 +965,20 @@ impl AppController {
                 self.cleanup_closed_pane(pid, closed_host_id);
             }
         }
-        if self.active_tab_by_ws.get(&removed.workspace_id) == Some(&tab_id) {
-            let next = self
-                .tabs
-                .iter()
-                .find(|t| t.workspace_id == removed.workspace_id)
-                .map(|t| t.id);
-            if let Some(n) = next {
-                self.active_tab_by_ws.insert(removed.workspace_id, n);
-            } else {
-                self.active_tab_by_ws.remove(&removed.workspace_id);
-            }
-        }
+        self.select_fallback_after_close(&removed.workspace_id, removed.id);
         self.ui_dirty = true;
+    }
+
+    fn select_fallback_after_close(&mut self, workspace_id: &str, closed: TabId) {
+        if self.active_tab_by_ws.get(workspace_id) != Some(&closed) {
+            return;
+        }
+        if let Some(tab) = self.tabs.iter().find(|t| t.workspace_id == workspace_id) {
+            self.active_tab_by_ws
+                .insert(workspace_id.to_string(), tab.id);
+        } else {
+            self.active_tab_by_ws.remove(workspace_id);
+        }
     }
 
     pub fn select_workspace(&mut self, workspace_id: &str) {
@@ -1228,6 +1216,9 @@ impl AppController {
                     let connected_host = if let Some(pane) = self.panes.get_mut(&pane_id) {
                         pane.ssh_session = Some(session.clone());
                         pane.transport = Some(session.clone());
+                        // Each new PTY starts with the connection defaults, even on reconnect.
+                        pane.last_resize_sent = None;
+                        pane.resize_pending_since = Some(Instant::now());
                         pane.conn_state = PaneConnState::Connected;
                         pane.reconnect_backoff.reset();
                         pane.reconnect_at = None;
@@ -1265,10 +1256,15 @@ impl AppController {
                     if let Some(pane) = self.panes.get_mut(&pane_id) {
                         pane.engine
                             .advance(format!("\r\nSSH error: {error}\r\n").as_bytes());
-                        let (attempt, delay) = pane.reconnect_backoff.next_delay();
-                        pane.conn_state = PaneConnState::Reconnecting;
-                        pane.reconnect_attempt = attempt;
-                        pane.reconnect_at = Some(Instant::now() + delay);
+                        if self.settings.auto_reconnect {
+                            let (attempt, delay) = pane.reconnect_backoff.next_delay();
+                            pane.conn_state = PaneConnState::Reconnecting;
+                            pane.reconnect_attempt = attempt;
+                            pane.reconnect_at = Some(Instant::now() + delay);
+                        } else {
+                            pane.conn_state = PaneConnState::Disconnected;
+                            pane.reconnect_at = None;
+                        }
                         pane.last_reconnect_secs = None;
                         pane.last_error = Some(error);
                         self.ui_dirty = true;
@@ -1592,7 +1588,12 @@ impl AppController {
             if pane.conn_state == PaneConnState::Reconnecting
                 && let Some(due) = pane.reconnect_at
             {
-                if now >= due {
+                if !self.settings.auto_reconnect {
+                    pane.conn_state = PaneConnState::Disconnected;
+                    pane.reconnect_at = None;
+                    pane.last_reconnect_secs = None;
+                    self.ui_dirty = true;
+                } else if now >= due {
                     pane.reconnect_at = None;
                     pane.last_reconnect_secs = None;
                     pane.conn_state = PaneConnState::Connecting;
@@ -1611,14 +1612,12 @@ impl AppController {
 
             if let Some(since) = pane.resize_pending_since
                 && now.duration_since(since).as_millis() >= 50
+                && let Some(ref t) = pane.transport
             {
                 pane.resize_pending_since = None;
                 let (cols, rows) = pane.engine.dimensions();
                 let next = (cols as u16, rows as u16);
-                if pane.last_resize_sent != Some(next)
-                    && let Some(ref t) = pane.transport
-                {
-                    let _ = t.resize(next.0, next.1);
+                if pane.last_resize_sent != Some(next) && t.resize(next.0, next.1).is_ok() {
                     pane.last_resize_sent = Some(next);
                 }
             }
@@ -2589,7 +2588,6 @@ impl AppController {
         let Some((pid, is_remote)) = self.active_explorer_pane() else {
             return;
         };
-        let trimmed = path.trim();
         if is_remote {
             if !self.sftp_clients.contains_key(&pid) {
                 self.explorer_error.remove(&pid);
@@ -2604,16 +2602,16 @@ impl AppController {
                 .cloned()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| ".".to_string());
-            let next = if trimmed.is_empty() {
+            let next = if path.is_empty() {
                 cur_dir
-            } else if trimmed == ".." {
+            } else if path == ".." {
                 parent_remote_path(&cur_dir).unwrap_or_else(|| "/".to_string())
-            } else if trimmed == "~" {
+            } else if path == "~" {
                 ".".to_string()
-            } else if trimmed.starts_with('/') {
-                normalize_remote_path(trimmed)
+            } else if path.starts_with('/') {
+                normalize_remote_path(path)
             } else {
-                join_remote_path(&cur_dir, trimmed)
+                join_remote_path(&cur_dir, path)
             };
             self.explorer_error.remove(&pid);
             self.spawn_remote_list(pid, next);
@@ -2626,15 +2624,12 @@ impl AppController {
             .get(&pid)
             .cloned()
             .unwrap_or_else(|| resolve_default_local_dir(&self.settings.default_local_dir));
-        let next = if trimmed.is_empty() {
+        let next = if path.is_empty() {
             cur_dir
-        } else if trimmed == ".." {
-            cur_dir
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or(cur_dir)
+        } else if path == ".." {
+            cur_dir.parent().map(Path::to_path_buf).unwrap_or(cur_dir)
         } else {
-            let expanded = expand_local_tilde(trimmed);
+            let expanded = expand_local_tilde(path);
             if expanded.is_absolute() {
                 normalize_local_path(&expanded)
             } else {
@@ -2700,7 +2695,6 @@ impl AppController {
     }
 
     pub fn explorer_open_file(&mut self, path: &str) {
-        let path = path.trim();
         if path.is_empty() {
             return;
         }
@@ -2745,7 +2739,6 @@ impl AppController {
     }
 
     pub fn explorer_go_to_dir(&mut self, entry_path: &str, is_dir: bool) {
-        let entry_path = entry_path.trim();
         if entry_path.is_empty() {
             return;
         }
@@ -2793,7 +2786,6 @@ impl AppController {
     }
 
     pub fn explorer_download_file(&mut self, remote_path: &str) {
-        let remote_path = remote_path.trim();
         if remote_path.is_empty() {
             return;
         }
@@ -2810,8 +2802,7 @@ impl AppController {
             .trim_end_matches('/')
             .rsplit('/')
             .next()
-            .unwrap_or("")
-            .trim();
+            .unwrap_or("");
         if filename.is_empty() {
             self.explorer_error
                 .insert(pid, "Invalid remote file path".to_string());
@@ -2873,14 +2864,12 @@ impl AppController {
     }
 
     pub fn explorer_copy_path(&self, path: &str) {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() {
-            let _ = copy_to_clipboard(trimmed);
+        if !path.is_empty() {
+            let _ = copy_to_clipboard(path);
         }
     }
 
     pub fn explorer_duplicate_entry(&mut self, path: &str, is_dir: bool) {
-        let path = path.trim();
         if path.is_empty() {
             return;
         }
@@ -2926,16 +2915,17 @@ impl AppController {
     }
 
     pub fn explorer_create_dir(&mut self, name: &str) {
-        let clean = name.trim();
-        if clean.is_empty() {
+        if name.is_empty() {
             return;
         }
         let Some((pid, is_remote)) = self.active_explorer_pane() else {
             return;
         };
-        if clean.contains('/') || clean.contains('\\') {
-            self.explorer_error
-                .insert(pid, "Folder name cannot contain path separators".to_string());
+        if name.contains('/') || name.contains('\\') {
+            self.explorer_error.insert(
+                pid,
+                "Folder name cannot contain path separators".to_string(),
+            );
             self.ui_dirty = true;
             return;
         }
@@ -2945,7 +2935,7 @@ impl AppController {
                 .get(&pid)
                 .cloned()
                 .unwrap_or_else(|| resolve_default_local_dir(&self.settings.default_local_dir));
-            match local_mkdir(&dir.join(clean)) {
+            match local_mkdir(&dir.join(name)) {
                 Ok(()) => {
                     self.explorer_error.remove(&pid);
                     self.explorer_refresh();
@@ -2968,7 +2958,7 @@ impl AppController {
             .cloned()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| client.last_remote_dir());
-        let dest = join_remote_path(&remote_dir, clean);
+        let dest = join_remote_path(&remote_dir, name);
         let msg_tx = self.msg_tx.clone();
         let (wake_cb, wake_pending) = self.wake_handle();
         self.runtime.spawn(async move {
@@ -2987,8 +2977,6 @@ impl AppController {
     }
 
     pub fn explorer_rename_entry(&mut self, old_path: &str, new_name: &str) {
-        let old_path = old_path.trim();
-        let new_name = new_name.trim();
         if old_path.is_empty() || new_name.is_empty() {
             return;
         }
@@ -3048,7 +3036,6 @@ impl AppController {
     }
 
     pub fn explorer_delete_entry(&mut self, path: &str, is_dir: bool) {
-        let path = path.trim();
         if path.is_empty() {
             return;
         }
@@ -3741,9 +3728,6 @@ impl AppController {
     }
 
     pub fn persist_host(&mut self, host: Host) {
-        if let Some(tombstones) = self.deleted_host_ids.get_mut(&host.workspace_id) {
-            tombstones.remove(&host.id);
-        }
         if let Ok(store) = self.store.lock() {
             let _ = store.upsert_host(&host);
         }
@@ -3794,33 +3778,11 @@ impl AppController {
     }
 
     pub fn delete_host(&mut self, host_id: &str) {
-        let (ws_id, existing_updated) = self
-            .hosts
-            .iter()
-            .find(|h| h.id == host_id)
-            .map(|h| (h.workspace_id.clone(), h.updated_at))
-            .unwrap_or_else(|| (self.settings.active_workspace_id.clone(), 0));
-        let del_ts = chrono::Utc::now().timestamp().max(existing_updated);
-        self.deleted_host_ids
-            .entry(ws_id.clone())
-            .or_default()
-            .insert(host_id.to_string(), del_ts);
-        let cascade_tunnels: Vec<String> = self
-            .tunnels
-            .iter()
-            .filter(|t| t.host_id == host_id)
-            .map(|t| t.id.clone())
-            .collect();
-        if !cascade_tunnels.is_empty() {
-            let t_entry = self.deleted_tunnel_ids.entry(ws_id).or_default();
-            for tid in cascade_tunnels {
-                t_entry.insert(tid, del_ts);
-            }
+        if let Err(err) = self.store.lock().expect("store lock").delete_host(host_id) {
+            tracing::error!(%err, "Failed to delete host");
+            return;
         }
         self.spawn_stop_host_tunnels(host_id.to_string());
-        if let Ok(store) = self.store.lock() {
-            let _ = store.delete_host(host_id);
-        }
         self.hosts.retain(|h| h.id != host_id);
         self.tunnels.retain(|t| t.host_id != host_id);
         self.tunnel_errors
@@ -4444,15 +4406,14 @@ impl AppController {
         if !self.settings.explorer_follow_cwd {
             return;
         }
-        let trimmed = raw_path.trim();
-        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        if raw_path.is_empty() || raw_path.chars().any(|c| c.is_control()) {
             return;
         }
         let Some(is_remote) = self.panes.get(&pane_id).map(|p| p.ssh_config.is_some()) else {
             return;
         };
         if is_remote {
-            let next = normalize_remote_path(trimmed);
+            let next = normalize_remote_path(raw_path);
             if self.explorer_remote_dirs.get(&pane_id).map(String::as_str) == Some(next.as_str()) {
                 return;
             }
@@ -4462,7 +4423,7 @@ impl AppController {
             return;
         }
 
-        let expanded = expand_local_tilde(trimmed);
+        let expanded = expand_local_tilde(raw_path);
         let candidate = if expanded.is_absolute() {
             normalize_local_path(&expanded)
         } else {
@@ -4558,16 +4519,15 @@ impl AppController {
     }
 
     pub fn ft_navigate_local(&mut self, target: &str) {
-        let trimmed = target.trim();
-        let next = if trimmed.is_empty() {
+        let next = if target.is_empty() {
             self.ft_local_dir.clone()
-        } else if trimmed == ".." {
+        } else if target == ".." {
             self.ft_local_dir
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| self.ft_local_dir.clone())
         } else {
-            let expanded = expand_local_tilde(trimmed);
+            let expanded = expand_local_tilde(target);
             if expanded.is_absolute() {
                 normalize_local_path(&expanded)
             } else {
@@ -4602,21 +4562,20 @@ impl AppController {
             self.ensure_sftp_for_pane(pid);
             return;
         }
-        let trimmed = target.trim();
-        let next = if trimmed.is_empty() {
+        let next = if target.is_empty() {
             if self.ft_remote_dir.is_empty() {
                 ".".to_string()
             } else {
                 self.ft_remote_dir.clone()
             }
-        } else if trimmed == ".." {
+        } else if target == ".." {
             parent_remote_path(&self.ft_remote_dir).unwrap_or_else(|| "/".to_string())
-        } else if trimmed == "~" {
+        } else if target == "~" {
             ".".to_string()
-        } else if trimmed.starts_with('/') {
-            normalize_remote_path(trimmed)
+        } else if target.starts_with('/') {
+            normalize_remote_path(target)
         } else {
-            join_remote_path(&self.ft_remote_dir, trimmed)
+            join_remote_path(&self.ft_remote_dir, target)
         };
         self.ft_error = None;
         self.spawn_remote_list(pid, next);
@@ -4642,7 +4601,6 @@ impl AppController {
     }
 
     pub fn ft_upload_file(&mut self, local_path_str: &str) {
-        let local_path_str = local_path_str.trim();
         if local_path_str.is_empty() {
             return;
         }
@@ -4679,7 +4637,6 @@ impl AppController {
     }
 
     pub fn ft_download_file(&mut self, remote_path_str: &str) {
-        let remote_path_str = remote_path_str.trim();
         if remote_path_str.is_empty() {
             return;
         }
@@ -4697,8 +4654,7 @@ impl AppController {
             .trim_end_matches('/')
             .rsplit('/')
             .next()
-            .unwrap_or("")
-            .trim();
+            .unwrap_or("");
         if filename.is_empty() {
             self.ft_error = Some("Invalid remote file path".to_string());
             self.ui_dirty = true;
@@ -4712,7 +4668,6 @@ impl AppController {
     }
 
     pub fn ft_edit_remote_file(&mut self, remote_path_str: &str) {
-        let remote_path_str = remote_path_str.trim();
         if remote_path_str.is_empty() {
             return;
         }
@@ -4748,12 +4703,11 @@ impl AppController {
     }
 
     pub fn ft_create_dir(&mut self, is_remote: bool, name: &str) {
-        let clean = name.trim();
-        if clean.is_empty() {
+        if name.is_empty() {
             return;
         }
         if !is_remote {
-            let target = self.ft_local_dir.join(clean);
+            let target = self.ft_local_dir.join(name);
             match local_mkdir(&target) {
                 Ok(()) => {
                     self.ft_error = None;
@@ -4778,7 +4732,7 @@ impl AppController {
         } else {
             self.ft_remote_dir.clone()
         };
-        let dest = join_remote_path(&remote_dir, clean);
+        let dest = join_remote_path(&remote_dir, name);
         let msg_tx = self.msg_tx.clone();
         let (wake_cb, wake_pending) = self.wake_handle();
         self.runtime.spawn(async move {
@@ -4797,8 +4751,6 @@ impl AppController {
     }
 
     pub fn ft_rename_entry(&mut self, is_remote: bool, old_path: &str, new_name: &str) {
-        let old_path = old_path.trim();
-        let new_name = new_name.trim();
         if old_path.is_empty() || new_name.is_empty() {
             return;
         }
@@ -4854,7 +4806,6 @@ impl AppController {
     }
 
     pub fn ft_delete_entry(&mut self, is_remote: bool, path: &str) {
-        let path = path.trim();
         if path.is_empty() {
             return;
         }
@@ -4940,12 +4891,14 @@ impl AppController {
             })
             .collect();
         ft.set_sessions(ModelRc::new(VecModel::from(sessions)));
-        ft.set_active_session_id(
-            self.ft_active_pane
-                .map(|p| p.to_string())
-                .unwrap_or_default()
-                .into(),
-        );
+        let session_id = self
+            .ft_active_pane
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        if ft.get_active_session_id().as_str() != session_id {
+            ft.set_selected_remote_path(String::new().into());
+            ft.set_active_session_id(session_id.into());
+        }
         ft.set_local_path(self.ft_local_dir.to_string_lossy().into_owned().into());
         ft.set_remote_path(self.ft_remote_dir.clone().into());
 
@@ -5279,6 +5232,7 @@ impl AppController {
         let enabled = existing.as_ref().map(|t| t.enabled).unwrap_or(false);
 
         let cfg = TunnelConfig {
+            updated_at_us: 0,
             id: id.clone(),
             host_id: host_id.clone(),
             kind,
@@ -5296,12 +5250,6 @@ impl AppController {
             return;
         }
 
-        if let Some(tombstones) = self
-            .deleted_tunnel_ids
-            .get_mut(&self.settings.active_workspace_id)
-        {
-            tombstones.remove(&id);
-        }
         if let Some(slot) = self.tunnels.iter_mut().find(|t| t.id == id) {
             *slot = cfg.clone();
         } else {
@@ -5324,21 +5272,16 @@ impl AppController {
     }
 
     pub fn delete_tunnel(&mut self, tunnel_id: &str) {
-        let ws_id = self
-            .tunnels
-            .iter()
-            .find(|t| t.id == tunnel_id)
-            .and_then(|t| self.hosts.iter().find(|h| h.id == t.host_id))
-            .map(|h| h.workspace_id.clone())
-            .unwrap_or_else(|| self.settings.active_workspace_id.clone());
-        self.deleted_tunnel_ids
-            .entry(ws_id)
-            .or_default()
-            .insert(tunnel_id.to_string(), chrono::Utc::now().timestamp());
-        self.spawn_stop_tunnel(tunnel_id.to_string());
-        if let Ok(store) = self.store.lock() {
-            let _ = store.delete_tunnel(tunnel_id);
+        if let Err(err) = self
+            .store
+            .lock()
+            .expect("store lock")
+            .delete_tunnel(tunnel_id)
+        {
+            tracing::error!(%err, "Failed to delete tunnel");
+            return;
         }
+        self.spawn_stop_tunnel(tunnel_id.to_string());
         self.tunnels.retain(|t| t.id != tunnel_id);
         self.tunnel_errors.remove(tunnel_id);
         self.ui_dirty = true;
@@ -5805,6 +5748,7 @@ impl AppController {
         };
         let shared = sg.get_form_shared();
         let snippet = Snippet {
+            updated_at_us: 0,
             id,
             workspace_id: if shared {
                 None
@@ -5815,12 +5759,6 @@ impl AppController {
             body,
         };
 
-        if let Some(tombstones) = self
-            .deleted_snippet_ids
-            .get_mut(&self.settings.active_workspace_id)
-        {
-            tombstones.remove(&snippet.id);
-        }
         if let Ok(store) = self.store.lock() {
             if let Err(e) = store.upsert_snippet(&snippet) {
                 sg.set_form_error(format!("Failed to save snippet: {e}").into());
@@ -5840,25 +5778,14 @@ impl AppController {
     }
 
     pub fn delete_snippet(&mut self, snippet_id: &str) {
-        let ws_id = self
-            .snippets
-            .iter()
-            .find(|s| s.id == snippet_id)
-            .and_then(|s| s.workspace_id.clone())
-            .unwrap_or_else(|| self.settings.active_workspace_id.clone());
-        let now = chrono::Utc::now().timestamp();
-        self.deleted_snippet_ids
-            .entry(ws_id)
-            .or_default()
-            .insert(snippet_id.to_string(), now);
-        if !self.settings.active_workspace_id.is_empty() {
-            self.deleted_snippet_ids
-                .entry(self.settings.active_workspace_id.clone())
-                .or_default()
-                .insert(snippet_id.to_string(), now);
-        }
-        if let Ok(store) = self.store.lock() {
-            let _ = store.delete_snippet(snippet_id);
+        if let Err(err) = self
+            .store
+            .lock()
+            .expect("store lock")
+            .delete_snippet(snippet_id)
+        {
+            tracing::error!(%err, "Failed to delete snippet");
+            return;
         }
         self.snippets.retain(|s| s.id != snippet_id);
         self.ui_dirty = true;
@@ -6376,161 +6303,70 @@ impl AppController {
         self.sync_state_to_ui(app);
     }
 
-    pub fn build_workspace_sync_bundle(&self, workspace_id: &str) -> SyncBundle {
-        let (hosts, tunnels, snippets) = self
-            .store
-            .lock()
-            .ok()
-            .map(|s| {
-                (
-                    s.list_hosts(workspace_id).unwrap_or_default(),
-                    s.list_tunnels_for_workspace(workspace_id)
-                        .unwrap_or_default(),
-                    s.list_snippets(workspace_id).unwrap_or_default(),
-                )
-            })
-            .unwrap_or_default();
-
-        SyncBundle {
+    pub fn build_workspace_sync_bundle(
+        &self,
+        workspace_id: &str,
+    ) -> termledge_core::store::Result<SyncBundle> {
+        let store = self.store.lock().expect("store lock");
+        let deleted = store.sync_deletions(workspace_id)?;
+        Ok(SyncBundle {
             version: SYNC_BUNDLE_VERSION,
             workspace_id: workspace_id.to_string(),
             updated_at: chrono::Utc::now().timestamp(),
-            hosts,
-            tunnels,
-            snippets,
-            deleted_host_ids: self
-                .deleted_host_ids
-                .get(workspace_id)
-                .cloned()
-                .unwrap_or_default(),
-            deleted_tunnel_ids: self
-                .deleted_tunnel_ids
-                .get(workspace_id)
-                .cloned()
-                .unwrap_or_default(),
-            deleted_snippet_ids: self
-                .deleted_snippet_ids
-                .get(workspace_id)
-                .cloned()
-                .unwrap_or_default(),
+            hosts: store.list_hosts(workspace_id)?,
+            tunnels: store.list_tunnels_for_workspace(workspace_id)?,
+            snippets: store.list_snippets(workspace_id)?,
+            deleted_host_ids: deleted.hosts,
+            deleted_tunnel_ids: deleted.tunnels,
+            deleted_snippet_ids: deleted.snippets,
+        })
+    }
+
+    fn persist_sync_outcome(
+        &mut self,
+        workspace_id: &str,
+        outcome: &SyncOutcome,
+    ) -> termledge_core::store::Result<()> {
+        // Reconcile local edits and deletions made while the network request was in flight.
+        let local = self.build_workspace_sync_bundle(workspace_id)?;
+        let merged = merge_bundles(&local, &outcome.merged);
+        let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == workspace_id) else {
+            return Ok(());
+        };
+        let mut updated = ws.clone();
+        updated.sync_target = outcome.updated_config.to_json_opt();
+        let deleted = SyncDeletions {
+            hosts: merged.deleted_host_ids,
+            tunnels: merged.deleted_tunnel_ids,
+            snippets: merged.deleted_snippet_ids,
+        };
+        let store = self.store.lock().expect("store lock");
+        store.apply_sync(
+            &updated,
+            &merged.hosts,
+            &merged.tunnels,
+            &merged.snippets,
+            &deleted,
+        )?;
+        *ws = updated;
+        if workspace_id == self.settings.active_workspace_id {
+            self.hosts = store.list_hosts(workspace_id)?;
+            self.tunnels = store.list_tunnels_for_workspace(workspace_id)?;
+            self.snippets = store.list_snippets(workspace_id)?;
         }
+        Ok(())
     }
 
     pub fn apply_sync_outcome(&mut self, workspace_id: &str, outcome: SyncOutcome) {
-        let merged_host_ids: HashSet<&str> =
-            outcome.merged.hosts.iter().map(|h| h.id.as_str()).collect();
-        let merged_tunnel_ids: HashSet<&str> = outcome
-            .merged
-            .tunnels
-            .iter()
-            .map(|t| t.id.as_str())
-            .collect();
-        let merged_snippet_ids: HashSet<&str> = outcome
-            .merged
-            .snippets
-            .iter()
-            .map(|s| s.id.as_str())
-            .collect();
-
-        if let Ok(store) = self.store.lock() {
-            for host in &outcome.merged.hosts {
-                let mut h = host.clone();
-                if h.workspace_id.is_empty() {
-                    h.workspace_id = workspace_id.to_string();
-                }
-                let _ = store.upsert_host(&h);
-            }
-            for hid in outcome.merged.deleted_host_ids.keys() {
-                if !merged_host_ids.contains(hid.as_str()) {
-                    let _ = store.delete_host(hid);
-                }
-            }
-            for tunnel in &outcome.merged.tunnels {
-                let _ = store.upsert_tunnel(tunnel);
-            }
-            for tid in outcome.merged.deleted_tunnel_ids.keys() {
-                if !merged_tunnel_ids.contains(tid.as_str()) {
-                    let _ = store.delete_tunnel(tid);
-                }
-            }
-            for snippet in &outcome.merged.snippets {
-                let _ = store.upsert_snippet(snippet);
-            }
-            for sid in outcome.merged.deleted_snippet_ids.keys() {
-                if !merged_snippet_ids.contains(sid.as_str()) {
-                    let _ = store.delete_snippet(sid);
-                }
-            }
+        if let Err(err) = self.persist_sync_outcome(workspace_id, &outcome) {
+            tracing::error!(%err, "Could not apply synced workspace");
+            self.sync_in_progress = false;
+            self.sync_error = Some("Could not save the synced workspace locally.".into());
+            self.sync_status_msg = None;
+            self.sync_ui_dirty = true;
+            self.ui_dirty = true;
+            return;
         }
-
-        // Preserve unioned tombstones for future sync cycles.
-        if !outcome.merged.deleted_host_ids.is_empty() {
-            let entry = self
-                .deleted_host_ids
-                .entry(workspace_id.to_string())
-                .or_default();
-            for (id, &ts) in &outcome.merged.deleted_host_ids {
-                entry
-                    .entry(id.clone())
-                    .and_modify(|e| {
-                        if ts > *e {
-                            *e = ts;
-                        }
-                    })
-                    .or_insert(ts);
-            }
-        }
-        if !outcome.merged.deleted_tunnel_ids.is_empty() {
-            let entry = self
-                .deleted_tunnel_ids
-                .entry(workspace_id.to_string())
-                .or_default();
-            for (id, &ts) in &outcome.merged.deleted_tunnel_ids {
-                entry
-                    .entry(id.clone())
-                    .and_modify(|e| {
-                        if ts > *e {
-                            *e = ts;
-                        }
-                    })
-                    .or_insert(ts);
-            }
-        }
-        if !outcome.merged.deleted_snippet_ids.is_empty() {
-            let entry = self
-                .deleted_snippet_ids
-                .entry(workspace_id.to_string())
-                .or_default();
-            for (id, &ts) in &outcome.merged.deleted_snippet_ids {
-                entry
-                    .entry(id.clone())
-                    .and_modify(|e| {
-                        if ts > *e {
-                            *e = ts;
-                        }
-                    })
-                    .or_insert(ts);
-            }
-        }
-
-        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == workspace_id) {
-            ws.sync_target = outcome.updated_config.to_json_opt();
-            let clone = ws.clone();
-            if let Ok(store) = self.store.lock() {
-                let _ = store.upsert_workspace(&clone);
-            }
-        }
-
-        if workspace_id == self.settings.active_workspace_id
-            && let Ok(store) = self.store.lock()
-        {
-            self.hosts = store.list_hosts(workspace_id).unwrap_or_default();
-            self.tunnels = store
-                .list_tunnels_for_workspace(workspace_id)
-                .unwrap_or_default();
-            self.snippets = store.list_snippets(workspace_id).unwrap_or_default();
-        }
-
         self.sync_last_synced
             .insert(workspace_id.to_string(), outcome.synced_at);
         self.sync_in_progress = false;
@@ -6579,7 +6415,16 @@ impl AppController {
         };
 
         let workspace_id = self.settings.active_workspace_id.clone();
-        let bundle = self.build_workspace_sync_bundle(&workspace_id);
+        let bundle = match self.build_workspace_sync_bundle(&workspace_id) {
+            Ok(bundle) => bundle,
+            Err(err) => {
+                tracing::error!(%err, "Could not load workspace for sync");
+                self.sync_error = Some("Could not read the local workspace.".into());
+                self.sync_status_msg = None;
+                self.sync_state_to_ui(app);
+                return;
+            }
+        };
 
         self.sync_in_progress = true;
         self.sync_error = None;
@@ -6746,18 +6591,17 @@ pub fn normalize_identity_path(raw: &str) -> String {
 }
 
 fn expand_local_tilde(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    if trimmed == "~"
+    if raw == "~"
         && let Some(home) = dirs::home_dir()
     {
         return home;
     }
-    if let Some(rest) = trimmed.strip_prefix("~/")
+    if let Some(rest) = raw.strip_prefix("~/")
         && let Some(home) = dirs::home_dir()
     {
         return home.join(rest);
     }
-    PathBuf::from(trimmed)
+    PathBuf::from(raw)
 }
 
 fn resolve_default_local_dir(configured: &str) -> PathBuf {

@@ -74,6 +74,34 @@ fn build_provider(
     }
 }
 
+// 0.1.0 did not record individual edit times. A later sync alone cannot resolve two
+// different copies of the same legacy item. Leave both copies intact until one is saved.
+fn check_legacy_conflicts(local: &SyncBundle, merged: &SyncBundle) -> Result<(), SyncError> {
+    for item in local.snippets.iter().filter(|s| s.updated_at_us == 0) {
+        if let Ok(index) = merged.snippets.binary_search_by(|s| s.id.cmp(&item.id))
+            && merged.snippets[index].updated_at_us == 0
+            && merged.snippets[index] != *item
+        {
+            return Err(SyncError::Conflict(format!(
+                "Two older copies of snippet ‘{}’ differ. Save the preferred copy and sync again.",
+                item.name
+            )));
+        }
+    }
+    for item in local.tunnels.iter().filter(|t| t.updated_at_us == 0) {
+        if let Ok(index) = merged.tunnels.binary_search_by(|t| t.id.cmp(&item.id))
+            && merged.tunnels[index].updated_at_us == 0
+            && merged.tunnels[index] != *item
+        {
+            return Err(SyncError::Conflict(format!(
+                "Two older copies of the tunnel on port {} differ. Save the preferred copy and sync again.",
+                item.bind_port
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Executes a full client-side end-to-end encrypted sync cycle for a workspace:
 ///
 /// 1. Pulls the remote [`crate::EncryptedEnvelope`] (if any exists).
@@ -94,6 +122,7 @@ pub async fn sync_workspace(
         Some(env) => {
             let remote_bundle = decrypt_bundle(&env, key)?;
             let merged = merge_bundles(local, &remote_bundle);
+            check_legacy_conflicts(local, &merged)?;
             (merged, true)
         }
         None => (local.clone(), false),

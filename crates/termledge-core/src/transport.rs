@@ -240,6 +240,7 @@ impl SessionTransport for LocalPtySession {
 }
 
 pub struct SerialSession {
+    closed: Arc<AtomicBool>,
     writer: Mutex<Option<Box<dyn serialport::SerialPort>>>,
 }
 
@@ -277,34 +278,51 @@ impl SerialSession {
             .timeout(Duration::from_millis(100))
             .open()?;
 
-        let mut reader = port.try_clone()?;
+        let reader = port.try_clone()?;
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = closed.clone();
         let _ = tx.send(SessionEvent::Connected);
-
         std::thread::Builder::new()
             .name("termledge-serial-read".to_string())
-            .spawn(move || {
-                let mut buf = [0u8; 4096];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) => {}
-                        Ok(n) => {
-                            if tx.send(SessionEvent::Output(buf[..n].to_vec())).is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
-                        Err(e) => {
-                            let _ = tx.send(SessionEvent::Disconnected(Some(e.to_string())));
-                            return;
-                        }
-                    }
-                }
-            })
-            .map_err(TransportError::Io)?;
+            .spawn(move || read_serial(reader, tx, &stop))?;
 
         Ok(Self {
+            closed,
             writer: Mutex::new(Some(port)),
         })
+    }
+}
+
+fn read_serial(
+    mut reader: impl Read,
+    tx: mpsc::UnboundedSender<SessionEvent>,
+    closed: &AtomicBool,
+) {
+    let mut buf = [0u8; 4096];
+    while !closed.load(Ordering::Acquire) && !tx.is_closed() {
+        let result = reader.read(&mut buf);
+        if closed.load(Ordering::Acquire) {
+            break;
+        }
+        match result {
+            Ok(0) => continue,
+            Ok(n) => {
+                if tx.send(SessionEvent::Output(buf[..n].to_vec())).is_err() {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+            Err(e) => {
+                let _ = tx.send(SessionEvent::Disconnected(Some(e.to_string())));
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for SerialSession {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -326,6 +344,7 @@ impl SessionTransport for SerialSession {
     }
 
     fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         if let Ok(mut guard) = self.writer.lock() {
             guard.take();
         }
@@ -371,6 +390,27 @@ fn find_in_path(exe: &str) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_serial_stops_a_read_in_progress_without_forwarding_late_data() {
+        struct ClosingReader(SerialSession);
+        impl Read for ClosingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.close();
+                buf[0] = 1;
+                Ok(1)
+            }
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let session = SerialSession {
+            closed: closed.clone(),
+            writer: Mutex::new(None),
+        };
+        read_serial(ClosingReader(session), tx, &closed);
+        assert!(rx.blocking_recv().is_none());
+    }
 
     #[test]
     fn local_pty_emits_clean_disconnect_on_shell_exit_while_handle_alive() {

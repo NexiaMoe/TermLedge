@@ -4,6 +4,7 @@ use crate::model::{
 };
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
 use std::path::Path;
 use thiserror::Error;
 
@@ -16,6 +17,13 @@ pub enum StoreError {
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+#[derive(Default)]
+pub struct SyncDeletions {
+    pub hosts: HashMap<String, i64>,
+    pub tunnels: HashMap<String, i64>,
+    pub snippets: HashMap<String, i64>,
+}
 
 pub struct Store {
     conn: Connection,
@@ -106,6 +114,14 @@ impl Store {
                  body TEXT NOT NULL
              );
 
+             CREATE TABLE IF NOT EXISTS sync_deletions (
+                 workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                 kind TEXT NOT NULL,
+                 item_id TEXT NOT NULL,
+                 deleted_at INTEGER NOT NULL,
+                 PRIMARY KEY (workspace_id, kind, item_id)
+             );
+
              CREATE TABLE IF NOT EXISTS known_hosts (
                  host_port TEXT PRIMARY KEY,
                  key_type TEXT NOT NULL,
@@ -120,6 +136,21 @@ impl Store {
         )?;
 
         self.ensure_hosts_password_column()?;
+        for table in ["tunnels", "snippets"] {
+            let migrated: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = 'updated_at_us')",
+                [table],
+                |row| row.get(0),
+            )?;
+            if !migrated {
+                self.conn.execute(
+                    &format!(
+                        "ALTER TABLE {table} ADD COLUMN updated_at_us INTEGER NOT NULL DEFAULT 0"
+                    ),
+                    [],
+                )?;
+            }
+        }
         self.seed_defaults_if_empty()?;
         Ok(())
     }
@@ -404,14 +435,27 @@ impl Store {
     }
 
     pub fn delete_host(&self, host_id: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM hosts WHERE id = ?1", params![host_id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO sync_deletions
+             SELECT workspace_id, 'host', id, MAX(updated_at, ?2) FROM hosts WHERE id = ?1",
+            params![host_id, Utc::now().timestamp()],
+        )?;
+        // Capture tunnels before SQLite cascades the host deletion.
+        tx.execute(
+            "INSERT OR REPLACE INTO sync_deletions
+             SELECT h.workspace_id, 'tunnel', t.id, MAX(t.updated_at_us, ?2)
+             FROM tunnels t JOIN hosts h ON h.id = t.host_id WHERE h.id = ?1",
+            params![host_id, Utc::now().timestamp_micros()],
+        )?;
+        tx.execute("DELETE FROM hosts WHERE id = ?1", [host_id])?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn list_tunnels_for_workspace(&self, workspace_id: &str) -> Result<Vec<TunnelConfig>> {
         let mut stmt = self.conn.prepare(
-            "SELECT t.id, t.host_id, t.kind, t.bind_addr, t.bind_port, t.target_host, t.target_port, t.enabled
+            "SELECT t.id, t.host_id, t.kind, t.bind_addr, t.bind_port, t.target_host, t.target_port, t.enabled, t.updated_at_us
              FROM tunnels t
              JOIN hosts h ON h.id = t.host_id
              WHERE h.workspace_id = ?1
@@ -429,6 +473,7 @@ impl Store {
                 r.get::<_, String>(5)?,
                 r.get::<_, u16>(6)?,
                 enabled != 0,
+                r.get::<_, i64>(8)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -444,17 +489,22 @@ impl Store {
                 target_host: t.5,
                 target_port: t.6,
                 enabled: t.7,
+                updated_at_us: t.8,
             });
         }
         Ok(out)
     }
 
     pub fn upsert_tunnel(&self, tunnel: &TunnelConfig) -> Result<()> {
+        self.put_tunnel(tunnel, Utc::now().timestamp_micros())
+    }
+
+    fn put_tunnel(&self, tunnel: &TunnelConfig, updated_at_us: i64) -> Result<()> {
         let kind = serde_json::to_string(&tunnel.kind)?;
         let kind = kind.trim_matches('"');
         self.conn.execute(
-            "INSERT INTO tunnels (id, host_id, kind, bind_addr, bind_port, target_host, target_port, enabled)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO tunnels (id, host_id, kind, bind_addr, bind_port, target_host, target_port, enabled, updated_at_us)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
                  host_id = excluded.host_id,
                  kind = excluded.kind,
@@ -462,7 +512,8 @@ impl Store {
                  bind_port = excluded.bind_port,
                  target_host = excluded.target_host,
                  target_port = excluded.target_port,
-                 enabled = excluded.enabled",
+                 enabled = excluded.enabled,
+                 updated_at_us = excluded.updated_at_us",
             params![
                 tunnel.id,
                 tunnel.host_id,
@@ -472,14 +523,22 @@ impl Store {
                 tunnel.target_host,
                 tunnel.target_port,
                 i64::from(tunnel.enabled),
+                updated_at_us,
             ],
         )?;
         Ok(())
     }
 
     pub fn delete_tunnel(&self, tunnel_id: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM tunnels WHERE id = ?1", params![tunnel_id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO sync_deletions
+             SELECT h.workspace_id, 'tunnel', t.id, MAX(t.updated_at_us, ?2)
+             FROM tunnels t JOIN hosts h ON h.id = t.host_id WHERE t.id = ?1",
+            params![tunnel_id, Utc::now().timestamp_micros()],
+        )?;
+        tx.execute("DELETE FROM tunnels WHERE id = ?1", [tunnel_id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -501,7 +560,7 @@ impl Store {
 
     pub fn list_snippets(&self, workspace_id: &str) -> Result<Vec<Snippet>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, workspace_id, name, body
+            "SELECT id, workspace_id, name, body, updated_at_us
              FROM snippets
              WHERE workspace_id IS NULL OR workspace_id = ?1
              ORDER BY name ASC",
@@ -512,6 +571,7 @@ impl Store {
                 workspace_id: r.get(1)?,
                 name: r.get(2)?,
                 body: r.get(3)?,
+                updated_at_us: r.get(4)?,
             })
         })?;
         let mut out = Vec::new();
@@ -522,21 +582,113 @@ impl Store {
     }
 
     pub fn upsert_snippet(&self, snippet: &Snippet) -> Result<()> {
+        self.put_snippet(snippet, Utc::now().timestamp_micros())
+    }
+
+    fn put_snippet(&self, snippet: &Snippet, updated_at_us: i64) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO snippets (id, workspace_id, name, body)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO snippets (id, workspace_id, name, body, updated_at_us)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(id) DO UPDATE SET
                  workspace_id = excluded.workspace_id,
                  name = excluded.name,
-                 body = excluded.body",
-            params![snippet.id, snippet.workspace_id, snippet.name, snippet.body],
+                 body = excluded.body,
+                 updated_at_us = excluded.updated_at_us",
+            params![
+                snippet.id,
+                snippet.workspace_id,
+                snippet.name,
+                snippet.body,
+                updated_at_us
+            ],
         )?;
         Ok(())
     }
 
     pub fn delete_snippet(&self, snippet_id: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM snippets WHERE id = ?1", params![snippet_id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO sync_deletions
+             SELECT w.id, 'snippet', s.id, MAX(s.updated_at_us, ?2)
+             FROM snippets s JOIN workspaces w ON s.workspace_id IS NULL OR s.workspace_id = w.id
+             WHERE s.id = ?1",
+            params![snippet_id, Utc::now().timestamp_micros()],
+        )?;
+        tx.execute("DELETE FROM snippets WHERE id = ?1", [snippet_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn sync_deletions(&self, workspace_id: &str) -> Result<SyncDeletions> {
+        let mut deleted = SyncDeletions::default();
+        let mut query = self.conn.prepare(
+            "SELECT kind, item_id, deleted_at FROM sync_deletions WHERE workspace_id = ?1",
+        )?;
+        let mut rows = query.query([workspace_id])?;
+        while let Some(row) = rows.next()? {
+            let map = match row.get::<_, String>(0)?.as_str() {
+                "host" => &mut deleted.hosts,
+                "tunnel" => &mut deleted.tunnels,
+                "snippet" => &mut deleted.snippets,
+                _ => continue,
+            };
+            map.insert(row.get(1)?, row.get(2)?);
+        }
+        Ok(deleted)
+    }
+
+    /// Import the merged snapshot without assigning new edit times to unchanged records.
+    pub fn apply_sync(
+        &self,
+        workspace: &WorkspaceProfile,
+        hosts: &[Host],
+        tunnels: &[TunnelConfig],
+        snippets: &[Snippet],
+        deleted: &SyncDeletions,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.upsert_workspace(workspace)?;
+        for (kind, records) in [
+            ("host", &deleted.hosts),
+            ("tunnel", &deleted.tunnels),
+            ("snippet", &deleted.snippets),
+        ] {
+            for (id, ts) in records {
+                tx.execute(
+                    "INSERT OR REPLACE INTO sync_deletions VALUES (?1, ?2, ?3, ?4)",
+                    params![workspace.id, kind, id, ts],
+                )?;
+            }
+        }
+        // Delete only rows covered by the tombstone. Recreated records may share the old ID.
+        tx.execute(
+            "DELETE FROM tunnels WHERE host_id IN (SELECT id FROM hosts WHERE workspace_id = ?1)
+             AND EXISTS (SELECT 1 FROM sync_deletions WHERE workspace_id = ?1 AND kind = 'tunnel'
+                         AND item_id = tunnels.id AND deleted_at >= tunnels.updated_at_us)",
+            [&workspace.id],
+        )?;
+        tx.execute(
+            "DELETE FROM hosts WHERE workspace_id = ?1 AND EXISTS (
+                SELECT 1 FROM sync_deletions WHERE workspace_id = ?1 AND kind = 'host'
+                AND item_id = hosts.id AND deleted_at >= hosts.updated_at)",
+            [&workspace.id],
+        )?;
+        tx.execute(
+            "DELETE FROM snippets WHERE (workspace_id IS NULL OR workspace_id = ?1) AND EXISTS (
+                SELECT 1 FROM sync_deletions WHERE workspace_id = ?1 AND kind = 'snippet'
+                AND item_id = snippets.id AND deleted_at >= snippets.updated_at_us)",
+            [&workspace.id],
+        )?;
+        for host in hosts {
+            self.upsert_host(host)?;
+        }
+        for tunnel in tunnels {
+            self.put_tunnel(tunnel, tunnel.updated_at_us)?;
+        }
+        for snippet in snippets {
+            self.put_snippet(snippet, snippet.updated_at_us)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -671,6 +823,34 @@ mod tests {
         settings.font_size = 15;
         store.save_settings(&settings).unwrap();
         assert_eq!(store.load_settings().unwrap().font_size, 15);
+    }
+
+    #[test]
+    fn migrates_existing_snippets_and_tunnels_without_marking_them_edited() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE snippets (id TEXT PRIMARY KEY, workspace_id TEXT, name TEXT, body TEXT);
+             INSERT INTO snippets VALUES ('s', NULL, 'Test', 'date');
+             CREATE TABLE tunnels (id TEXT PRIMARY KEY, host_id TEXT, kind TEXT, bind_addr TEXT,
+                 bind_port INTEGER, target_host TEXT, target_port INTEGER, enabled INTEGER);
+             INSERT INTO tunnels VALUES ('t', 'h', 'local', 'localhost', 80, 'localhost', 80, 0);",
+        )
+        .unwrap();
+        let store = Store { conn };
+        store.init().unwrap();
+        store.init().unwrap();
+        let snippets = store.list_snippets("ws-personal").unwrap();
+        assert_eq!(snippets[0].body, "date");
+        assert_eq!(snippets[0].updated_at_us, 0);
+        let time: i64 = store
+            .conn
+            .query_row(
+                "SELECT updated_at_us FROM tunnels WHERE id = 't'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(time, 0);
     }
 
     #[test]
