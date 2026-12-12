@@ -1,3 +1,15 @@
+# TermLedge 0.1.2
+
+## Interface and file transfers
+
+- The title bar, active tab and pane edges stay clearer over bright backgrounds in translucent Islands windows.
+- Hover over a theme in Appearance or Workspace settings to preview the window colors. Click to apply it.
+- Find hosts by environment, select with the arrow keys and press Enter to connect. Import OpenSSH hosts directly from an empty workspace.
+- Use **All tabs** when the tab strip fills up. **Tools** groups file transfers, tunnels and snippets, plus split and broadcast controls in narrow windows.
+- Terminal copy and paste shortcuts now follow keyboard focus. Host save and delete failures keep the form open.
+- File transfer asks before replacing an existing destination. Keep both files, replace the destination or cancel.
+- Tab icons distinguish prompts from command errors. Select **Still** under **Alert motion** to disable pulsing.
+
 # TermLedge 0.1.1
 
 ## Upgrading from 0.1.0

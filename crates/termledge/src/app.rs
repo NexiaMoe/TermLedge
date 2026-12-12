@@ -29,10 +29,10 @@ use termledge_core::transport::{
 };
 use termledge_core::workspace::{DividerId, DividerRect, PaneId, SplitTree};
 use termledge_sftp::{
-    FileEntryInfo, RemoteEditEvent, RemoteEditManager, SftpClient, TransferDirection,
-    TransferQueue, TransferStatus, clean_local_path, format_size, format_speed, format_timestamp,
-    join_remote_path, list_local_dir, local_delete, local_duplicate, local_mkdir, local_rename,
-    normalize_local_path, normalize_remote_path, parent_remote_path, shell_quote_single,
+    Destination, FileEntryInfo, RemoteEditEvent, RemoteEditManager, SftpClient, TransferDirection,
+    TransferQueue, TransferRequest, TransferStatus, clean_local_path, format_size, format_speed,
+    format_timestamp, join_remote_path, list_local_dir, local_delete, local_duplicate, local_mkdir,
+    local_rename, normalize_local_path, normalize_remote_path, parent_remote_path, shell_quote_single,
 };
 use termledge_ssh::client::{SshConnectConfig, SshSession, open_sftp_stream};
 use termledge_ssh::known_hosts::{HostKeyVerificationRequest, PendingHostKeyPrompt};
@@ -97,6 +97,11 @@ pub enum RuntimeMessage {
     TunnelStateChanged {
         tunnel_id: Option<String>,
         error: Option<String>,
+    },
+    FtDestinationChecked {
+        id: uuid::Uuid,
+        request: TransferRequest,
+        result: Result<Destination, String>,
     },
     TransferQueueUpdated,
     SyncCompleted {
@@ -189,6 +194,11 @@ pub struct TabState {
     pub broadcast_enabled: bool,
 }
 
+enum FtPending {
+    Checking(uuid::Uuid),
+    Conflict(TransferRequest, Destination),
+}
+
 pub struct AppController {
     pub store: Arc<Mutex<Store>>,
     pub vault: Vault,
@@ -222,6 +232,7 @@ pub struct AppController {
     pub ft_remote_entries: Vec<FileEntryInfo>,
     pub ft_connecting: bool,
     pub ft_error: Option<String>,
+    ft_pending: Option<FtPending>,
     pub tabs: Vec<TabState>,
     pub active_tab_by_ws: HashMap<String, TabId>,
     pub panes: HashMap<PaneId, PaneState>,
@@ -369,6 +380,7 @@ impl AppController {
             ft_remote_entries: Vec::new(),
             ft_connecting: false,
             ft_error: None,
+            ft_pending: None,
             tabs: Vec::new(),
             active_tab_by_ws: HashMap::new(),
             panes: HashMap::new(),
@@ -442,8 +454,14 @@ impl AppController {
     }
 
     pub fn sync_theme_to_ui(&self, app: &AppWindow) {
-        let theme = self.active_terminal_theme();
         let t = app.global::<Theme>();
+        // Background session updates also sync the palette during a hover.
+        let preview = t.get_preview_id();
+        let theme = if preview.is_empty() {
+            self.active_terminal_theme()
+        } else {
+            theme_by_id(preview.as_str())
+        };
         t.set_dark(theme.is_dark);
         t.set_use_custom_palette(true);
         t.set_palette_chrome(rgb_to_color(theme.chrome));
@@ -897,6 +915,7 @@ impl AppController {
         }
         if self.ft_active_pane == Some(pane_id) {
             self.ft_active_pane = None;
+            self.ft_pending = None;
             self.ft_remote_dir.clear();
             self.ft_remote_entries.clear();
             self.ft_connecting = false;
@@ -1174,6 +1193,7 @@ impl AppController {
                                 self.sftp_opening.remove(&pane_id);
                                 if self.ft_active_pane == Some(pane_id) {
                                     self.ft_connecting = false;
+                                    self.ft_pending = None;
                                 }
                                 if let Some(hid) = disconnected_host
                                     && self.find_connected_ssh_for_host(&hid).is_none()
@@ -1283,6 +1303,9 @@ impl AppController {
                     if let Some(ref mgr) = self.remote_edit {
                         mgr.update_session_client(&pane_id.to_string(), client.clone());
                     }
+                    if self.ft_active_pane == Some(pane_id) {
+                        self.ft_pending = None;
+                    }
                     self.sftp_clients.insert(pane_id, client);
                     self.sftp_last_dirs.insert(pane_id, path.clone());
                     self.explorer_home_dirs
@@ -1308,6 +1331,9 @@ impl AppController {
                     path,
                     entries,
                 } => {
+                    if self.ft_active_pane == Some(pane_id) && self.ft_remote_dir != path {
+                        self.ft_pending = None;
+                    }
                     if let Some(prev) = self.explorer_remote_dirs.get(&pane_id)
                         && prev != &path
                     {
@@ -1412,6 +1438,20 @@ impl AppController {
                         } else {
                             self.tunnel_errors.remove(&tid);
                         }
+                    }
+                    self.ui_dirty = true;
+                }
+                RuntimeMessage::FtDestinationChecked { id, request, result } => {
+                    if !matches!(self.ft_pending, Some(FtPending::Checking(current)) if current == id) {
+                        continue;
+                    }
+                    self.ft_pending = None;
+                    match result {
+                        Ok(Destination::Vacant) => {
+                            self.transfer_queue.enqueue(request, false);
+                        }
+                        Ok(existing) => self.ft_pending = Some(FtPending::Conflict(request, existing)),
+                        Err(error) => self.ft_error = Some(error),
                     }
                     self.ui_dirty = true;
                 }
@@ -1903,11 +1943,17 @@ impl AppController {
 
         // 2. Tabs & Active Tab Panes/Dividers
         let now_ui = Instant::now();
+        let mut active_index = 0;
+        let mut tab_alerts = false;
         let tab_items: Vec<TabItem> = self
             .tabs
             .iter()
             .filter(|t| t.workspace_id == self.settings.active_workspace_id)
-            .map(|t| {
+            .enumerate()
+            .map(|(index, t)| {
+                if Some(t.id) == active_tab_id {
+                    active_index = index as i32;
+                }
                 let (title, icon, connecting, disconnected, attention, progress_state, progress_value) = match t.kind {
                     TabKind::Hosts => (
                         "New Tab".to_string(),
@@ -1972,6 +2018,7 @@ impl AppController {
                         (title, icon, connecting, disconnected, attention, ps, pv)
                     }
                 };
+                tab_alerts |= disconnected || attention || matches!(progress_state, 2 | 5 | 6);
                 TabItem {
                     id: t.id as i32,
                     title: title.into(),
@@ -2008,6 +2055,8 @@ impl AppController {
             }
         }
 
+        ws_g.set_active_tab_index(active_index);
+        ws_g.set_tab_alerts(tab_alerts);
         let active_tab_kind = active_tab_id
             .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
             .map(|t| t.kind);
@@ -2250,6 +2299,7 @@ impl AppController {
                 h.name.to_ascii_lowercase().contains(&filter)
                     || h.hostname.to_ascii_lowercase().contains(&filter)
                     || h.username.to_ascii_lowercase().contains(&filter)
+                    || h.env_tag.label().to_ascii_lowercase().contains(&filter)
                     || h.folder
                         .as_deref()
                         .unwrap_or("")
@@ -2277,6 +2327,7 @@ impl AppController {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
+        let selected_id = self.hosts_model.row_data(hh.get_selected() as usize).map(|item| item.id);
         let cards: Vec<HostCardItem> = matching
             .into_iter()
             .map(|h| {
@@ -2314,23 +2365,25 @@ impl AppController {
 
         // Build folder groups for Grid view (matching List view heading rules).
         let mut grouped: Vec<(String, Vec<HostCardItem>)> = Vec::new();
-        for card in &cards {
+        let mut selection = (0, 0, 0);
+        let mut group_start = 0;
+        for (index, card) in cards.iter().enumerate() {
             let folder = card.folder.as_str();
-            let heading = if !folder.is_empty() {
-                folder.to_string()
-            } else if grouped.is_empty() {
-                String::new()
-            } else {
-                "Ungrouped".to_string()
-            };
             if let Some((last_heading, last_hosts)) = grouped.last_mut()
-                && *last_heading == heading
+                && last_heading == folder
             {
                 last_hosts.push(card.clone());
             } else {
-                grouped.push((heading, vec![card.clone()]));
+                group_start = index;
+                grouped.push((folder.to_owned(), vec![card.clone()]));
+            }
+            if selected_id.as_ref() == Some(&card.id) {
+                selection = (index as i32, grouped.len() as i32 - 1, group_start as i32);
             }
         }
+        hh.set_selected(selection.0);
+        hh.set_group_index(selection.1);
+        hh.set_group_start(selection.2);
 
         // Diff-update the persistent `hosts_model` in-place.
         let old_len = self.hosts_model.row_count();
@@ -3120,11 +3173,11 @@ impl AppController {
         s.set_show_terminal_progress(self.settings.show_terminal_progress);
         s.set_terminal_alert_question(self.settings.terminal_alert_question);
         s.set_terminal_alert_error(self.settings.terminal_alert_error);
-        s.set_terminal_alert_speed(i32::from(self.settings.terminal_alert_speed.min(2)));
+        s.set_terminal_alert_speed(i32::from(self.settings.terminal_alert_speed.min(3)));
         s.set_terminal_alert_question_secs(i32::from(self.settings.terminal_alert_question_secs));
         s.set_terminal_alert_error_secs(i32::from(self.settings.terminal_alert_error_secs));
         app.global::<Shell>()
-            .set_alert_speed(i32::from(self.settings.terminal_alert_speed.min(2)));
+            .set_alert_speed(i32::from(self.settings.terminal_alert_speed.min(3)));
         s.set_keepalive_seconds(i32::from(self.settings.default_keepalive_secs));
         s.set_auto_reconnect(self.settings.auto_reconnect);
         s.set_default_local_dir(self.settings.default_local_dir.clone().into());
@@ -3171,21 +3224,23 @@ impl AppController {
             }
         }
 
+        let mac = cfg!(target_os = "macos");
         let actions = [
-            ("act:new-local", "New local terminal", "Open local shell tab", "Action", "⌘T", icons.get_local_terminal()),
+            ("act:new-tab", "New tab", "Browse saved hosts", "Action", if mac { "⌘T" } else { "Ctrl+Shift+T" }, icons.get_plus()),
+            ("act:new-local", "New local terminal", "Open local shell tab", "Action", "", icons.get_local_terminal()),
             ("act:quick-connect", "New connection", "Connect via SSH, Serial, or Local", "Action", "", icons.get_plus()),
             ("act:file-transfer", "Open File Transfer", "Dual-panel SFTP browser and queue", "Tool", "", icons.get_file_transfer()),
             ("act:tunnels", "Open Tunnels", "Manage -L / -R / -D port forwarding", "Tool", "", icons.get_tunnel()),
             ("act:snippets", "Open Snippets", "Run or edit saved command snippets", "Tool", "", icons.get_snippet()),
             ("act:vault", "Open Vault", "Manage encrypted credentials and SSH keys", "Tool", "", icons.get_vault_locked()),
-            ("act:broadcast", "Toggle broadcast input", "Send keystrokes to all panes in the active tab", "Action", "⇧⌘I", icons.get_broadcast()),
+            ("act:broadcast", "Toggle broadcast input", "Send keystrokes to all panes in the active tab", "Action", if mac { "⇧⌘I" } else { "Ctrl+Shift+I" }, icons.get_broadcast()),
             ("act:toggle-log", "Toggle session logging", "Start or stop logging active pane output to a file", "Action", "", icons.get_file()),
-            ("act:split-right", "Split right", "Split active pane vertically", "Action", "⌘D", icons.get_split_right()),
-            ("act:split-down", "Split down", "Split active pane horizontally", "Action", "⇧⌘D", icons.get_split_down()),
+            ("act:split-right", "Split right", "Open a local shell on the right", "Action", if mac { "⌘D" } else { "Ctrl+Shift+D" }, icons.get_split_right()),
+            ("act:split-down", "Split down", "Open a local shell below", "Action", if mac { "⇧⌘D" } else { "Ctrl+Shift+E" }, icons.get_split_down()),
             ("act:toggle-layout", "Toggle Flush / Islands layout", "Switch workspace layout style", "Action", "", icons.get_layout_mode()),
             ("act:export-ssh", "Export hosts to OpenSSH config", "Save active workspace SSH hosts", "Action", "", icons.get_external_link()),
             ("act:sync", "Sync Settings", "Configure per-workspace E2EE sync", "Settings", "", icons.get_sync()),
-            ("act:settings", "Open Settings", "Appearance, Terminal, Hosts", "Settings", "⌘,", icons.get_settings()),
+            ("act:settings", "Open Settings", "Appearance, Terminal, Hosts", "Settings", if mac { "⌘," } else { "Ctrl+Shift+," }, icons.get_settings()),
         ];
 
         for (id, title, detail, kind, shortcut, icon) in actions {
@@ -3236,6 +3291,19 @@ impl AppController {
         let Some(src_pane) = self.panes.get(&pane_id) else {
             return false;
         };
+        // A terminal can remain the active pane while a file or search field owns the keyboard.
+        // Only the terminal focus scope sends these events.
+        let clipboard_modifiers = ctrl && !alt && !meta && shift == cfg!(not(target_os = "macos"));
+        if clipboard_modifiers {
+            if text.eq_ignore_ascii_case("c") {
+                self.copy_selection(pane_id);
+                return true;
+            }
+            if text.eq_ignore_ascii_case("v") {
+                self.paste_to_pane(pane_id);
+                return true;
+            }
+        }
         // Safety rule: drop keystrokes while offline/reconnecting or awaiting host-key approval.
         if src_pane.conn_state != PaneConnState::Connected || src_pane.pending_host_key.is_some() {
             return true;
@@ -3392,27 +3460,44 @@ impl AppController {
         let path = home.join(".ssh").join("config");
         let content = match std::fs::read_to_string(&path) {
             Ok(c) => c,
-            Err(e) => {
-                app.global::<Settings>()
-                    .set_import_status(format!("Read error: {e}").into());
+            Err(err) => {
+                let status = if err.kind() == std::io::ErrorKind::NotFound {
+                    "No SSH config found at ~/.ssh/config."
+                } else {
+                    "Could not read ~/.ssh/config. Check its permissions and format."
+                };
+                app.global::<Settings>().set_import_status(status.into());
                 return;
             }
         };
         let imported = import_ssh_config(&content, &self.settings.active_workspace_id);
         let mut added = 0usize;
-        if let Ok(store) = self.store.lock() {
-            for host in imported {
-                if !self.hosts.iter().any(|h| h.name == host.name)
-                    && store.upsert_host(&host).is_ok()
-                {
-                    self.hosts.push(host);
-                    added += 1;
-                }
+        let settings = app.global::<Settings>();
+        let Ok(store) = self.store.lock() else {
+            settings.set_import_status("Cannot access saved hosts. Restart and retry.".into());
+            return;
+        };
+        for host in imported {
+            if self.hosts.iter().any(|h| h.name == host.name) {
+                continue;
             }
+            if let Err(err) = store.upsert_host(&host) {
+                tracing::error!(%err, "SSH config import stopped");
+                settings.set_import_status(
+                    format!("Imported {added}. Could not save the next host. Check disk space and retry.").into(),
+                );
+                return;
+            }
+            self.hosts.push(host);
+            added += 1;
+            self.ui_dirty = true;
         }
-        app.global::<Settings>()
-            .set_import_status(format!("Imported {added} hosts from ~/.ssh/config").into());
-        self.ui_dirty = true;
+        let status = match added {
+            0 => "No new hosts found in ~/.ssh/config.".to_owned(),
+            1 => "Imported 1 host.".to_owned(),
+            _ => format!("Imported {added} hosts."),
+        };
+        settings.set_import_status(status.into());
     }
 
     pub fn resolve_proxy(&self, proxy: &ProxyConfig) -> ProxyConfig {
@@ -3720,10 +3805,15 @@ impl AppController {
         }
     }
 
-    pub fn persist_host(&mut self, host: Host) {
-        if let Ok(store) = self.store.lock() {
-            let _ = store.upsert_host(&host);
-        }
+    pub fn persist_host(&mut self, host: Host) -> Result<(), &'static str> {
+        self.store
+            .lock()
+            .map_err(|_| "Host storage is unavailable. Restart TermLedge and try again.")?
+            .upsert_host(&host)
+            .map_err(|err| {
+                tracing::error!(%err, "Failed to save host");
+                "Could not save the host. Check disk space and permissions, then retry."
+            })?;
         // Sync live open panes referencing this host so tab titles, pane headers,
         // and the File Explorer header update immediately.
         for pane in self.panes.values_mut() {
@@ -3750,41 +3840,54 @@ impl AppController {
             self.hosts.push(host);
         }
         self.ui_dirty = true;
+        Ok(())
     }
 
     pub fn save_host_from_modal(&mut self, app: &AppWindow) {
         let ov = app.global::<Overlays>();
         if ov.get_qc_protocol() == 2 {
-            app.global::<Shell>().set_overlay(0);
             return;
         }
         match self.build_host_from_modal(app) {
             Ok((host, _)) => {
-                self.persist_host(host);
+                if let Err(message) = self.persist_host(host) {
+                    ov.set_qc_error(message.into());
+                    return;
+                }
                 ov.set_qc_error(String::new().into());
                 ov.set_qc_password(String::new().into());
                 app.global::<Shell>().set_overlay(0);
-                self.ui_dirty = true;
             }
             Err(err) => ov.set_qc_error(err.into()),
         }
     }
 
-    pub fn delete_host(&mut self, host_id: &str) {
-        if let Err(err) = self.store.lock().expect("store lock").delete_host(host_id) {
-            tracing::error!(%err, "Failed to delete host");
-            return;
-        }
+    pub fn delete_host(&mut self, host_id: &str) -> Result<(), &'static str> {
+        self.store
+            .lock()
+            .map_err(|_| "Host storage is unavailable. Restart TermLedge and try again.")?
+            .delete_host(host_id)
+            .map_err(|err| {
+                tracing::error!(%err, "Failed to delete host");
+                "Could not delete the host. Check disk space and permissions, then retry."
+            })?;
         self.spawn_stop_host_tunnels(host_id.to_string());
         self.hosts.retain(|h| h.id != host_id);
         self.tunnels.retain(|t| t.host_id != host_id);
         self.tunnel_errors
             .retain(|tid, _| self.tunnels.iter().any(|t| &t.id == tid));
         self.ui_dirty = true;
+        Ok(())
     }
 
     pub fn delete_host_from_modal(&mut self, app: &AppWindow, host_id: &str) {
-        self.delete_host(host_id);
+        let ov = app.global::<Overlays>();
+        if let Err(message) = self.delete_host(host_id) {
+            ov.set_qc_error(message.into());
+            return;
+        }
+        ov.set_qc_error(String::new().into());
+        ov.set_qc_password(String::new().into());
         app.global::<Shell>().set_overlay(0);
     }
 
@@ -3809,13 +3912,10 @@ impl AppController {
 
         let is_editing = !ov.get_qc_editing_host_id().is_empty();
         let should_save = ov.get_qc_save() || is_editing;
-        let saved_id = if should_save {
-            let id = host.id.clone();
-            self.persist_host(host.clone());
-            Some(id)
-        } else {
-            None
-        };
+        if should_save && let Err(message) = self.persist_host(host.clone()) {
+            ov.set_qc_error(message.into());
+            return;
+        }
 
         match host.protocol {
             Protocol::Serial => {
@@ -3837,7 +3937,7 @@ impl AppController {
                     cols: 100,
                     rows: 30,
                 };
-                self.open_ssh_pane(saved_id, cfg, icon, host.env_tag, None);
+                self.open_ssh_pane(should_save.then_some(host.id), cfg, icon, host.env_tag, None);
             }
             Protocol::Local => {
                 self.open_local_tab(None, None);
@@ -4105,6 +4205,7 @@ impl AppController {
         if let Some(pid) = target {
             if self.ft_active_pane != Some(pid) {
                 self.ft_active_pane = Some(pid);
+                self.ft_pending = None;
                 self.ft_remote_entries.clear();
                 self.ft_remote_dir = self.sftp_last_dirs.get(&pid).cloned().unwrap_or_default();
                 self.ft_error = None;
@@ -4113,6 +4214,7 @@ impl AppController {
         } else {
             self.ft_active_pane = None;
             self.ft_remote_dir.clear();
+            self.ft_pending = None;
             self.ft_remote_entries.clear();
             self.ft_connecting = false;
         }
@@ -4212,6 +4314,7 @@ impl AppController {
         if !self.panes.contains_key(&pid) {
             return;
         }
+        self.ft_pending = None;
         self.ft_active_pane = Some(pid);
         self.ft_error = None;
         self.ft_remote_entries.clear();
@@ -4510,6 +4613,7 @@ impl AppController {
     }
 
     pub fn ft_navigate_local(&mut self, target: &str) {
+        self.ft_pending = None;
         let next = if target.is_empty() {
             self.ft_local_dir.clone()
         } else if target == ".." {
@@ -4546,6 +4650,7 @@ impl AppController {
     }
 
     pub fn ft_navigate_remote(&mut self, target: &str) {
+        self.ft_pending = None;
         let Some(pid) = self.ft_active_pane else {
             return;
         };
@@ -4591,71 +4696,99 @@ impl AppController {
         self.ui_dirty = true;
     }
 
-    pub fn ft_upload_file(&mut self, local_path_str: &str) {
-        if local_path_str.is_empty() {
-            return;
-        }
-        let Some(pid) = self.ft_active_pane else {
-            self.ft_error = Some("Select a connected SSH session first".to_string());
-            self.ui_dirty = true;
-            return;
-        };
-        let Some(client) = self.sftp_clients.get(&pid).cloned() else {
-            self.ft_error = Some("SFTP session is not ready yet".to_string());
-            self.ui_dirty = true;
-            return;
-        };
-        let local_path = PathBuf::from(local_path_str);
-        let Some(filename) = local_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-        else {
-            self.ft_error = Some("Invalid local file path".to_string());
-            self.ui_dirty = true;
-            return;
-        };
-        let remote_dir = if self.ft_remote_dir.is_empty() {
-            client.last_remote_dir()
-        } else {
-            self.ft_remote_dir.clone()
-        };
-        let remote_dest = join_remote_path(&remote_dir, &filename);
-        self.transfer_queue
-            .enqueue_upload(client, local_path, remote_dest);
-        self.ft_error = None;
-        self.ui_dirty = true;
+    pub fn ft_upload_file(&mut self, local_path: &str) {
+        self.ft_transfer(TransferDirection::Upload, local_path);
     }
 
-    pub fn ft_download_file(&mut self, remote_path_str: &str) {
-        if remote_path_str.is_empty() {
+    pub fn ft_download_file(&mut self, remote_path: &str) {
+        self.ft_transfer(TransferDirection::Download, remote_path);
+    }
+
+    fn ft_transfer(&mut self, direction: TransferDirection, source: &str) {
+        if self.ft_pending.is_some() || source.is_empty() {
             return;
         }
-        let Some(pid) = self.ft_active_pane else {
-            self.ft_error = Some("Select a connected SSH session first".to_string());
-            self.ui_dirty = true;
+        let Some(client) = self.ft_active_pane.and_then(|pid| self.sftp_clients.get(&pid)) else {
+            self.ft_error = Some("Select a connected SSH session first".into());
             return;
         };
-        let Some(client) = self.sftp_clients.get(&pid).cloned() else {
-            self.ft_error = Some("SFTP session is not ready yet".to_string());
-            self.ui_dirty = true;
-            return;
-        };
-        let filename = remote_path_str
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or("");
-        if filename.is_empty() {
-            self.ft_error = Some("Invalid remote file path".to_string());
-            self.ui_dirty = true;
+        if self.ft_connecting || self.ft_remote_dir.is_empty() {
+            self.ft_error = Some("Wait for the remote folder to load".into());
             return;
         }
-        let local_dest = self.ft_local_dir.join(filename);
-        self.transfer_queue
-            .enqueue_download(client, remote_path_str.to_string(), local_dest);
+        let entries = match direction {
+            TransferDirection::Upload => &self.ft_local_entries,
+            TransferDirection::Download => &self.ft_remote_entries,
+        };
+        let Some(entry) = entries.iter().find(|e| e.path == source && !e.is_dir) else {
+            self.ft_error = Some("Select a file in the current folder".into());
+            return;
+        };
+        let (local_path, remote_path) = match direction {
+            TransferDirection::Upload => (
+                PathBuf::from(source),
+                join_remote_path(&self.ft_remote_dir, &entry.name),
+            ),
+            TransferDirection::Download => {
+                let name = entry.name.as_str();
+                if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name))
+                    || (cfg!(windows) && name.contains(':'))
+                {
+                    self.ft_error = Some("This file name is not valid on this computer".into());
+                    return;
+                }
+                (self.ft_local_dir.join(name), source.to_owned())
+            }
+        };
+        let request = TransferRequest {
+            client: client.clone(),
+            direction,
+            local_path,
+            remote_path,
+        };
+        self.ft_check_destination(request, false);
+    }
+
+    fn ft_check_destination(&mut self, mut request: TransferRequest, keep_both: bool) {
+        let id = uuid::Uuid::new_v4();
+        self.ft_pending = Some(FtPending::Checking(id));
         self.ft_error = None;
-        self.ui_dirty = true;
+        let tx = self.msg_tx.clone();
+        let queue = self.transfer_queue.clone();
+        let (wake_cb, wake_pending) = self.wake_handle();
+        self.runtime.spawn(async move {
+            let result = request
+                .prepare(&queue, keep_both)
+                .await
+                .map_err(|e| format!("Cannot check the destination: {e}"));
+            let _ = tx.send(RuntimeMessage::FtDestinationChecked { id, request, result });
+            trigger_wake(&wake_cb, &wake_pending);
+        });
+    }
+
+    pub fn ft_resolve_conflict(&mut self, action: &str) {
+        let Some(FtPending::Conflict(request, existing)) = self.ft_pending.take() else {
+            return;
+        };
+        match action {
+            "replace" if existing == Destination::File => {
+                self.transfer_queue.enqueue(request, true);
+            }
+            "keep-both" => self.ft_check_destination(request, true),
+            _ => {}
+        }
+    }
+
+    pub fn ft_sync_pending(&self, app: &AppWindow) {
+        let ft = app.global::<FileTransfer>();
+        ft.set_checking_destination(matches!(self.ft_pending, Some(FtPending::Checking(_))));
+        if let Some(FtPending::Conflict(request, existing)) = &self.ft_pending {
+            ft.set_conflict_remote(request.direction == TransferDirection::Upload);
+            ft.set_conflict_folder(*existing == Destination::Folder);
+            ft.set_conflict_name(request.destination_name().into());
+        } else {
+            ft.set_conflict_name(SharedString::default());
+        }
     }
 
     pub fn ft_edit_remote_file(&mut self, remote_path_str: &str) {
@@ -4941,6 +5074,7 @@ impl AppController {
         ft.set_remote_entries(ModelRc::new(VecModel::from(remote_items)));
 
         ft.set_connecting(self.ft_connecting);
+        self.ft_sync_pending(app);
         ft.set_reconnecting(
             self.ft_active_pane
                 .and_then(|pid| self.panes.get(&pid))
@@ -5361,20 +5495,6 @@ impl AppController {
             .map(|t| t.focused_pane)
     }
 
-    pub fn active_pane_find_open(&self) -> bool {
-        self.active_focused_pane_id()
-            .and_then(|pid| self.panes.get(&pid))
-            .map(|p| p.find_open)
-            .unwrap_or(false)
-    }
-
-    pub fn active_pane_has_selection(&self) -> bool {
-        self.active_focused_pane_id()
-            .and_then(|pid| self.panes.get(&pid))
-            .and_then(|p| p.selection)
-            .is_some()
-    }
-
     /// Toggles session output logging on `pane_id`.
     /// Returns `Some(path)` when logging is started, or `None` when stopped or failed.
     pub fn toggle_session_log(
@@ -5534,23 +5654,18 @@ impl AppController {
         }
     }
 
-    pub fn copy_active_selection(&self) -> bool {
-        let Some(pid) = self.active_focused_pane_id() else {
-            return false;
-        };
-        let Some(pane) = self.panes.get(&pid) else {
-            return false;
-        };
+    fn copy_selection(&self, pid: PaneId) {
+        let pane = &self.panes[&pid];
         let Some(sel) = pane.selection else {
-            return false;
+            return;
         };
-        let theme = self.active_terminal_theme();
-        let snap = pane.engine.snapshot(&theme);
+        let snap = pane.engine.snapshot(&self.active_terminal_theme());
         let text = snap.extract_text(sel);
-        if text.is_empty() {
-            return false;
+        if !text.is_empty()
+            && let Err(err) = copy_to_clipboard(&text)
+        {
+            tracing::warn!(%err, "Could not copy terminal selection");
         }
-        copy_to_clipboard(&text).is_ok()
     }
 
     pub fn paste_text_to_pane(&self, pane_id: PaneId, text: &str) {
@@ -5575,16 +5690,9 @@ impl AppController {
     }
 
     pub fn paste_to_pane(&self, pane_id: PaneId) {
-        if let Ok(text) = read_from_clipboard()
-            && !text.is_empty()
-        {
-            self.paste_text_to_pane(pane_id, &text);
-        }
-    }
-
-    pub fn paste_to_active_pane(&self) {
-        if let Some(pid) = self.active_focused_pane_id() {
-            self.paste_to_pane(pid);
+        match read_from_clipboard() {
+            Ok(text) => self.paste_text_to_pane(pane_id, &text),
+            Err(err) => tracing::warn!(%err, "Could not read the clipboard"),
         }
     }
 

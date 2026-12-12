@@ -112,7 +112,7 @@ component WorkspaceArea inherits Rectangle {
         background: Theme.canvas;
         border-radius: Theme.islands ? 10px : 0px;
         border-width: Theme.islands ? 1px : 0px;
-        border-color: Theme.hairline;
+        border-color: Theme.frame-border;
         clip: true;
         FileTransferPanel {
             in-tab: true;
@@ -193,9 +193,12 @@ export component AppWindow inherits Window {
         : root.sidebar-shown && (root.menu-fading || root.menu-seen);
 
     changed overlay => {
+        // Escape can remove a hovered swatch without a pointer leave event.
+        Theme.preview-id = "";
         if (root.overlay == 0) {
             root.overlay-fading = root.overlay-seen;
-            // Keyboard focus returns to the terminal whenever an overlay closes.
+            // Leave a focus target even on tabs with no terminal or search field.
+            keys.focus();
             Workspace.focus-epoch += 1;
         } else {
             if (root.overlay == root.overlay-fading) {
@@ -263,6 +266,16 @@ export component AppWindow inherits Window {
     }
 
     keys := FocusScope {
+        focus-on-tab-navigation: false;
+        // Let text inputs handle word selection before considering tab shortcuts.
+        key-pressed(event) => {
+            let step = Shell.tab-step(event);
+            if step != 0 {
+                Workspace.cycle-tab(step);
+                return accept;
+            }
+            return reject;
+        }
         capture-key-pressed(event) => {
             if (event.text == Key.Escape && Shell.overlay != 0) {
                 root.dismiss-overlay();
@@ -276,11 +289,12 @@ export component AppWindow inherits Window {
                 FileExplorer.inline-prompt = 0;
                 return accept;
             }
+            if Shell.overlay != 0 {
+                return reject;
+            }
             return Shell.route-key(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta) ? accept : reject;
         }
 
-        // Islands on a translucent window: a faint frame tint behind the top bar and the gaps.
-        // The cards compensate their own alpha for it (see Theme.surface-alpha).
         if Theme.gutter-alpha > 0: Rectangle {
             background: Theme.gutter;
         }
@@ -343,6 +357,17 @@ export component AppWindow inherits Window {
         }
 
         if root.shown-overlay != 0: Rectangle {
+            // Keep Tab and Shift+Tab within the dialog, including popovers with no text input.
+            FocusScope {
+                enabled: !root.overlay-closing;
+                focus-on-click: false;
+                focus-gained(reason) => { after-fields.focus(); }
+            }
+            before-fields := FocusScope {
+                focus-on-tab-navigation: false;
+                focus-on-click: false;
+                init => { self.focus(); }
+            }
             Scrim {
                 clear: root.shown-overlay == 4;
                 closing: root.overlay-closing;
@@ -418,6 +443,15 @@ export component AppWindow inherits Window {
                 closing: root.overlay-closing;
                 y: (parent.height - self.height) / 2 + self.entrance-offset;
                 width: min(460px, parent.width - 32px);
+            }
+            after-fields := FocusScope {
+                focus-on-tab-navigation: false;
+                focus-on-click: false;
+            }
+            FocusScope {
+                enabled: !root.overlay-closing;
+                focus-on-click: false;
+                focus-gained(reason) => { before-fields.focus(); }
             }
         }
     }

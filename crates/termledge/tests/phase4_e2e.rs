@@ -305,7 +305,7 @@ fn e2e_two_device_workspace_e2ee_sync_via_store_and_http() {
     assert!(dev_a.hosts.iter().any(|h| h.id == "host-staging-ap-1"));
 
     // 4. Device A deletes `staging-ap-1` (records tombstone), syncs; then Device B syncs and sees deletion!
-    dev_a.delete_host("host-staging-ap-1");
+    dev_a.delete_host("host-staging-ap-1").unwrap();
     assert!(!dev_a.hosts.iter().any(|h| h.id == "host-staging-ap-1"));
     assert!(
         dev_a
@@ -450,7 +450,7 @@ fn sync_deletions_survive_restart_and_an_inflight_sync() {
     let mut ctrl = open();
     let ws = "ws-personal";
     let host = make_ssh_host("host", ws, "test", "test", 100);
-    ctrl.persist_host(host);
+    ctrl.persist_host(host).unwrap();
     {
         let db = ctrl.store.lock().unwrap();
         db.upsert_snippet(&Snippet {
@@ -476,7 +476,7 @@ fn sync_deletions_survive_restart_and_an_inflight_sync() {
     }
     let old = ctrl.build_workspace_sync_bundle(ws).unwrap();
     ctrl.delete_snippet("snippet");
-    ctrl.delete_host("host");
+    ctrl.delete_host("host").unwrap();
     drop(ctrl);
     let mut ctrl = open();
     let snapshot = ctrl.build_workspace_sync_bundle(ws).unwrap();
@@ -925,7 +925,7 @@ fn regression_rename_host_syncs_open_pane_title_and_env() {
     host.env_tag = EnvTag::Dev;
     host.os_id = None;
     host.icon_override = None;
-    ctrl.persist_host(host.clone());
+    ctrl.persist_host(host.clone()).unwrap();
 
     ctrl.open_host(&host.id, None);
     let pid = ctrl.active_focused_pane_id().expect("ssh pane opened");
@@ -944,7 +944,7 @@ fn regression_rename_host_syncs_open_pane_title_and_env() {
     renamed.username = "deploy".into();
     renamed.env_tag = EnvTag::Prod;
     renamed.icon_override = Some("ubuntu".into());
-    ctrl.persist_host(renamed);
+    ctrl.persist_host(renamed).unwrap();
 
     assert!(ctrl.ui_dirty, "persist_host must mark ui_dirty");
     let pane = ctrl.panes.get(&pid).expect("pane still exists");
@@ -1322,7 +1322,7 @@ fn saved_host_password_persists_and_wires_into_open_host() {
     host.port = 1; // unreachable localhost port so test stays offline
     host.identity_file = None;
     host.password = Some("#Dxxxx".to_string());
-    ctrl.persist_host(host.clone());
+    ctrl.persist_host(host.clone()).unwrap();
 
     // Reload from SQLite and confirm password round-tripped cleanly.
     let reloaded = store.lock().unwrap().list_hosts("ws-personal").unwrap();

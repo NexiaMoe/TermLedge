@@ -7,7 +7,7 @@ pub mod error;
 pub mod queue;
 pub mod remote_edit;
 
-pub use client::{SftpClient, TRANSFER_CHUNK_SIZE};
+pub use client::{Destination, SftpClient, TRANSFER_CHUNK_SIZE};
 pub use entries::{
     FileEntryInfo, clean_local_path, duplicate_name, format_permissions, format_size, format_speed,
     format_timestamp, join_remote_path, list_local_dir, local_delete, local_duplicate, local_mkdir,
@@ -15,5 +15,5 @@ pub use entries::{
     parent_entry_remote, parent_remote_path, shell_quote_single, sort_entries,
 };
 pub use error::SftpError;
-pub use queue::{TransferDirection, TransferQueue, TransferStatus, TransferTaskSnapshot};
+pub use queue::{TransferDirection, TransferQueue, TransferRequest, TransferStatus, TransferTaskSnapshot};
 pub use remote_edit::{RemoteEditEvent, RemoteEditManager};

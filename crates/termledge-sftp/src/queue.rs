@@ -1,14 +1,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
+use russh_sftp::client::SftpSession;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use crate::client::SftpClient;
+use crate::client::{Destination, SftpClient, TransferOptions};
+use crate::entries::duplicate_name_indexed;
 use crate::error::SftpError;
 
 /// Direction of a background file transfer.
@@ -17,6 +19,68 @@ use crate::error::SftpError;
 pub enum TransferDirection {
     Upload,
     Download,
+}
+
+pub struct TransferRequest {
+    pub client: SftpClient,
+    pub direction: TransferDirection,
+    pub local_path: PathBuf,
+    pub remote_path: String,
+}
+
+impl TransferRequest {
+    async fn destination(&self) -> Result<Destination, SftpError> {
+        match self.direction {
+            TransferDirection::Upload => self.client.remote_destination(&self.remote_path).await,
+            TransferDirection::Download => match tokio::fs::symlink_metadata(&self.local_path).await {
+                Ok(meta) if meta.is_dir() => Ok(Destination::Folder),
+                Ok(meta) if meta.is_symlink() => match tokio::fs::metadata(&self.local_path).await {
+                    Ok(target) if target.is_dir() => Ok(Destination::Folder),
+                    Ok(_) => Ok(Destination::File),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Destination::File),
+                    Err(e) => Err(e.into()),
+                },
+                Ok(_) => Ok(Destination::File),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Destination::Vacant),
+                Err(e) => Err(e.into()),
+            },
+        }
+    }
+
+    pub fn destination_name(&self) -> String {
+        match self.direction {
+            TransferDirection::Upload => filename_from_remote(&self.remote_path),
+            TransferDirection::Download => filename_from_local(&self.local_path),
+        }
+    }
+
+    /// Check the actual destination, not a potentially stale directory listing.
+    pub async fn prepare(
+        &mut self,
+        queue: &TransferQueue,
+        keep_both: bool,
+    ) -> Result<Destination, SftpError> {
+        if !keep_both {
+            return self.destination().await;
+        }
+        let name = self.destination_name();
+        let mut index = 1;
+        loop {
+            let candidate = duplicate_name_indexed(&name, index);
+            match self.direction {
+                TransferDirection::Upload => {
+                    let start = self.remote_path.rfind('/').map_or(0, |i| i + 1);
+                    self.remote_path.replace_range(start.., &candidate);
+                }
+                TransferDirection::Download => self.local_path.set_file_name(candidate),
+            }
+            // Staged files don't occupy their final names until the transfer completes.
+            if !queue.is_pending(self) && self.destination().await? == Destination::Vacant {
+                return Ok(Destination::Vacant);
+            }
+            index += 1;
+        }
+    }
 }
 
 /// Lifecycle state of a queued transfer task.
@@ -47,6 +111,7 @@ pub struct TransferTaskSnapshot {
 
 struct TransferEntry {
     snapshot: TransferTaskSnapshot,
+    session: Weak<SftpSession>,
     cancel_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
     started: bool,
@@ -138,6 +203,22 @@ impl TransferQueue {
         self.inner.max_concurrent
     }
 
+    fn is_pending(&self, request: &TransferRequest) -> bool {
+        let tasks = self.inner.tasks.lock().expect("transfer queue lock");
+        tasks.iter().any(|entry| {
+            let task = &entry.snapshot;
+            task.direction == request.direction
+                && matches!(task.status, TransferStatus::Queued | TransferStatus::Active | TransferStatus::Paused)
+                && match request.direction {
+                    TransferDirection::Upload => {
+                        entry.session.as_ptr() == Arc::as_ptr(request.client.raw_session())
+                            && task.remote_path == request.remote_path
+                    }
+                    TransferDirection::Download => Path::new(&task.local_path) == request.local_path,
+                }
+        })
+    }
+
     /// Enqueues an upload from `local_path` to `remote_path` and returns the task ID.
     pub fn enqueue_upload(
         &self,
@@ -146,10 +227,13 @@ impl TransferQueue {
         remote_path: impl Into<String>,
     ) -> String {
         self.enqueue(
-            client,
-            TransferDirection::Upload,
-            local_path.into(),
-            remote_path.into(),
+            TransferRequest {
+                client,
+                direction: TransferDirection::Upload,
+                local_path: local_path.into(),
+                remote_path: remote_path.into(),
+            },
+            true,
         )
     }
 
@@ -161,27 +245,29 @@ impl TransferQueue {
         local_path: impl Into<PathBuf>,
     ) -> String {
         self.enqueue(
-            client,
-            TransferDirection::Download,
-            local_path.into(),
-            remote_path.into(),
+            TransferRequest {
+                client,
+                direction: TransferDirection::Download,
+                local_path: local_path.into(),
+                remote_path: remote_path.into(),
+            },
+            true,
         )
     }
 
-    fn enqueue(
-        &self,
-        client: SftpClient,
-        direction: TransferDirection,
-        local_path: PathBuf,
-        remote_path: String,
-    ) -> String {
+    pub fn enqueue(&self, request: TransferRequest, replace: bool) -> String {
         let id = Uuid::new_v4().to_string();
-        let filename = match direction {
-            TransferDirection::Upload => filename_from_local(&local_path),
-            TransferDirection::Download => filename_from_remote(&remote_path),
+        let direction = request.direction;
+        let filename = if replace {
+            match direction {
+                TransferDirection::Upload => filename_from_local(&request.local_path),
+                TransferDirection::Download => filename_from_remote(&request.remote_path),
+            }
+        } else {
+            request.destination_name()
         };
         let total = if direction == TransferDirection::Upload {
-            std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0)
+            std::fs::metadata(&request.local_path).map(|m| m.len()).unwrap_or(0)
         } else {
             0
         };
@@ -190,11 +276,12 @@ impl TransferQueue {
         let pause_flag = Arc::new(AtomicBool::new(false));
 
         let entry = TransferEntry {
+            session: Arc::downgrade(request.client.raw_session()),
             snapshot: TransferTaskSnapshot {
                 id: id.clone(),
                 filename,
-                local_path: local_path.to_string_lossy().into_owned(),
-                remote_path: remote_path.clone(),
+                local_path: request.local_path.to_string_lossy().into_owned(),
+                remote_path: request.remote_path.clone(),
                 direction,
                 transferred: 0,
                 total,
@@ -219,17 +306,7 @@ impl TransferQueue {
         let handle = inner.resolve_handle();
 
         handle.spawn(async move {
-            run_transfer_task(
-                inner,
-                task_id,
-                client,
-                direction,
-                local_path,
-                remote_path,
-                cancel_flag,
-                pause_flag,
-            )
-            .await;
+            run_transfer_task(inner, task_id, request, replace, cancel_flag, pause_flag).await;
         });
 
         id
@@ -375,14 +452,11 @@ impl TransferQueue {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_transfer_task(
     inner: Arc<TransferQueueInner>,
     task_id: String,
-    client: SftpClient,
-    direction: TransferDirection,
-    local_path: PathBuf,
-    remote_path: String,
+    request: TransferRequest,
+    replace: bool,
     cancel_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
 ) {
@@ -450,28 +524,14 @@ async fn run_transfer_task(
         }
     };
 
+    let TransferRequest { client, direction, local_path, remote_path } = request;
+    let options = TransferOptions { cancel: &cancel_flag, pause: &pause_flag, replace };
     let result = match direction {
         TransferDirection::Upload => {
-            client
-                .upload_file(
-                    &local_path,
-                    &remote_path,
-                    Arc::clone(&cancel_flag),
-                    Arc::clone(&pause_flag),
-                    on_progress,
-                )
-                .await
+            client.upload_with_options(&local_path, &remote_path, options, on_progress).await
         }
         TransferDirection::Download => {
-            client
-                .download_file(
-                    &remote_path,
-                    &local_path,
-                    Arc::clone(&cancel_flag),
-                    Arc::clone(&pause_flag),
-                    on_progress,
-                )
-                .await
+            client.download_with_options(&remote_path, &local_path, options, on_progress).await
         }
     };
 
@@ -540,6 +600,84 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         cond()
+    }
+
+    #[tokio::test]
+    async fn keep_both_skips_files_and_folders_in_each_destination() {
+        let remote = TempDir::new().unwrap();
+        let local = TempDir::new().unwrap();
+        let client = spawn_test_client(remote.path(), Duration::ZERO).await;
+        let queue = TransferQueue::new(1);
+        for direction in [TransferDirection::Upload, TransferDirection::Download] {
+            let (from, to, name, copy, expected) = match direction {
+                TransferDirection::Upload => (local.path(), remote.path(), ".env", ".env copy", ".env copy 2"),
+                TransferDirection::Download => (remote.path(), local.path(), "a.txt", "a copy.txt", "a copy 2.txt"),
+            };
+            std::fs::write(from.join(name), b"new").unwrap();
+            std::fs::write(to.join(name), b"original").unwrap();
+            std::fs::create_dir(to.join(copy)).unwrap();
+            let mut request = TransferRequest {
+                client: client.clone(),
+                direction,
+                local_path: local.path().join(name),
+                remote_path: format!("/{name}"),
+            };
+            assert_eq!(request.prepare(&queue, false).await.unwrap(), Destination::File);
+            assert_eq!(request.prepare(&queue, true).await.unwrap(), Destination::Vacant);
+            assert_eq!(request.destination_name(), expected);
+            let id = queue.enqueue(request, false);
+            assert!(wait_until(Duration::from_secs(2), || {
+                queue.snapshot(&id).is_some_and(|s| s.status == TransferStatus::Done)
+            }).await);
+            assert_eq!(std::fs::read(to.join(name)).unwrap(), b"original");
+            assert_eq!(std::fs::read(to.join(expected)).unwrap(), b"new");
+        }
+    }
+
+    #[tokio::test]
+    async fn keep_both_skips_pending_destinations() {
+        let remote = TempDir::new().unwrap();
+        let local = TempDir::new().unwrap();
+        let client = spawn_test_client(remote.path(), Duration::ZERO).await;
+        let queue = TransferQueue::new(1);
+        let _permit = queue.inner.semaphore.acquire().await.unwrap();
+        for direction in [TransferDirection::Upload, TransferDirection::Download] {
+            let request = || TransferRequest {
+                client: client.clone(),
+                direction,
+                local_path: local.path().join("report.txt"),
+                remote_path: "/report.txt".into(),
+            };
+            let mut first = request();
+            first.prepare(&queue, true).await.unwrap();
+            let id = queue.enqueue(first, false);
+            assert!(queue.pause(&id));
+            let mut next = request();
+            next.prepare(&queue, true).await.unwrap();
+            assert_eq!(next.destination_name(), "report copy 2.txt");
+            assert!(queue.cancel(&id));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn links_to_directories_never_offer_file_replacement() {
+        let remote = TempDir::new().unwrap();
+        let local = TempDir::new().unwrap();
+        let client = spawn_test_client(remote.path(), Duration::ZERO).await;
+        for dir in [local.path(), remote.path()] {
+            std::fs::create_dir(dir.join("folder")).unwrap();
+            std::os::unix::fs::symlink("folder", dir.join("link")).unwrap();
+        }
+        for direction in [TransferDirection::Upload, TransferDirection::Download] {
+            let request = TransferRequest {
+                client: client.clone(),
+                direction,
+                local_path: local.path().join("link"),
+                remote_path: "/link".into(),
+            };
+            assert_eq!(request.destination().await.unwrap(), Destination::Folder);
+        }
     }
 
     #[tokio::test]

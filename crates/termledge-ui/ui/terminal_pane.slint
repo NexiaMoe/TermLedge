@@ -495,7 +495,10 @@ export component TerminalPane inherits Rectangle {
 
     scope := FocusScope {
         key-pressed(event) => {
-            Workspace.term-key(root.pane.id, event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta) ? accept : reject
+            if Shell.overlay != 0 || root.pane.host-key-active || Shell.tab-step(event) != 0 {
+                return reject;
+            }
+            return Workspace.term-key(root.pane.id, event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta) ? accept : reject;
         }
 
         grid := Rectangle {
@@ -762,6 +765,6 @@ export component PaneHost inherits Rectangle {
     Rectangle {
         border-radius: parent.border-radius;
         border-width: root.pane.broadcasting || Theme.islands ? 1px : 0px;
-        border-color: root.pane.broadcasting ? Theme.accent : Theme.hairline;
+        border-color: root.pane.broadcasting ? Theme.accent : Theme.frame-border;
     }
 }

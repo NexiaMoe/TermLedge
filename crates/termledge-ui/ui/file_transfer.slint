@@ -18,6 +18,10 @@ export global FileTransfer {
     in-out property <string> selected-remote-path;
     in property <bool> connecting;
     in property <bool> reconnecting;
+    in property <bool> checking-destination;
+    in property <string> conflict-name;
+    in property <bool> conflict-remote;
+    in property <bool> conflict-folder;
     in property <string> status-error;
     in property <[TransferItem]> transfers;
     in property <int> active-transfer-count;
@@ -31,6 +35,7 @@ export global FileTransfer {
     callback refresh();
     callback upload-file(string);
     callback download-file(string);
+    callback resolve-conflict(string);
     callback edit-remote-file(string);
     // (remote, folder name). The folder is created inside the current path of that side.
     callback create-dir(bool, string);
@@ -219,6 +224,11 @@ component FilePane inherits Rectangle {
                 text <=> root.path;
                 label: root.title + " path";
                 enabled: root.enabled;
+                edited => {
+                    if FileTransfer.conflict-name != "" || FileTransfer.checking-destination {
+                        FileTransfer.resolve-conflict("cancel");
+                    }
+                }
                 accepted(text) => {
                     root.activated();
                     root.navigate(text);
@@ -429,6 +439,13 @@ export component FileTransferPanel inherits Rectangle {
         }
     }
     property <bool> has-session: root.session-id != "";
+    property <bool> transfer-pending: FileTransfer.checking-destination || FileTransfer.conflict-name != "";
+    property <bool> can-transfer: root.has-session && !FileTransfer.connecting && !FileTransfer.reconnecting && !root.transfer-pending;
+    changed transfer-pending => {
+        if root.transfer-pending {
+            root.prompt = 0;
+        }
+    }
     property <bool> local-is-dir: root.local-entry.path == FileTransfer.selected-local-path && root.local-entry.is-dir;
     property <bool> remote-is-dir: root.remote-entry.path == FileTransfer.selected-remote-path && root.remote-entry.is-dir;
     property <string> active-selection: root.remote-active ? FileTransfer.selected-remote-path : FileTransfer.selected-local-path;
@@ -473,7 +490,7 @@ export component FileTransferPanel inherits Rectangle {
                     FileTransfer.select-session(session.id);
                 }
             }
-            if FileTransfer.connecting: Spinner { }
+            if FileTransfer.connecting || FileTransfer.checking-destination: Spinner { }
             Rectangle {
                 horizontal-stretch: 1;
             }
@@ -491,7 +508,7 @@ export component FileTransferPanel inherits Rectangle {
             IconButton {
                 icon: Icons.upload;
                 label: "Upload";
-                enabled: root.has-session && FileTransfer.selected-local-path != "" && !root.local-is-dir;
+                enabled: root.can-transfer && FileTransfer.selected-local-path != "" && !root.local-is-dir;
                 clicked => {
                     FileTransfer.upload-file(FileTransfer.selected-local-path);
                 }
@@ -500,7 +517,7 @@ export component FileTransferPanel inherits Rectangle {
             IconButton {
                 icon: Icons.download;
                 label: "Download";
-                enabled: root.has-session && FileTransfer.selected-remote-path != "" && !root.remote-is-dir;
+                enabled: root.can-transfer && FileTransfer.selected-remote-path != "" && !root.remote-is-dir;
                 clicked => {
                     FileTransfer.download-file(FileTransfer.selected-remote-path);
                 }
@@ -521,7 +538,7 @@ export component FileTransferPanel inherits Rectangle {
                 icon: Icons.new-folder;
                 label: root.remote-active ? "New remote folder" : "New local folder";
                 active: root.prompt == 1;
-                enabled: root.active-usable;
+                enabled: root.active-usable && !root.transfer-pending;
                 clicked => {
                     root.open-prompt(1);
                 }
@@ -531,7 +548,7 @@ export component FileTransferPanel inherits Rectangle {
                 icon: Icons.edit;
                 label: "Rename";
                 active: root.prompt == 2;
-                enabled: root.active-usable && root.active-selection != "";
+                enabled: root.active-usable && root.active-selection != "" && !root.transfer-pending;
                 clicked => {
                     root.open-prompt(2);
                 }
@@ -542,7 +559,7 @@ export component FileTransferPanel inherits Rectangle {
                 label: "Delete";
                 danger: true;
                 active: root.prompt == 3;
-                enabled: root.active-usable && root.active-selection != "";
+                enabled: root.active-usable && root.active-selection != "" && !root.transfer-pending;
                 clicked => {
                     root.open-prompt(3);
                 }
@@ -559,6 +576,33 @@ export component FileTransferPanel inherits Rectangle {
             }
         }
 
+        if FileTransfer.conflict-name != "": HorizontalLayout {
+            height: 45px;
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 8px;
+            cross-axis-alignment: center;
+            Label {
+                horizontal-stretch: 1;
+                text: (FileTransfer.conflict-remote ? "On the host: " : "On this computer: ")
+                    + (FileTransfer.conflict-folder ? "a folder named " : "")
+                    + "“" + FileTransfer.conflict-name + "” already exists.";
+            }
+            Button {
+                text: "Cancel";
+                clicked => { FileTransfer.resolve-conflict("cancel"); }
+            }
+            if !FileTransfer.conflict-folder: Button {
+                text: "Replace";
+                kind: 2;
+                clicked => { FileTransfer.resolve-conflict("replace"); }
+            }
+            Button {
+                text: "Keep both";
+                kind: 1;
+                clicked => { FileTransfer.resolve-conflict("keep-both"); }
+            }
+        }
         if root.prompt != 0: Rectangle {
             height: 45px;
             init => {
@@ -663,7 +707,7 @@ export component FileTransferPanel inherits Rectangle {
                     if (entry.is-dir) {
                         FileTransfer.selected-local-path = "";
                         FileTransfer.navigate-local(entry.path);
-                    } else if (root.has-session) {
+                    } else if (root.can-transfer) {
                         FileTransfer.upload-file(entry.path);
                     }
                 }
@@ -702,7 +746,7 @@ export component FileTransferPanel inherits Rectangle {
                     if (entry.is-dir) {
                         FileTransfer.selected-remote-path = "";
                         FileTransfer.navigate-remote(entry.path);
-                    } else {
+                    } else if (root.can-transfer) {
                         FileTransfer.download-file(entry.path);
                     }
                 }

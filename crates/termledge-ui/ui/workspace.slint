@@ -3,6 +3,8 @@ import { TabItem, PaneItem, DividerItem } from "types.slint";
 
 export global Workspace {
     in property <[TabItem]> tabs;
+    in property <int> active-tab-index;
+    in property <bool> tab-alerts;
     in property <[PaneItem]> panes;
     in property <[DividerItem]> dividers;
     // Bump to move keyboard focus to the pane whose `focused` flag is set.
@@ -23,6 +25,11 @@ export global Workspace {
     in property <string> ime-preedit;
 
     callback select-tab(int);
+    public function cycle-tab(delta: int) {
+        if self.tabs.length > 1 {
+            self.select-tab(self.tabs[mod(self.active-tab-index + delta + self.tabs.length, self.tabs.length)].id);
+        }
+    }
     callback close-tab(int);
     callback new-tab();
     // true splits down, false splits right

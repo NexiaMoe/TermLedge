@@ -9,7 +9,7 @@ use termledge_core::model::{EnvTag, ProxyConfig};
 use termledge_core::store::Store;
 use termledge_core::transport::{SessionTransport, TransportError};
 use termledge_ssh::client::SshConnectConfig;
-use termledge_ui::{AppWindow, FileTransfer};
+use termledge_ui::{AppWindow, FileTransfer, Overlays, Shell};
 
 fn controller() -> AppController {
     let db = Store::open_in_memory().unwrap();
@@ -81,6 +81,73 @@ impl Platform for Headless {
     }
 }
 
+fn headless_window() -> AppWindow {
+    thread_local! {
+        static PLATFORM: () = slint::platform::set_platform(Box::new(Headless)).unwrap();
+    }
+    PLATFORM.with(|_| AppWindow::new().unwrap())
+}
+
+#[test]
+fn host_write_failures_keep_the_editor_and_unsaved_changes() {
+    let app = headless_window();
+    let mut ctrl = controller();
+    let shell = app.global::<Shell>();
+    let ov = app.global::<Overlays>();
+    shell.set_overlay(2);
+    ov.set_qc_host("example.org".into());
+    ov.set_qc_save(true);
+    ov.set_qc_auth_mode(1);
+    ov.set_qc_password("draft".into());
+    let workspace = std::mem::take(&mut ctrl.settings.active_workspace_id);
+    let hosts = ctrl.hosts.len();
+    let tabs = ctrl.tabs.len();
+
+    // A missing workspace makes the store reject both inserts and updates.
+    ctrl.save_host_from_modal(&app);
+    assert_eq!(shell.get_overlay(), 2);
+    assert_eq!(ctrl.hosts.len(), hosts);
+    assert_eq!(ov.get_qc_password(), "draft");
+    let message = ov.get_qc_error().to_lowercase();
+    assert!(message.contains("save"));
+    assert!(!message.contains("sqlite") && !message.contains("foreign key"));
+
+    ctrl.settings.active_workspace_id = workspace;
+    ctrl.save_host_from_modal(&app);
+    assert_eq!(shell.get_overlay(), 0);
+    assert!(ov.get_qc_error().is_empty());
+    let id = ctrl.hosts.last().unwrap().id.clone();
+
+    shell.set_overlay(2);
+    ov.set_qc_editing_host_id(id.clone().into());
+    ov.set_qc_save(false);
+    ov.set_qc_name("Uncommitted".into());
+    ctrl.settings.active_workspace_id.clear();
+    ctrl.submit_quick_connect(&app);
+    assert_eq!(shell.get_overlay(), 2);
+    assert!(!ov.get_qc_error().is_empty());
+    assert_eq!(ov.get_qc_name(), "Uncommitted");
+    assert_eq!(ctrl.hosts.last().unwrap().name, "example.org");
+    assert_eq!(ctrl.tabs.len(), tabs);
+
+    let store = ctrl.store.clone();
+    std::thread::spawn(move || {
+        let _guard = store.lock().unwrap();
+        panic!("simulate an interrupted store operation");
+    })
+    .join()
+    .unwrap_err();
+    ov.set_qc_error("".into());
+    ctrl.delete_host_from_modal(&app, &id);
+    assert_eq!(shell.get_overlay(), 2);
+    assert!(!ov.get_qc_error().is_empty());
+    assert!(ctrl.hosts.iter().any(|host| host.id == id));
+    ctrl.store.clear_poison();
+    ctrl.delete_host_from_modal(&app, &id);
+    assert_eq!(shell.get_overlay(), 0);
+    assert!(!ctrl.hosts.iter().any(|host| host.id == id));
+}
+
 #[derive(Default)]
 struct ResizeLog(Mutex<Vec<(u16, u16)>>);
 impl SessionTransport for ResizeLog {
@@ -98,8 +165,7 @@ impl SessionTransport for ResizeLog {
 
 #[test]
 fn session_switch_resize_and_retry_follow_the_current_connection() {
-    slint::platform::set_platform(Box::new(Headless)).unwrap();
-    let app = AppWindow::new().unwrap();
+    let app = headless_window();
     let mut ctrl = controller();
     let first = open(&mut ctrl, None);
     let second = open(&mut ctrl, None);

@@ -1,8 +1,8 @@
 import { ListView, ScrollView } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Theme, ThemeTouchArea } from "theme.slint";
 import { Icons } from "icons.slint";
 import { PaletteItem, ThemeSwatch } from "types.slint";
-import { Accordion, Button, Card, Checkbox, Icon, IconButton, Keycap, Label, SegmentedControl, TextField } from "controls.slint";
+import { Accordion, ActionFocus, Button, Card, Checkbox, Icon, IconButton, Keycap, Label, SegmentedControl, TextField } from "controls.slint";
 import { Shell } from "chrome.slint";
 import { Settings } from "settings.slint";
 import { Workspace } from "workspace.slint";
@@ -56,7 +56,7 @@ export global Overlays {
     in-out property <string> qc-shell;
     in-out property <bool> qc-save;
     in property <bool> qc-connecting;
-    in property <string> qc-error;
+    in-out property <string> qc-error;
     // Saves first when `qc-save` is set or a host is being edited, then connects.
     callback quick-connect();
     // Saves without opening a tab, then closes the modal.
@@ -745,7 +745,8 @@ export component QuickConnectModal inherits Card {
     property <string> proxy-summary: Overlays.qc-proxy-mode == 1 ? "Jump Host" : Overlays.qc-proxy-mode == 2 ? "HTTP" : Overlays.qc-proxy-mode == 3 ? "SOCKS5" : "";
     property <string> advanced-summary: Overlays.qc-protocol == 0 ? (root.proxy-summary != "" && Overlays.qc-folder != "" ? root.proxy-summary + " · " + Overlays.qc-folder : root.proxy-summary != "" ? root.proxy-summary : Overlays.qc-folder != "" ? Overlays.qc-folder : root.show-org ? "Proxy, folder, env" : "Proxy or jump host") : (Overlays.qc-folder != "" ? Overlays.qc-folder : "Folder");
     property <length> header-height: 52px;
-    property <length> footer-height: 55px;
+    property <length> error-height: Overlays.qc-error == "" ? 0px : error-row.preferred-height + 16px;
+    property <length> footer-height: 55px + root.error-height;
 
     width: 520px;
     height: min(root.available-height, root.header-height + body.preferred-height + root.footer-height);
@@ -776,6 +777,8 @@ export component QuickConnectModal inherits Card {
                     current: Overlays.qc-protocol;
                     selected(index) => {
                         Overlays.qc-protocol = index;
+                        Overlays.qc-error = "";
+                        root.confirming-delete = false;
                     }
                 }
             }
@@ -865,21 +868,26 @@ export component QuickConnectModal inherits Card {
                     }
                 }
             }
-            if Overlays.qc-error != "": HorizontalLayout {
-                spacing: 8px;
-                Icon {
-                    source: Icons.error;
-                    colorize: Theme.danger;
-                }
+        }
+    }
 
-                Text {
-                    horizontal-stretch: 1;
-                    text: Overlays.qc-error;
-                    color: Theme.danger;
-                    font-size: 13px;
-                    wrap: word-wrap;
-                }
-            }
+    error-row := HorizontalLayout {
+        visible: Overlays.qc-error != "";
+        x: 20px;
+        y: parent.height - root.footer-height + 8px;
+        width: parent.width - 40px;
+        height: self.preferred-height;
+        spacing: 8px;
+        Icon {
+            source: Icons.error;
+            colorize: Theme.danger;
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: Overlays.qc-error;
+            color: Theme.danger;
+            font-size: 13px;
+            wrap: word-wrap;
         }
     }
 
@@ -890,8 +898,8 @@ export component QuickConnectModal inherits Card {
     }
 
     HorizontalLayout {
-        y: parent.height - root.footer-height + 1px;
-        height: root.footer-height - 1px;
+        y: parent.height - root.footer-height + root.error-height + 1px;
+        height: root.footer-height - root.error-height - 1px;
         padding: 12px;
         padding-left: root.editing ? 8px : 20px;
         padding-right: 20px;
@@ -937,14 +945,14 @@ export component QuickConnectModal inherits Card {
             }
         }
 
-        if root.editing || (Overlays.qc-save && Overlays.qc-protocol != 2): Button {
+        if root.show-org: Button {
             text: "Save";
             clicked => {
                 Overlays.qc-save-host();
             }
         }
         Button {
-            text: "Connect";
+            text: root.show-org ? "Save and connect" : "Connect";
             kind: 1;
             busy: Overlays.qc-connecting;
             clicked => {
@@ -958,6 +966,7 @@ component MenuRow inherits Rectangle {
     in property <string> text;
     in property <image> icon;
     callback clicked;
+    ActionFocus { activated => { root.clicked(); } }
     height: 32px;
     border-radius: 6px;
     background: touch.has-hover ? Theme.hover : transparent;
@@ -1004,6 +1013,7 @@ export component WorkspacePopover inherits Card {
             accessible-action-default => {
                 workspace-touch.clicked();
             }
+            ActionFocus { activated => { workspace-touch.clicked(); } }
             workspace-touch := TouchArea {
                 clicked => {
                     Shell.hide-overlay();
@@ -1125,7 +1135,8 @@ component WsThemeSwatch inherits Rectangle {
         font-weight: root.active ? 600 : 400;
     }
 
-    touch := TouchArea {
+    touch := ThemeTouchArea {
+        theme-id: root.swatch.id;
         clicked => {
             root.clicked();
         }

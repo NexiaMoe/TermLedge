@@ -348,7 +348,7 @@ pub struct AppSettings {
     pub show_terminal_progress: bool,
     pub terminal_alert_question: bool,
     pub terminal_alert_error: bool,
-    /// 0 = Slow, 1 = Normal, 2 = Fast
+    /// 0 = Slow, 1 = Normal, 2 = Fast, 3 = Still
     pub terminal_alert_speed: u8,
     /// Seconds to display the yellow question flash (0 = until user input).
     pub terminal_alert_question_secs: u16,

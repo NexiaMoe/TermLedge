@@ -22,7 +22,7 @@
 
 ### Hosts Launcher & Workspaces
 - **Workspaces:** Isolated environments (e.g. `Personal`, custom work profiles) with per-workspace hosts, tunnels, snippets, themes, and sync targets.
-- **New Tab Hosts Launcher:** Opens directly to a searchable server launcher with **List / Grid** view toggle, folder grouping, environment badges (`prod`, `staging`, `dev`), quick edit, and `Cmd/Ctrl`-click to open in a split pane.
+- **New Tab Hosts Launcher:** Search by name, address, user, folder or environment in List or Grid view. Use the arrow keys to select a host, Enter to connect, or `Cmd/Ctrl`+Enter or `Cmd/Ctrl`-click to keep the launcher open and connect in a new tab. Escape clears the search.
 - **OpenSSH Config Import:** One-click import from `~/.ssh/config`.
 
 ### File Explorer Sidebar & Dual-Panel SFTP
@@ -32,7 +32,7 @@
 
 ### Smart Terminal Progress & Attention Alerts
 - **Top Progress Bar & Tab Shimmer:** Tracks command progress via standard **OSC 9;4**, smart inline percentage scraping (`apt update`, `apt install`, `rsync --progress`, `scp`, `wget`, `curl -#`, `pip`/`tqdm`, `git`), and prompt-aware busy detection (smooth bouncing indicator on the pane + shimmer on the tab).
-- **Question & Error Alerts:** Gently pulses **yellow** when a terminal prompts for input (`[Y/n]`, `[sudo] password`, SSH host confirmation, passphrases) and breathes **slow red** on non-zero exits (`OSC 133;D`) or CLI errors — with configurable toggles, duration (`0` = until input), and speed (`Slow` / `Normal` / `Fast`).
+- **Question & Error Alerts:** A keyboard icon marks prompts waiting for input. An error icon marks failed commands. Choose **Settings → Terminal → Alert motion → Still** to keep the indicators without pulsing. Set the duration to `0` to keep alerts until your next input.
 
 ### Power Tools & Security
 - **Splits, Command Palette, Snippets & Broadcast:** Unlimited horizontal/vertical split panes, fuzzy **Command Palette** (`⌘K` / `Ctrl+Shift+K`), reusable **Snippets** with `{{var:default}}` prompts, in-pane **Find** (`⌘F`), **Session Logging**, and **Broadcast Input** (`⌘⇧I`) with a confirmation guardrail before broadcasting to `prod` hosts.
@@ -49,6 +49,7 @@
 | --- | --- | --- |
 | Command Palette | `⌘K` | `Ctrl+Shift+K` |
 | New Tab (Hosts Launcher) | `⌘T` | `Ctrl+Shift+T` |
+| Previous / Next Tab | `⌘⇧[` / `⌘⇧]` | `Ctrl+Shift+←` / `Ctrl+Shift+→` |
 | Close Pane / Tab | `⌘W` | `Ctrl+Shift+W` |
 | Split Right / Down | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Shift+E` |
 | Toggle File Explorer Sidebar | `⌘B` | `Ctrl+Shift+B` |
