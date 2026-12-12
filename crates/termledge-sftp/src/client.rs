@@ -20,6 +20,19 @@ pub const TRANSFER_CHUNK_SIZE: usize = 64 * 1024;
 
 const PAUSE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Destination {
+    Vacant,
+    File,
+    Folder,
+}
+
+pub(crate) struct TransferOptions<'a> {
+    pub cancel: &'a AtomicBool,
+    pub pause: &'a AtomicBool,
+    pub replace: bool,
+}
+
 /// High-level async SFTP client wrapping a `russh_sftp::client::SftpSession`.
 ///
 /// Tracks `last_remote_dir` so that reconnecting a dropped SSH session can
@@ -235,12 +248,30 @@ impl SftpClient {
             data,
             data.len() as u64,
             remote_path,
-            &idle,
-            &idle,
+            TransferOptions { cancel: &idle, pause: &idle, replace: true },
             |_, _| {},
         )
         .await?;
         Ok(())
+    }
+
+    pub(crate) async fn remote_destination(&self, path: &str) -> Result<Destination, SftpError> {
+        match self.session.symlink_metadata(path).await {
+            Ok(meta) if meta.is_dir() => Ok(Destination::Folder),
+            Ok(meta) if meta.is_symlink() => match self.session.metadata(path).await {
+                Ok(target) if target.is_dir() => Ok(Destination::Folder),
+                Ok(_) => Ok(Destination::File),
+                Err(SftpProtocolError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
+                    Ok(Destination::File)
+                }
+                Err(err) => Err(err.into()),
+            },
+            Ok(_) => Ok(Destination::File),
+            Err(SftpProtocolError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
+                Ok(Destination::Vacant)
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Duplicates a remote file (or recursively duplicates a directory) into a unique
@@ -332,14 +363,30 @@ impl SftpClient {
     where
         F: FnMut(u64, u64) + Send,
     {
-        check_cancel_and_pause(&cancel, &pause).await?;
+        self.upload_with_options(
+            local_path,
+            remote_path,
+            TransferOptions { cancel: &cancel, pause: &pause, replace: true },
+            on_progress,
+        )
+        .await
+    }
+
+    pub(crate) async fn upload_with_options(
+        &self,
+        local_path: &Path,
+        remote_path: &str,
+        options: TransferOptions<'_>,
+        on_progress: impl FnMut(u64, u64) + Send,
+    ) -> Result<u64, SftpError> {
+        check_cancel_and_pause(options.cancel, options.pause).await?;
         let local = tokio::fs::File::open(local_path).await?;
         let total = if is_virtual_path(local_path) {
             0
         } else {
             local.metadata().await?.len()
         };
-        self.upload_stream(local, total, remote_path, &cancel, &pause, on_progress)
+        self.upload_stream(local, total, remote_path, options, on_progress)
             .await
     }
 
@@ -348,22 +395,28 @@ impl SftpClient {
         mut source: impl AsyncRead + Unpin,
         total: u64,
         destination: &str,
-        cancel: &AtomicBool,
-        pause: &AtomicBool,
+        options: TransferOptions<'_>,
         on_progress: impl FnMut(u64, u64),
     ) -> Result<u64, SftpError> {
+        let TransferOptions { cancel, pause, replace } = options;
         // Stage beside the destination so a failed rename never requires removing the original.
         let mut attrs = FileAttributes::empty();
-        let destination = match self.session.metadata(destination).await {
-            Ok(existing) => {
-                attrs.permissions = existing.permissions.map(|mode| mode & 0o777);
-                // Resolve an existing link before replacing the file it points to.
-                self.session.canonicalize(destination).await?
+        let resolved;
+        let destination = if replace {
+            match self.session.metadata(destination).await {
+                Ok(existing) => {
+                    attrs.permissions = existing.permissions.map(|mode| mode & 0o777);
+                    // Resolve an existing link before replacing the file it points to.
+                    resolved = self.session.canonicalize(destination).await?;
+                    resolved.as_str()
+                }
+                Err(SftpProtocolError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
+                    destination
+                }
+                Err(err) => return Err(err.into()),
             }
-            Err(SftpProtocolError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
-                destination.to_owned()
-            }
-            Err(err) => return Err(err.into()),
+        } else {
+            destination
         };
         let parent = destination.rfind('/').map_or("", |i| &destination[..=i]);
         let temp = format!("{parent}.termledge-{}.part", uuid::Uuid::new_v4());
@@ -388,9 +441,13 @@ impl SftpClient {
             let closed = file.close().await;
             let count = copied?;
             closed?;
+            // SFTP v3 RENAME refuses an existing target, unlike the POSIX extension.
+            if !replace && self.remote_destination(destination).await? != Destination::Vacant {
+                return Err(SftpError::Other("Destination already exists".into()));
+            }
             check_cancel_and_pause(cancel, pause).await?;
-            if !self.session.posix_rename(&temp, &destination).await? {
-                self.session.rename(&temp, &destination).await?;
+            if !replace || !self.session.posix_rename(&temp, destination).await? {
+                self.session.rename(&temp, destination).await?;
             }
             Ok(count)
         }
@@ -416,7 +473,24 @@ impl SftpClient {
     where
         F: FnMut(u64, u64) + Send,
     {
-        check_cancel_and_pause(&cancel, &pause).await?;
+        self.download_with_options(
+            remote_path,
+            local_path,
+            TransferOptions { cancel: &cancel, pause: &pause, replace: true },
+            on_progress,
+        )
+        .await
+    }
+
+    pub(crate) async fn download_with_options(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        options: TransferOptions<'_>,
+        on_progress: impl FnMut(u64, u64) + Send,
+    ) -> Result<u64, SftpError> {
+        let TransferOptions { cancel, pause, replace } = options;
+        check_cancel_and_pause(cancel, pause).await?;
 
         let mut remote_file = self.session.open(remote_path).await?;
         let total = if is_virtual_path(Path::new(remote_path)) {
@@ -434,6 +508,7 @@ impl SftpClient {
         };
         let resolved;
         let local_path = match tokio::fs::symlink_metadata(local_path).await {
+            Ok(_) if !replace => return Err(SftpError::Other("Destination already exists".into())),
             Ok(meta) if meta.is_symlink() => {
                 resolved = tokio::fs::canonicalize(local_path).await?;
                 resolved.as_path()
@@ -466,8 +541,8 @@ impl SftpClient {
             &mut remote_file,
             &mut local,
             total,
-            &cancel,
-            &pause,
+            cancel,
+            pause,
             on_progress,
         )
         .await;
@@ -481,8 +556,13 @@ impl SftpClient {
         if let Some(mode) = permissions {
             tokio::fs::set_permissions(&temp, mode).await?;
         }
-        check_cancel_and_pause(&cancel, &pause).await?;
-        temp.persist(local_path).map_err(|err| err.error)?;
+        check_cancel_and_pause(cancel, pause).await?;
+        if replace {
+            temp.persist(local_path)
+        } else {
+            temp.persist_noclobber(local_path)
+        }
+        .map_err(|err| err.error)?;
         Ok(transferred)
     }
 }
@@ -757,6 +837,12 @@ pub(crate) mod test_support {
             })
         }
 
+        async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
+            let meta = std::fs::symlink_metadata(self.resolve_fs_path(&path))
+                .map_err(Self::map_io_err)?;
+            Ok(Attrs { id, attrs: FileAttributes::from(&meta) })
+        }
+
         async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
             let key = String::from_utf8_lossy(handle.as_bytes()).into_owned();
             let file = self.open_files.get(&key).ok_or(StatusCode::Failure)?;
@@ -889,6 +975,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_transfers_preserve_files_created_while_streaming() {
+        let remote = TempDir::new().unwrap();
+        let local = TempDir::new().unwrap();
+        let client = test_support::spawn_test_client(remote.path(), Duration::ZERO).await;
+        let idle = AtomicBool::new(false);
+        for upload in [false, true] {
+            let (src, dst) = if upload {
+                (local.path().join("src"), remote.path().join("dst"))
+            } else {
+                (remote.path().join("src"), local.path().join("dst"))
+            };
+            std::fs::write(&src, b"incoming").unwrap();
+            let options = TransferOptions { cancel: &idle, pause: &idle, replace: false };
+            let create_target = |done: u64, _: u64| {
+                if done == 0 {
+                    std::fs::write(&dst, b"created during transfer").unwrap();
+                }
+            };
+            let result = if upload {
+                client.upload_with_options(&src, "/dst", options, create_target).await
+            } else {
+                client.download_with_options("/src", &dst, options, create_target).await
+            };
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(dst).unwrap(), b"created during transfer");
+        }
+    }
+
+    #[tokio::test]
     async fn growing_sources_can_exceed_the_initial_size() {
         let idle = AtomicBool::new(false);
         for size in [0, 3] {
@@ -961,7 +1076,13 @@ mod tests {
         std::fs::write(&path, b"original").unwrap();
         let idle = AtomicBool::new(false);
         let result = client
-            .upload_stream(&b"short"[..], 30, "/data", &idle, &idle, |_, _| {})
+            .upload_stream(
+                &b"short"[..],
+                30,
+                "/data",
+                TransferOptions { cancel: &idle, pause: &idle, replace: true },
+                |_, _| {},
+            )
             .await;
         assert!(result.is_err());
         assert_eq!(std::fs::read(path).unwrap(), b"original");

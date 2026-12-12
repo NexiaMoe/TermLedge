@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Theme, ThemeTouchArea } from "theme.slint";
 import { Icons } from "icons.slint";
 import { ThemeSwatch } from "types.slint";
 import { Button, Card, IconButton, Keycap, Label, Rule, SegmentedControl, Select, SettingRow, SliderBar, Stepper, Switch, TextField } from "controls.slint";
@@ -11,6 +11,9 @@ import { SyncSettingsPage } from "sync.slint";
 export global Settings {
     // 0=General, 1=Appearance, 2=Terminal, 3=Hosts, 4=File Transfer, 5=Tunnels, 6=Vault, 7=Sync, 8=Keyboard
     in-out property <int> category: 1;
+    changed category => {
+        if Shell.overlay == 3 { Theme.preview-id = ""; }
+    }
 
     // Appearance
     // 0=System, 1=Light, 2=Dark. The host resolves System and sets Theme.dark.
@@ -41,7 +44,7 @@ export global Settings {
     // Updates
     // Query GitHub releases for a newer version on startup.
     in-out property <bool> auto-check-updates: true;
-    in property <string> current-version: "0.1.1";
+    in property <string> current-version;
     // Tag of the newest release (without the leading "v"). Empty until a check finds one.
     in property <string> update-latest-version;
     // Result of the last check, e.g. "Up to date" or "v0.2.0 available". Empty hides it.
@@ -59,7 +62,7 @@ export global Settings {
     // wave when a command fails. Durations are seconds; 0 keeps the alert until the next input.
     in-out property <bool> terminal-alert-question: true;
     in-out property <bool> terminal-alert-error: true;
-    // 0=Slow, 1=Normal, 2=Fast. Also written to Shell.alert-speed for the tab bar.
+    // 0=Slow, 1=Normal, 2=Fast, 3=Still. Also written to Shell.alert-speed for the tab bar.
     in-out property <int> terminal-alert-speed: 1;
     in-out property <int> terminal-alert-question-secs: 10;
     in-out property <int> terminal-alert-error-secs: 10;
@@ -179,7 +182,8 @@ component ThemeTile inherits Rectangle {
         font-weight: root.swatch.active ? 600 : 400;
     }
 
-    touch := TouchArea {
+    touch := ThemeTouchArea {
+        theme-id: root.swatch.id;
         clicked => {
             root.clicked();
         }
@@ -197,6 +201,7 @@ component AppearancePage inherits VerticalLayout {
             options: ["System", "Light", "Dark"];
             current: Settings.theme-mode;
             selected(index) => {
+                Theme.preview-id = "";
                 Settings.theme-mode = index;
                 if (index != 0) {
                     Theme.dark = index == 2;
@@ -644,7 +649,7 @@ component TerminalPage inherits VerticalLayout {
         }
 
         Label {
-            text: "Yellow pulse while a prompt waits for input";
+            text: "Waiting for input";
             color: Theme.text-2;
         }
     }
@@ -670,15 +675,15 @@ component TerminalPage inherits VerticalLayout {
         }
 
         Label {
-            text: "Slow red pulse when a command fails";
+            text: "Command failed";
             color: Theme.text-2;
         }
     }
 
     if Settings.show-terminal-progress && (Settings.terminal-alert-question || Settings.terminal-alert-error): SettingRow {
-        label: "Alert speed";
+        label: "Alert motion";
         SegmentedControl {
-            options: ["Slow", "Normal", "Fast"];
+            options: ["Slow", "Normal", "Fast", "Still"];
             current: Settings.terminal-alert-speed;
             selected(index) => {
                 Settings.terminal-alert-speed = index;
@@ -698,11 +703,12 @@ component HostsPage inherits VerticalLayout {
                 Settings.import-ssh-config();
             }
         }
-
-        if Settings.import-status != "": Label {
-            text: Settings.import-status;
-            color: Theme.text-2;
-        }
+    }
+    if Settings.import-status != "": Text {
+        text: Settings.import-status;
+        color: Theme.text-2;
+        font-size: 13px;
+        wrap: word-wrap;
     }
 
     Rule { }
@@ -937,6 +943,12 @@ component KeyboardSettingsPage inherits VerticalLayout {
         action: "New Tab";
         mac-keys: "⌘T";
         other-keys: "Ctrl+Shift+T";
+    }
+
+    ShortcutRow {
+        action: "Previous / Next Tab";
+        mac-keys: "⇧⌘[ / ⇧⌘]";
+        other-keys: "Ctrl+Shift+← / →";
     }
 
     ShortcutRow {

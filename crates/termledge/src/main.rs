@@ -17,7 +17,7 @@ use termledge_ssh::client::SshConnectConfig;
 use termledge_ssh::dialer::parse_user_host_port;
 use termledge_ui::{
     AppWindow, FileExplorer, FileTransfer, HostsHome, Overlays, Settings, Shell, Snippets,
-    SyncState, Tunnels, Vault as VaultUi, Workspace,
+    SyncState, Theme, Tunnels, Vault as VaultUi, Workspace,
 };
 use termledge_vault::{Vault, keychain};
 
@@ -247,24 +247,6 @@ fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                     if !overlay_open {
                         c.borrow_mut().request_toggle_broadcast(&a);
                         return true;
-                    }
-                }
-                "c" if !shift || cfg!(not(target_os = "macos")) => {
-                    if !overlay_open {
-                        let st = c.borrow();
-                        if !st.active_pane_find_open() || st.active_pane_has_selection() {
-                            st.copy_active_selection();
-                            return true;
-                        }
-                    }
-                }
-                "v" if !shift || cfg!(not(target_os = "macos")) => {
-                    if !overlay_open {
-                        let st = c.borrow();
-                        if !st.active_pane_find_open() {
-                            st.paste_to_active_pane();
-                            return true;
-                        }
                     }
                 }
                 "b" => {
@@ -884,6 +866,14 @@ fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
 
     let w = app.as_weak();
     let c = ctrl.clone();
+    app.global::<Theme>().on_refresh_palette(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow().sync_theme_to_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
     s.on_set_theme_mode(move |mode| {
         if let Some(a) = w.upgrade() {
             let mut st = c.borrow_mut();
@@ -1194,7 +1184,7 @@ fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     let w = app.as_weak();
     let c = ctrl.clone();
     s.on_set_terminal_alert_speed(move |speed| {
-        let clamped = speed.clamp(0, 2);
+        let clamped = speed.clamp(0, 3);
         let mut st = c.borrow_mut();
         st.settings.terminal_alert_speed = clamped as u8;
         st.save_settings();
@@ -1346,6 +1336,9 @@ fn wire_overlays(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                 );
             } else {
                 match id_s {
+                    "act:new-tab" => {
+                        st.open_hosts_tab();
+                    }
                     "act:new-local" => {
                         st.open_local_tab(None, None);
                     }
@@ -1601,6 +1594,16 @@ fn wire_file_transfer(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
             let mut st = c.borrow_mut();
             st.ft_download_file(remote_path.as_str());
             st.sync_file_transfer_ui(&a);
+        }
+    });
+
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    ft.on_resolve_conflict(move |action| {
+        if let Some(a) = w.upgrade() {
+            let mut st = c.borrow_mut();
+            st.ft_resolve_conflict(action.as_str());
+            st.ft_sync_pending(&a);
         }
     });
 

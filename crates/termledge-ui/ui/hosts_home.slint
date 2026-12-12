@@ -2,22 +2,27 @@ import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { HostCardItem, HostGroupItem } from "types.slint";
-import { Button, Icon, IconButton, Label, TextField } from "controls.slint";
+import { Button, Icon, IconButton, Keycap, Label, TextField } from "controls.slint";
+import { Shell } from "chrome.slint";
 import { Settings } from "settings.slint";
 
 export global HostsHome {
     in-out property <string> filter;
     // Already filtered, and ordered so that hosts of one folder are adjacent.
     in property <[HostCardItem]> hosts;
-    // Saved servers in the workspace before filtering.
+    // Saved hosts in the workspace before filtering.
     in property <int> total-host-count;
     // false = List, true = Grid. The page flips it on click; the host persists it.
     in-out property <bool> grid-view;
     // The same hosts as `hosts`, split into folders for the Grid view.
     in property <[HostGroupItem]> host-groups;
+    // Kept together when the host model is regrouped by a workspace sync.
+    in-out property <int> selected;
+    in-out property <int> group-index;
+    in-out property <int> group-start;
 
     callback filter-changed(string);
-    // (host id, true when Cmd/Ctrl was held: open in a split instead of this tab)
+    // (host id, true when Cmd/Ctrl was held: keep the launcher open)
     callback connect-host(string, bool);
     callback edit-host(string);
     callback add-server();
@@ -25,18 +30,17 @@ export global HostsHome {
     callback set-grid-view(bool);
 }
 
-component HostCard inherits Rectangle {
+component HostSurface inherits Rectangle {
     in property <HostCardItem> host;
+    in property <bool> selected;
     property <bool> modifier-held;
 
-    height: 46px;
     border-radius: 8px;
-    // Opaque: a chrome tile on the canvas. Translucent: a faint neutral overlay with the same
-    // direction of contrast (lighter in Dark, darker in Light), so the card never stacks a second
-    // palette tint over the page's single `window-opacity` layer.
     background: Theme.translucent ? Theme.selected : Theme.chrome-solid;
 
-    accessible-role: button;
+    accessible-role: list-item;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
     accessible-label: (root.host.env-label != "" ? root.host.name + ", " + root.host.env-label : root.host.name) + ", " + root.host.detail;
     accessible-action-default => {
         HostsHome.connect-host(root.host.id, false);
@@ -45,8 +49,9 @@ component HostCard inherits Rectangle {
     Rectangle {
         border-radius: 8px;
         border-width: 1px;
-        border-color: Theme.hairline;
-        background: touch.pressed ? Theme.pressed : touch.has-hover || edit.has-hover ? Theme.hover : transparent;
+        border-color: root.selected ? Theme.accent : Theme.hairline;
+        background: touch.pressed ? Theme.pressed : root.selected ? Theme.accent-soft
+            : touch.has-hover || edit.has-hover ? Theme.hover : transparent;
     }
 
     touch := TouchArea {
@@ -60,6 +65,23 @@ component HostCard inherits Rectangle {
         }
     }
 
+    @children
+
+    edit := IconButton {
+        x: parent.width - self.width - 8px;
+        y: HostsHome.grid-view ? 8px : (parent.height - self.height) / 2;
+        icon: Icons.edit;
+        icon-size: 14px;
+        rest-color: Theme.text-3;
+        label: "Edit " + root.host.name;
+        clicked => {
+            HostsHome.edit-host(root.host.id);
+        }
+    }
+}
+
+component HostCard inherits HostSurface {
+    height: 46px;
     HorizontalLayout {
         padding-left: 14px;
         padding-right: 48px;
@@ -107,21 +129,11 @@ component HostCard inherits Rectangle {
             }
         }
     }
-
-    edit := IconButton {
-        x: parent.width - 38px;
-        icon: Icons.edit;
-        icon-size: 14px;
-        rest-color: Theme.text-3;
-        label: "Edit " + root.host.name;
-        clicked => {
-            HostsHome.edit-host(root.host.id);
-        }
-    }
 }
 
 component HostRow inherits Rectangle {
     in property <HostCardItem> host;
+    in property <bool> selected;
     // Empty when the host continues the folder of the row above.
     in property <string> heading;
     in property <length> content-x;
@@ -145,45 +157,13 @@ component HostRow inherits Rectangle {
         y: root.heading-height;
         width: root.content-width;
         host: root.host;
+        selected: root.selected;
     }
 }
 
-component HostGridCard inherits Rectangle {
-    in property <HostCardItem> host;
-    property <bool> modifier-held;
+component HostGridCard inherits HostSurface {
     property <length> pad: 12px;
     property <length> tile-size: 30px;
-
-    height: 96px;
-    border-radius: 8px;
-    // Opaque: a chrome tile on the canvas. Translucent: a faint neutral overlay with the same
-    // direction of contrast (lighter in Dark, darker in Light), so the card never stacks a second
-    // palette tint over the page's single `window-opacity` layer.
-    background: Theme.translucent ? Theme.selected : Theme.chrome-solid;
-
-    accessible-role: button;
-    accessible-label: (root.host.env-label != "" ? root.host.name + ", " + root.host.env-label : root.host.name) + ", " + root.host.detail;
-    accessible-action-default => {
-        HostsHome.connect-host(root.host.id, false);
-    }
-
-    Rectangle {
-        border-radius: 8px;
-        border-width: 1px;
-        border-color: Theme.hairline;
-        background: touch.pressed ? Theme.pressed : touch.has-hover || edit.has-hover ? Theme.hover : transparent;
-    }
-
-    touch := TouchArea {
-        pointer-event(event) => {
-            if (event.kind == PointerEventKind.down) {
-                root.modifier-held = event.modifiers.control || event.modifiers.meta;
-            }
-        }
-        clicked => {
-            HostsHome.connect-host(root.host.id, root.modifier-held);
-        }
-    }
 
     // OS / protocol glyph on a small matte tile.
     Rectangle {
@@ -240,18 +220,6 @@ component HostGridCard inherits Rectangle {
         font-size: 12px;
         font-family: Settings.font-family;
     }
-
-    edit := IconButton {
-        x: parent.width - self.width - 8px;
-        y: 8px;
-        icon: Icons.edit;
-        icon-size: 14px;
-        rest-color: Theme.text-3;
-        label: "Edit " + root.host.name;
-        clicked => {
-            HostsHome.edit-host(root.host.id);
-        }
-    }
 }
 
 // One folder of the Grid view: its heading (when it has one) above a wrapped grid of cards.
@@ -259,6 +227,9 @@ component HostGridGroup inherits Rectangle {
     in property <HostGroupItem> group;
     in property <int> columns: 1;
     in property <length> gap: 10px;
+    in property <int> selected-index;
+    in property <int> reveal-request;
+    callback reveal(length, length);
 
     property <length> heading-height: root.group.heading != "" ? 34px : 0px;
     property <length> card-height: 96px;
@@ -267,6 +238,18 @@ component HostGridGroup inherits Rectangle {
 
     // The trailing gap keeps the next folder's heading off the last row.
     height: root.heading-height + root.rows * (root.card-height + root.gap);
+
+    function show-selection() {
+        if (root.selected-index >= 0) {
+            let row = floor(root.selected-index / root.columns);
+            let top = root.y + root.heading-height + row * (root.card-height + root.gap);
+            root.reveal(row == 0 ? root.y : top, top + root.card-height);
+        }
+    }
+
+    init => { root.show-selection(); }
+    changed reveal-request => { root.show-selection(); }
+    changed y => { root.show-selection(); }
 
     if root.group.heading != "": Label {
         x: 2px;
@@ -285,6 +268,7 @@ component HostGridGroup inherits Rectangle {
         width: root.card-width;
         height: root.card-height;
         host: host;
+        selected: i == root.selected-index;
     }
 }
 
@@ -399,6 +383,64 @@ component HostList inherits Rectangle {
     property <length> content-x: (root.width - root.content-width) / 2;
     property <length> grid-gap: 10px;
     property <int> grid-columns: root.content-width >= 720px ? 3 : root.content-width >= 460px ? 2 : 1;
+    property <int> count: HostsHome.hosts.length;
+    property <int> selected <=> HostsHome.selected;
+    property <int> group-index <=> HostsHome.group-index;
+    property <int> group-start <=> HostsHome.group-start;
+    property <int> reveal-request;
+    property <bool> navigating;
+    property <int> overlay: Shell.overlay;
+
+    changed grid-columns => { root.reveal-request += 1; }
+    changed height => { root.reveal-request += 1; }
+    changed selected => { root.reveal-request += 1; }
+    changed group-index => { root.reveal-request += 1; }
+    changed group-start => { root.reveal-request += 1; }
+    changed overlay => {
+        if (root.overlay == 0) { search.focus-input(); }
+    }
+
+    function reset-selection() {
+        root.selected = 0;
+        root.group-index = 0;
+        root.group-start = 0;
+        root.navigating = false;
+        root.reveal-request += 1;
+    }
+
+    function clear-filter() {
+        HostsHome.filter = "";
+        HostsHome.filter-changed("");
+        root.reset-selection();
+        search.focus-input();
+    }
+
+    // Folders start new grid rows. Keep the flat list index and the current folder's
+    // start together so crossing a short last row never skips the next folder.
+    function move(forward: bool, columns: int) {
+        let index = root.selected - root.group-start;
+        let column = mod(index, columns);
+        let size = HostsHome.host-groups[root.group-index].hosts.length;
+        if (forward) {
+            if (index - column + columns < size) {
+                root.selected = root.group-start + min(index + columns, size - 1);
+            } else if (root.group-index + 1 < HostsHome.host-groups.length) {
+                root.group-start += size;
+                root.group-index += 1;
+                root.selected = root.group-start + min(column, HostsHome.host-groups[root.group-index].hosts.length - 1);
+            }
+        } else if (index >= columns) {
+            root.selected -= columns;
+        } else if (root.group-index > 0) {
+            root.group-index -= 1;
+            let previous = HostsHome.host-groups[root.group-index].hosts.length;
+            root.group-start -= previous;
+            let last-row = floor((previous - 1) / columns) * columns;
+            root.selected = root.group-start + min(last-row + column, previous - 1);
+        }
+        root.navigating = true;
+        root.reveal-request += 1;
+    }
 
     HorizontalLayout {
         x: root.content-x;
@@ -406,23 +448,51 @@ component HostList inherits Rectangle {
         width: root.content-width;
         height: 30px;
         spacing: 8px;
-        TextField {
+        FocusScope {
             horizontal-stretch: 1;
-            text <=> HostsHome.filter;
-            placeholder: "Search servers...";
-            label: "Search servers";
-            icon: Icons.search;
-            has-icon: true;
-            init => {
-                self.focus-input();
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
+            capture-key-pressed(event) => {
+                if (event.text == Key.Escape && HostsHome.filter != "") {
+                    root.clear-filter();
+                    return accept;
+                }
+                if (root.count == 0) {
+                    return reject;
+                }
+                if (event.text == Key.Return) {
+                    HostsHome.connect-host(HostsHome.hosts[root.selected].id, event.modifiers.control || event.modifiers.meta);
+                    return accept;
+                }
+                if (event.modifiers.shift || event.modifiers.control || event.modifiers.meta || event.modifiers.alt) {
+                    return reject;
+                }
+                if (event.text == Key.UpArrow || event.text == Key.DownArrow) {
+                    root.move(event.text == Key.DownArrow, HostsHome.grid-view ? root.grid-columns : 1);
+                    return accept;
+                }
+                // Keep left/right available for editing until vertical navigation starts.
+                if (HostsHome.grid-view && (HostsHome.filter == "" || root.navigating)
+                    && (event.text == Key.LeftArrow || event.text == Key.RightArrow)) {
+                    root.move(event.text == Key.RightArrow, 1);
+                    return accept;
+                }
+                return reject;
             }
-            edited(text) => {
-                HostsHome.filter-changed(text);
-            }
-            // Enter connects to the first match.
-            accepted => {
-                if (HostsHome.hosts.length > 0) {
-                    HostsHome.connect-host(HostsHome.hosts[0].id, false);
+
+            search := TextField {
+                width: parent.width;
+                text <=> HostsHome.filter;
+                placeholder: "Search hosts";
+                label: "Search hosts";
+                icon: Icons.search;
+                has-icon: true;
+                init => {
+                    self.focus-input();
+                }
+                edited(text) => {
+                    HostsHome.filter-changed(text);
+                    root.reset-selection();
                 }
             }
         }
@@ -437,7 +507,7 @@ component HostList inherits Rectangle {
         }
 
         Button {
-            text: "+ Add server";
+            text: "Add host";
             kind: 1;
             clicked => {
                 HostsHome.add-server();
@@ -445,18 +515,22 @@ component HostList inherits Rectangle {
         }
     }
 
-    if !HostsHome.grid-view: ListView {
+    if !HostsHome.grid-view && root.count > 0: ListView {
         y: 70px;
         height: max(0px, root.height - self.y);
+        property <int> reveal-request: root.reveal-request;
+        init => { self.ensure-row-visible(root.selected, ScrollBehavior.instant); }
+        changed reveal-request => { self.ensure-row-visible(root.selected, ScrollBehavior.instant); }
         for host[i] in HostsHome.hosts: HostRow {
             host: host;
+            selected: i == root.selected;
             heading: i > 0 && HostsHome.hosts[i - 1].folder == host.folder ? "" : host.folder != "" ? host.folder : i > 0 ? "Ungrouped" : "";
             content-x: root.content-x;
             content-width: root.content-width;
         }
     }
 
-    if HostsHome.grid-view && HostsHome.hosts.length > 0: grid-scroll := ScrollView {
+    if HostsHome.grid-view && root.count > 0: grid-scroll := ScrollView {
         y: 70px;
         height: max(0px, root.height - self.y);
         content-width: self.visible-width;
@@ -467,78 +541,67 @@ component HostList inherits Rectangle {
             alignment: start;
             // The last row breathes above the page edge.
             padding-bottom: 14px;
-            for group in HostsHome.host-groups: HostGridGroup {
+            for group[g] in HostsHome.host-groups: HostGridGroup {
                 group: group;
                 columns: root.grid-columns;
                 gap: root.grid-gap;
+                selected-index: g == root.group-index ? root.selected - root.group-start : -1;
+                reveal-request: g == root.group-index ? root.reveal-request : -1;
+                reveal(top, bottom) => {
+                    if (top < -grid-scroll.content-y) {
+                        grid-scroll.content-y = -top;
+                    } else if (bottom > grid-scroll.visible-height - grid-scroll.content-y) {
+                        grid-scroll.content-y = grid-scroll.visible-height - bottom;
+                    }
+                }
             }
         }
     }
 
-    if HostsHome.hosts.length == 0: Label {
+    if root.count == 0: HorizontalLayout {
         y: 70px;
-        height: 96px;
-        text: "No hosts match";
-        color: Theme.text-2;
-        horizontal-alignment: center;
+        height: 72px;
+        alignment: center;
+        cross-axis-alignment: center;
+        spacing: 12px;
+        Label {
+            text: "No matching hosts";
+            color: Theme.text-2;
+        }
+        Button {
+            text: "Clear search";
+            clicked => { root.clear-filter(); }
+        }
     }
 }
 
-component FirstServer inherits Rectangle {
-    VerticalLayout {
+component FirstHost inherits VerticalLayout {
+    callback import-config;
+    alignment: center;
+    padding: 24px;
+    spacing: 16px;
+    Label {
+        text: "Add your first host";
+        font-size: 18px;
+        font-weight: 600;
+        horizontal-alignment: center;
+    }
+
+    HorizontalLayout {
         alignment: center;
-        padding: 24px;
         spacing: 8px;
-        HorizontalLayout {
-            alignment: center;
-            Icon {
-                source: Icons.ssh-host;
-                size: 32px;
-                colorize: Theme.text-3;
-            }
+        Button {
+            text: "Add host";
+            kind: 1;
+            clicked => { HostsHome.add-server(); }
         }
-
-        Rectangle {
-            height: 4px;
+        Button {
+            text: "Import ~/.ssh/config";
+            clicked => { root.import-config(); }
         }
-
-        Text {
-            text: "Add your first server";
-            color: Theme.text;
-            font-size: 18px;
-            font-weight: 600;
-            horizontal-alignment: center;
-        }
-
-        Text {
-            text: "Connect via SSH or serial, or start a local shell.";
-            color: Theme.text-2;
-            font-size: 13px;
-            horizontal-alignment: center;
-            wrap: word-wrap;
-        }
-
-        Rectangle {
-            height: 8px;
-        }
-
-        HorizontalLayout {
-            alignment: center;
-            spacing: 8px;
-            Button {
-                text: "Add your first server";
-                kind: 1;
-                clicked => {
-                    HostsHome.add-server();
-                }
-            }
-
-            Button {
-                text: "Local terminal";
-                clicked => {
-                    HostsHome.open-local-terminal();
-                }
-            }
+        Button {
+            text: "Local terminal";
+            clicked => { HostsHome.open-local-terminal(); }
         }
     }
 }
@@ -548,9 +611,57 @@ export component HostsHomePage inherits Rectangle {
     background: Theme.canvas;
     border-radius: Theme.islands ? 10px : 0px;
     border-width: Theme.islands ? 1px : 0px;
-    border-color: Theme.hairline;
+    border-color: Theme.frame-border;
     clip: true;
 
-    if HostsHome.total-host-count == 0: FirstServer { }
-    if HostsHome.total-host-count > 0: HostList { }
+    property <bool> imported-here;
+    property <bool> show-status: root.imported-here && Settings.import-status != "";
+
+    VerticalLayout {
+        if HostsHome.total-host-count == 0: FirstHost {
+            vertical-stretch: 1;
+            import-config => {
+                root.imported-here = true;
+                Settings.import-ssh-config();
+            }
+        }
+        if HostsHome.total-host-count > 0: HostList {
+            vertical-stretch: 1;
+        }
+
+        if root.show-status: HorizontalLayout {
+            padding-left: 24px;
+            padding-right: 16px;
+            padding-bottom: 8px;
+            cross-axis-alignment: center;
+            spacing: 8px;
+            Text {
+                horizontal-stretch: 1;
+                text: Settings.import-status;
+                color: Theme.text-2;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            IconButton {
+                icon: Icons.close;
+                label: "Dismiss import status";
+                clicked => { root.imported-here = false; }
+            }
+        }
+
+        if !root.show-status && HostsHome.hosts.length > 0: HorizontalLayout {
+            height: 34px;
+            alignment: center;
+            cross-axis-alignment: center;
+            spacing: 6px;
+            Keycap { text: "↑↓"; }
+            Label { text: "Select"; color: Theme.text-2; font-size: 12px; }
+            Rectangle { width: 6px; }
+            Keycap { text: "Enter"; }
+            Label { text: "Connect"; color: Theme.text-2; font-size: 12px; }
+            Rectangle { width: 6px; }
+            Keycap { text: Shell.platform == 0 ? "⌘Enter" : "Ctrl+Enter"; }
+            Label { text: "New tab"; color: Theme.text-2; font-size: 12px; }
+        }
+    }
 }

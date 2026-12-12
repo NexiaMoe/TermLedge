@@ -1,4 +1,8 @@
 export global Theme {
+    in-out property <string> preview-id;
+    callback refresh-palette();
+    changed preview-id => { self.refresh-palette(); }
+
     in-out property <bool> dark: true;
     // 0=Slate, 1=Midnight, 2=Forest, 3=Charcoal, 4=Espresso, 5=Plum. Tints apply to the dark palette only.
     in-out property <int> window-tint: 0;
@@ -41,14 +45,10 @@ export global Theme {
     out property <color> raised: use-custom-palette ? palette-raised : dark ? tint-raised(window-tint) : #FFFFFF;
     out property <color> backdrop-solid: use-custom-palette ? palette-backdrop : dark ? tint-backdrop(window-tint) : #E2E4E8;
 
-    // Shell surfaces follow the window opacity setting. Every pixel of a translucent window
-    // gets exactly one tinted layer at `window-opacity`, so the OS blur reads as frosted glass:
-    // - Flush: the window is clear and the top bar, sidebar and panes each paint one surface.
-    // - Islands: a faint `gutter` tint spans the whole window (top bar and gaps between cards),
-    //   and the cards' own alpha is reduced so card over gutter still totals `window-opacity`:
-    //   1 - (1 - gutter)(1 - surface) = window-opacity.
+    // The Islands frame carries the title bar and the gaps between panes. Compensate
+    // the panes above it so 1 - (1 - gutter)(1 - surface) still equals window-opacity.
     out property <bool> translucent: window-opacity < 1;
-    out property <float> gutter-alpha: translucent && islands ? window-opacity * 0.25 : 0;
+    out property <float> gutter-alpha: translucent && islands ? window-opacity * 0.85 : 0;
     out property <float> surface-alpha: gutter-alpha > 0 ? 1 - (1 - window-opacity) / (1 - gutter-alpha) : window-opacity;
     out property <color> chrome: chrome-solid.with-alpha(surface-alpha);
     out property <color> canvas: canvas-solid.with-alpha(surface-alpha);
@@ -60,6 +60,8 @@ export global Theme {
 
     out property <color> hairline: dark ? #FFFFFF14 : #0000001A;
     out property <color> border: dark ? #FFFFFF24 : #00000026;
+    out property <color> frame-border: gutter-alpha > 0 ? border : hairline;
+    out property <color> frame-text: gutter-alpha > 0 ? text.with-alpha(0.86) : text-2;
     out property <color> hover: dark ? #FFFFFF0D : #0000000A;
     out property <color> pressed: dark ? #FFFFFF1A : #00000014;
     out property <color> selected: dark ? #FFFFFF14 : #00000012;
@@ -81,4 +83,16 @@ export global Theme {
     out property <color> shadow: dark ? #00000073 : #00000033;
 
     out property <[color]> badge-colors: [#D4845A, #5B9BF8, #3DB8A5, #E66A9E, #9D7FE8, #9BA1AB];
+}
+
+export component ThemeTouchArea inherits TouchArea {
+    in property <string> theme-id;
+
+    changed has-hover => {
+        if self.has-hover {
+            Theme.preview-id = root.theme-id;
+        } else if Theme.preview-id == root.theme-id {
+            Theme.preview-id = "";
+        }
+    }
 }
