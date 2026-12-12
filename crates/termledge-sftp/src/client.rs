@@ -334,7 +334,11 @@ impl SftpClient {
     {
         check_cancel_and_pause(&cancel, &pause).await?;
         let local = tokio::fs::File::open(local_path).await?;
-        let total = local.metadata().await?.len();
+        let total = if is_virtual_path(local_path) {
+            0
+        } else {
+            local.metadata().await?.len()
+        };
         self.upload_stream(local, total, remote_path, &cancel, &pause, on_progress)
             .await
     }
@@ -415,14 +419,18 @@ impl SftpClient {
         check_cancel_and_pause(&cancel, &pause).await?;
 
         let mut remote_file = self.session.open(remote_path).await?;
-        let total = match remote_file.metadata().await {
-            Ok(meta) => meta.size,
-            Err(_) => self
-                .session
-                .metadata(remote_path)
-                .await
-                .ok()
-                .and_then(|m| m.size),
+        let total = if is_virtual_path(Path::new(remote_path)) {
+            None
+        } else {
+            match remote_file.metadata().await {
+                Ok(meta) => meta.size,
+                Err(_) => self
+                    .session
+                    .metadata(remote_path)
+                    .await
+                    .ok()
+                    .and_then(|m| m.size),
+            }
         };
         let resolved;
         let local_path = match tokio::fs::symlink_metadata(local_path).await {
@@ -439,9 +447,22 @@ impl SftpClient {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         tokio::fs::create_dir_all(parent).await?;
-        let (file, temp) = tempfile::NamedTempFile::new_in(parent)?.into_parts();
+        let permissions = match tokio::fs::metadata(local_path).await {
+            Ok(meta) => Some(meta.permissions()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".termledge-");
+        #[cfg(unix)]
+        if permissions.is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            // Use the same creation mode and umask as File::create for new downloads.
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let (file, temp) = builder.tempfile_in(parent)?.into_parts();
         let mut local = tokio::fs::File::from_std(file);
-        let transferred = copy_stream(
+        let copied = copy_stream(
             &mut remote_file,
             &mut local,
             total,
@@ -449,17 +470,26 @@ impl SftpClient {
             &pause,
             on_progress,
         )
-        .await?;
-        remote_file.close().await?;
-        local.flush().await?;
-        if let Ok(meta) = tokio::fs::metadata(local_path).await {
-            local.set_permissions(meta.permissions()).await?;
-        }
+        .await;
+        // Drain outstanding writes before TempPath can remove a cancelled download.
+        let flushed = local.flush().await;
         drop(local);
+        let closed = remote_file.close().await;
+        let transferred = copied?;
+        flushed?;
+        closed?;
+        if let Some(mode) = permissions {
+            tokio::fs::set_permissions(&temp, mode).await?;
+        }
         check_cancel_and_pause(&cancel, &pause).await?;
         temp.persist(local_path).map_err(|err| err.error)?;
         Ok(transferred)
     }
+}
+
+// Linux virtual files can report zero or a page size unrelated to their contents.
+fn is_virtual_path(path: &Path) -> bool {
+    path.starts_with("/proc") || path.starts_with("/sys")
 }
 
 async fn copy_stream(
@@ -483,9 +513,9 @@ async fn copy_stream(
         transferred += n as u64;
         on_progress(transferred, total.unwrap_or(0).max(transferred));
     }
-    if total.is_some_and(|expected| transferred != expected) {
+    if total.is_some_and(|expected| transferred < expected) {
         return Err(SftpError::Other(
-            "Source size changed during transfer".into(),
+            "Source ended before its advertised size".into(),
         ));
     }
     Ok(transferred)
@@ -856,6 +886,71 @@ mod tests {
         }
         client.write_all("/data", b"replacement").await.unwrap();
         assert_eq!(std::fs::read(remote_path).unwrap(), b"replacement");
+    }
+
+    #[tokio::test]
+    async fn growing_sources_can_exceed_the_initial_size() {
+        let idle = AtomicBool::new(false);
+        for size in [0, 3] {
+            let mut output = Vec::new();
+            let copied = copy_stream(
+                &mut &b"appended"[..],
+                &mut output,
+                Some(size),
+                &idle,
+                &idle,
+                |done, total| assert!(done <= total),
+            )
+            .await
+            .unwrap();
+            assert_eq!(copied, 8);
+            assert_eq!(output, b"appended");
+        }
+    }
+
+    #[tokio::test]
+    async fn virtual_files_have_no_fixed_download_length() {
+        let remote = TempDir::new().unwrap();
+        let local = TempDir::new().unwrap();
+        let client = test_support::spawn_test_client(remote.path(), Duration::ZERO).await;
+        let idle = Arc::new(AtomicBool::new(false));
+        for path in ["/proc/status", "/sys/state"] {
+            client.write_all(path, b"active").await.unwrap();
+            let target = local.path().join("data");
+            let mut progress = Vec::new();
+            client
+                .download_file(path, &target, idle.clone(), idle.clone(), |done, total| {
+                    progress.push((done, total))
+                })
+                .await
+                .unwrap();
+            assert_eq!(progress.first(), Some(&(0, 0)));
+            assert_eq!(std::fs::read(target).unwrap(), b"active");
+        }
+        assert!(!is_virtual_path(Path::new("/system/logs")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn downloads_use_the_umask_for_new_files_and_preserve_existing_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let remote = TempDir::new().unwrap();
+        let local = TempDir::new().unwrap();
+        let client = test_support::spawn_test_client(remote.path(), Duration::ZERO).await;
+        std::fs::write(remote.path().join("file"), b"new data").unwrap();
+        let normal = local.path().join("normal");
+        let target = local.path().join("download");
+        std::fs::write(&normal, b"").unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let idle = Arc::new(AtomicBool::new(false));
+        for expected in [mode(&normal), 0o640] {
+            client
+                .download_file("/file", &target, idle.clone(), idle.clone(), |_, _| {})
+                .await
+                .unwrap();
+            assert_eq!(mode(&target), expected);
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
     }
 
     #[tokio::test]

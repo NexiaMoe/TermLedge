@@ -130,11 +130,17 @@ fn session_switch_resize_and_retry_follow_the_current_connection() {
     ctrl.msg_tx.send(fail()).unwrap();
     ctrl.drain_runtime_messages();
     assert!(ctrl.panes[&second].reconnect_at.is_some());
+    ctrl.sync_file_transfer_ui(&app);
+    assert!(ft.get_reconnecting());
     ctrl.settings.auto_reconnect = false;
     ctrl.tick(&app);
     assert!(ctrl.panes[&second].reconnect_at.is_none());
+    ctrl.sync_file_transfer_ui(&app);
+    assert!(!ft.get_reconnecting());
     ctrl.msg_tx.send(fail()).unwrap();
     ctrl.drain_runtime_messages();
     assert!(ctrl.panes[&second].conn_state == PaneConnState::Disconnected);
     assert!(ctrl.panes[&second].reconnect_at.is_none());
+    ctrl.sync_file_transfer_ui(&app);
+    assert!(!ft.get_reconnecting());
 }

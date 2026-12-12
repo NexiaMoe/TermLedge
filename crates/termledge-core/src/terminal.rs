@@ -67,6 +67,7 @@ pub struct RenderCell {
     pub underline: bool,
     pub is_default_bg: bool,
     pub is_wide_spacer: bool,
+    pub is_wrap_padding: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -153,6 +154,7 @@ impl TerminalSnapshot {
                 for col in col_start..=col_end {
                     if let Some(cell) = self.cell_at(row, col)
                         && !cell.is_wide_spacer
+                        && !cell.is_wrap_padding
                     {
                         line.push(cell.ch);
                     }
@@ -1807,6 +1809,7 @@ impl TerminalEngine {
             underline: false,
             is_default_bg: true,
             is_wide_spacer: false,
+            is_wrap_padding: false,
         };
         let mut cells = vec![default_cell; cols * rows];
         let mut wrapped_rows = vec![false; rows];
@@ -1843,8 +1846,8 @@ impl TerminalEngine {
                 italic: flags.contains(CellFlags::ITALIC),
                 underline: flags.contains(CellFlags::UNDERLINE),
                 is_default_bg,
-                is_wide_spacer: flags
-                    .intersects(CellFlags::WIDE_CHAR_SPACER | CellFlags::LEADING_WIDE_CHAR_SPACER),
+                is_wide_spacer: flags.contains(CellFlags::WIDE_CHAR_SPACER),
+                is_wrap_padding: flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER),
             };
         }
 
@@ -2007,6 +2010,21 @@ mod tests {
             focus: CellPoint { row: 0, col: 0 },
         };
         assert_eq!(snap.extract_text(sel), "abcdefgh\nword next");
+    }
+
+    #[test]
+    fn wide_glyph_wrap_margin_is_not_part_of_the_preceding_word() {
+        let engine = TerminalEngine::new(5, 3, 100);
+        engine.advance("abcd你".as_bytes());
+        let snap = engine.snapshot(&theme_by_id("dark-copper"));
+        assert!(snap.word_bounds_at(0, 4).is_none());
+        assert_eq!(snap.word_bounds_at(0, 3).unwrap().focus.col, 3);
+        assert_eq!(snap.word_bounds_at(1, 1).unwrap().anchor.col, 0);
+        let selection = TextSelection {
+            anchor: CellPoint { row: 0, col: 0 },
+            focus: CellPoint { row: 1, col: 1 },
+        };
+        assert_eq!(snap.extract_text(selection), "abcd你");
     }
 
     #[test]

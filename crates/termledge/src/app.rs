@@ -221,7 +221,6 @@ pub struct AppController {
     pub ft_local_entries: Vec<FileEntryInfo>,
     pub ft_remote_entries: Vec<FileEntryInfo>,
     pub ft_connecting: bool,
-    pub ft_reconnecting: bool,
     pub ft_error: Option<String>,
     pub tabs: Vec<TabState>,
     pub active_tab_by_ws: HashMap<String, TabId>,
@@ -369,7 +368,6 @@ impl AppController {
             ft_local_entries: Vec::new(),
             ft_remote_entries: Vec::new(),
             ft_connecting: false,
-            ft_reconnecting: false,
             ft_error: None,
             tabs: Vec::new(),
             active_tab_by_ws: HashMap::new(),
@@ -902,7 +900,6 @@ impl AppController {
             self.ft_remote_dir.clear();
             self.ft_remote_entries.clear();
             self.ft_connecting = false;
-            self.ft_reconnecting = false;
         }
         if let Some(hid) = host_id
             && self.find_connected_ssh_for_host(&hid).is_none()
@@ -1127,7 +1124,6 @@ impl AppController {
                         }
                         SessionEvent::Disconnected(err) => {
                             let mut disconnected_host: Option<String> = None;
-                            let mut is_reconnecting = false;
                             let mut auto_close_local = false;
                             if let Some(pane) = self.panes.get_mut(&pane_id) {
                                 pane.transport = None;
@@ -1154,7 +1150,6 @@ impl AppController {
                                     pane.reconnect_at = Some(Instant::now() + delay);
                                     pane.last_reconnect_secs = None;
                                     pane.last_error = err;
-                                    is_reconnecting = true;
                                 } else {
                                     pane.conn_state = PaneConnState::Disconnected;
                                     pane.reconnect_at = None;
@@ -1178,7 +1173,6 @@ impl AppController {
                                 }
                                 self.sftp_opening.remove(&pane_id);
                                 if self.ft_active_pane == Some(pane_id) {
-                                    self.ft_reconnecting = is_reconnecting;
                                     self.ft_connecting = false;
                                 }
                                 if let Some(hid) = disconnected_host
@@ -1305,7 +1299,6 @@ impl AppController {
                         self.ft_remote_dir = path;
                         self.ft_remote_entries = entries;
                         self.ft_connecting = false;
-                        self.ft_reconnecting = false;
                         self.ft_error = None;
                     }
                     self.ui_dirty = true;
@@ -4122,7 +4115,6 @@ impl AppController {
             self.ft_remote_dir.clear();
             self.ft_remote_entries.clear();
             self.ft_connecting = false;
-            self.ft_reconnecting = false;
         }
 
         self.sync_file_transfer_ui(app);
@@ -4249,7 +4241,6 @@ impl AppController {
         };
         let Some(ssh) = pane.ssh_session.clone() else {
             if self.ft_active_pane == Some(pane_id) {
-                self.ft_reconnecting = pane.conn_state == PaneConnState::Reconnecting;
                 self.ft_connecting = false;
             }
             return;
@@ -4950,7 +4941,11 @@ impl AppController {
         ft.set_remote_entries(ModelRc::new(VecModel::from(remote_items)));
 
         ft.set_connecting(self.ft_connecting);
-        ft.set_reconnecting(self.ft_reconnecting);
+        ft.set_reconnecting(
+            self.ft_active_pane
+                .and_then(|pid| self.panes.get(&pid))
+                .is_some_and(|pane| pane.conn_state == PaneConnState::Reconnecting),
+        );
         ft.set_status_error(self.ft_error.clone().unwrap_or_default().into());
 
         let snaps = self.transfer_queue.snapshots();

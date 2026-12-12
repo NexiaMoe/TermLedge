@@ -384,6 +384,58 @@ fn e2e_two_device_workspace_e2ee_sync_via_store_and_http() {
 }
 
 #[test]
+fn sync_maps_device_specific_ids_to_the_local_workspace() {
+    let db = Store::open_in_memory().unwrap();
+    let mut workspace = db.list_workspaces().unwrap().remove(0);
+    workspace.id = "local-id".into();
+    db.upsert_workspace(&workspace).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut ctrl = AppController::new(Arc::new(Mutex::new(db)), rt);
+    let mut remote = ctrl.build_workspace_sync_bundle("remote-id").unwrap();
+    remote
+        .hosts
+        .push(make_ssh_host("host", "remote-id", "test", "test", 100));
+    remote
+        .hosts
+        .push(make_ssh_host("legacy", "", "old", "old", 100));
+    for (id, scope) in [("private", Some("remote-id")), ("shared", None)] {
+        remote.snippets.push(Snippet {
+            id: id.into(),
+            workspace_id: scope.map(String::from),
+            name: id.into(),
+            body: "date".into(),
+            updated_at_us: 0,
+        });
+    }
+    ctrl.apply_sync_outcome(
+        "local-id",
+        termledge_sync::SyncOutcome {
+            merged: remote,
+            had_remote: true,
+            synced_at: 200,
+            updated_config: SyncTargetConfig::Off,
+        },
+    );
+    assert!(ctrl.sync_error.is_none(), "{:?}", ctrl.sync_error);
+    let local = ctrl.build_workspace_sync_bundle("local-id").unwrap();
+    assert_eq!(local.hosts.len(), 2);
+    assert_eq!(local.snippets.len(), 2);
+    assert!(
+        local
+            .snippets
+            .iter()
+            .any(|s| s.workspace_id.as_deref() == Some("local-id"))
+    );
+    let other = ctrl.build_workspace_sync_bundle("ws-personal").unwrap();
+    assert!(other.hosts.is_empty());
+    assert_eq!(other.snippets.len(), 1);
+    assert_eq!(other.snippets[0].id, "shared");
+}
+
+#[test]
 fn sync_deletions_survive_restart_and_an_inflight_sync() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("test.db");

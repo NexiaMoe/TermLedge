@@ -311,6 +311,17 @@ pub fn merge_bundles(local: &SyncBundle, remote: &SyncBundle) -> SyncBundle {
         remote.workspace_id.clone()
     };
 
+    // Devices can assign different IDs to the same synced workspace. Shared
+    // snippets keep their unscoped identity.
+    for host in hosts_by_id.values_mut() {
+        host.workspace_id.clone_from(&workspace_id);
+    }
+    for snippet in snippets_by_id.values_mut() {
+        if let Some(scope) = &mut snippet.workspace_id {
+            scope.clone_from(&workspace_id);
+        }
+    }
+
     SyncBundle {
         version: local.version.max(remote.version).max(SYNC_BUNDLE_VERSION),
         workspace_id,
