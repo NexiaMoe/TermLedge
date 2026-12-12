@@ -189,18 +189,21 @@ fn e2e_snippets_crud_and_variable_substitution() {
         .unwrap();
 
     let shared_snip = Snippet {
+        updated_at_us: 0,
         id: "snip-shared".into(),
         workspace_id: None,
         name: "Restart Service".into(),
         body: "systemctl restart {{service:nginx}} --env={{env}} --timeout={{timeout:30}}".into(),
     };
     let work_snip = Snippet {
+        updated_at_us: 0,
         id: "snip-work".into(),
         workspace_id: Some(ws_work.clone()),
         name: "Work Deploy".into(),
         body: "deploy-ctl rollout {{service:api}}".into(),
     };
     let personal_snip = Snippet {
+        updated_at_us: 0,
         id: "snip-personal".into(),
         workspace_id: Some(ws_personal.clone()),
         name: "Homelab Status".into(),

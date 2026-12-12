@@ -55,14 +55,13 @@ pub fn sort_entries(entries: &mut [FileEntryInfo]) {
 
 /// Normalizes a POSIX remote path (collapses redundant slashes, `.` and `..`).
 pub fn normalize_remote_path(path: &str) -> String {
-    let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed == "/" {
+    if path.is_empty() || path == "/" {
         return "/".to_string();
     }
 
-    let is_abs = trimmed.starts_with('/');
+    let is_abs = path.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
-    for seg in trimmed.split('/') {
+    for seg in path.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
@@ -435,6 +434,8 @@ mod tests {
     #[test]
     fn test_remote_path_helpers() {
         assert_eq!(normalize_remote_path("/"), "/");
+        assert_eq!(normalize_remote_path("/report "), "/report ");
+        assert_eq!(join_remote_path("/folder ", " file "), "/folder / file ");
         assert_eq!(normalize_remote_path("/var/log//nginx/../"), "/var/log");
         assert_eq!(join_remote_path("/", "etc"), "/etc");
         assert_eq!(join_remote_path("/var/log", "syslog"), "/var/log/syslog");

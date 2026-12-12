@@ -8,6 +8,7 @@ use termledge_core::theme::theme_by_id;
 use termledge_core::transport::{SessionTransport, TransportError};
 use termledge_ssh::client::SshConnectConfig;
 use termledge_sync::config::SyncTargetConfig;
+#[cfg(unix)]
 use termledge_vault::Vault;
 
 struct CapturingTransport {

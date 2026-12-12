@@ -59,6 +59,7 @@ async fn live_local_and_socks5_tunnels_and_sftp_multiplex() {
 
     // 1. Local port forward (-L): local ephemeral port -> remote 127.0.0.1:<port>
     let local_cfg = TunnelConfig {
+        updated_at_us: 0,
         id: "live-local-ssh".into(),
         host_id: "live-host".into(),
         kind: TunnelKind::Local,
@@ -100,6 +101,7 @@ async fn live_local_and_socks5_tunnels_and_sftp_multiplex() {
 
     // 2. Dynamic SOCKS5 forward (-D): dial 127.0.0.1:<port> through SOCKS5
     let dynamic_cfg = TunnelConfig {
+        updated_at_us: 0,
         id: "live-socks5".into(),
         host_id: "live-host".into(),
         kind: TunnelKind::Dynamic,
@@ -176,6 +178,7 @@ async fn live_local_and_socks5_tunnels_and_sftp_multiplex() {
     });
 
     let remote_cfg = TunnelConfig {
+        updated_at_us: 0,
         id: "live-remote-fwd".into(),
         host_id: "live-host".into(),
         kind: TunnelKind::Remote,

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpProtocolError;
-use russh_sftp::protocol::StatusCode;
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::entries::{
@@ -230,7 +230,16 @@ impl SftpClient {
 
     /// Writes `data` to `remote_path`, creating or truncating the remote file.
     pub async fn write_all(&self, remote_path: &str, data: &[u8]) -> Result<(), SftpError> {
-        self.session.write(remote_path, data).await?;
+        let idle = AtomicBool::new(false);
+        self.upload_stream(
+            data,
+            data.len() as u64,
+            remote_path,
+            &idle,
+            &idle,
+            |_, _| {},
+        )
+        .await?;
         Ok(())
     }
 
@@ -318,37 +327,80 @@ impl SftpClient {
         remote_path: &str,
         cancel: Arc<AtomicBool>,
         pause: Arc<AtomicBool>,
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<u64, SftpError>
     where
         F: FnMut(u64, u64) + Send,
     {
         check_cancel_and_pause(&cancel, &pause).await?;
+        let local = tokio::fs::File::open(local_path).await?;
+        let total = if is_virtual_path(local_path) {
+            0
+        } else {
+            local.metadata().await?.len()
+        };
+        self.upload_stream(local, total, remote_path, &cancel, &pause, on_progress)
+            .await
+    }
 
-        let mut local_file = tokio::fs::File::open(local_path).await?;
-        let total = local_file.metadata().await?.len();
-        let mut remote_file = self.session.create(remote_path).await?;
-
-        on_progress(0, total);
-
-        let mut buf = vec![0u8; TRANSFER_CHUNK_SIZE];
-        let mut transferred: u64 = 0;
-
-        loop {
-            check_cancel_and_pause(&cancel, &pause).await?;
-
-            let n = local_file.read(&mut buf).await?;
-            if n == 0 {
-                break;
+    async fn upload_stream(
+        &self,
+        mut source: impl AsyncRead + Unpin,
+        total: u64,
+        destination: &str,
+        cancel: &AtomicBool,
+        pause: &AtomicBool,
+        on_progress: impl FnMut(u64, u64),
+    ) -> Result<u64, SftpError> {
+        // Stage beside the destination so a failed rename never requires removing the original.
+        let mut attrs = FileAttributes::empty();
+        let destination = match self.session.metadata(destination).await {
+            Ok(existing) => {
+                attrs.permissions = existing.permissions.map(|mode| mode & 0o777);
+                // Resolve an existing link before replacing the file it points to.
+                self.session.canonicalize(destination).await?
             }
-
-            remote_file.write_all(&buf[..n]).await?;
-            transferred += n as u64;
-            on_progress(transferred, total);
+            Err(SftpProtocolError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
+                destination.to_owned()
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let parent = destination.rfind('/').map_or("", |i| &destination[..=i]);
+        let temp = format!("{parent}.termledge-{}.part", uuid::Uuid::new_v4());
+        let mut file = self
+            .session
+            .open_with_flags_and_attributes(
+                &temp,
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                attrs,
+            )
+            .await?;
+        let result = async {
+            let copied = copy_stream(
+                &mut source,
+                &mut file,
+                Some(total),
+                cancel,
+                pause,
+                on_progress,
+            )
+            .await;
+            let closed = file.close().await;
+            let count = copied?;
+            closed?;
+            check_cancel_and_pause(cancel, pause).await?;
+            if !self.session.posix_rename(&temp, &destination).await? {
+                self.session.rename(&temp, &destination).await?;
+            }
+            Ok(count)
         }
-
-        remote_file.close().await?;
-        Ok(transferred)
+        .await;
+        if result.is_err()
+            && let Err(err) = self.session.remove_file(&temp).await
+        {
+            tracing::warn!(%err, "Could not remove incomplete SFTP upload");
+        }
+        result
     }
 
     /// Streams a remote file to `local_path` in 64 KiB chunks, honoring `cancel` and `pause`
@@ -359,7 +411,7 @@ impl SftpClient {
         local_path: &Path,
         cancel: Arc<AtomicBool>,
         pause: Arc<AtomicBool>,
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<u64, SftpError>
     where
         F: FnMut(u64, u64) + Send,
@@ -367,56 +419,109 @@ impl SftpClient {
         check_cancel_and_pause(&cancel, &pause).await?;
 
         let mut remote_file = self.session.open(remote_path).await?;
-        let total = match remote_file.metadata().await {
-            Ok(meta) => meta.size.unwrap_or(0),
-            Err(_) => self
-                .session
-                .metadata(remote_path)
-                .await
-                .ok()
-                .and_then(|m| m.size)
-                .unwrap_or(0),
+        let total = if is_virtual_path(Path::new(remote_path)) {
+            None
+        } else {
+            match remote_file.metadata().await {
+                Ok(meta) => meta.size,
+                Err(_) => self
+                    .session
+                    .metadata(remote_path)
+                    .await
+                    .ok()
+                    .and_then(|m| m.size),
+            }
         };
-
-        if let Some(parent) = local_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let mut local_file = tokio::fs::File::create(local_path).await?;
-
-        on_progress(0, total);
-
-        let mut buf = vec![0u8; TRANSFER_CHUNK_SIZE];
-        let mut transferred: u64 = 0;
-
-        loop {
-            if let Err(err) = check_cancel_and_pause(&cancel, &pause).await {
-                drop(local_file);
-                let _ = tokio::fs::remove_file(local_path).await;
-                return Err(err);
+        let resolved;
+        let local_path = match tokio::fs::symlink_metadata(local_path).await {
+            Ok(meta) if meta.is_symlink() => {
+                resolved = tokio::fs::canonicalize(local_path).await?;
+                resolved.as_path()
             }
-
-            let n = remote_file.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-
-            local_file.write_all(&buf[..n]).await?;
-            transferred += n as u64;
-            on_progress(transferred, total.max(transferred));
+            Ok(_) => local_path,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => local_path,
+            Err(err) => return Err(err.into()),
+        };
+        let parent = local_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        tokio::fs::create_dir_all(parent).await?;
+        let permissions = match tokio::fs::metadata(local_path).await {
+            Ok(meta) => Some(meta.permissions()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".termledge-");
+        #[cfg(unix)]
+        if permissions.is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            // Use the same creation mode and umask as File::create for new downloads.
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
         }
-
-        local_file.flush().await?;
-        remote_file.close().await?;
+        let (file, temp) = builder.tempfile_in(parent)?.into_parts();
+        let mut local = tokio::fs::File::from_std(file);
+        let copied = copy_stream(
+            &mut remote_file,
+            &mut local,
+            total,
+            &cancel,
+            &pause,
+            on_progress,
+        )
+        .await;
+        // Drain outstanding writes before TempPath can remove a cancelled download.
+        let flushed = local.flush().await;
+        drop(local);
+        let closed = remote_file.close().await;
+        let transferred = copied?;
+        flushed?;
+        closed?;
+        if let Some(mode) = permissions {
+            tokio::fs::set_permissions(&temp, mode).await?;
+        }
+        check_cancel_and_pause(&cancel, &pause).await?;
+        temp.persist(local_path).map_err(|err| err.error)?;
         Ok(transferred)
     }
 }
 
-async fn check_cancel_and_pause(
+// Linux virtual files can report zero or a page size unrelated to their contents.
+fn is_virtual_path(path: &Path) -> bool {
+    path.starts_with("/proc") || path.starts_with("/sys")
+}
+
+async fn copy_stream(
+    source: &mut (impl AsyncRead + Unpin),
+    destination: &mut (impl AsyncWrite + Unpin),
+    total: Option<u64>,
     cancel: &AtomicBool,
     pause: &AtomicBool,
-) -> Result<(), SftpError> {
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<u64, SftpError> {
+    let mut buf = vec![0u8; TRANSFER_CHUNK_SIZE];
+    let mut transferred = 0;
+    on_progress(0, total.unwrap_or(0));
+    loop {
+        check_cancel_and_pause(cancel, pause).await?;
+        let n = source.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        destination.write_all(&buf[..n]).await?;
+        transferred += n as u64;
+        on_progress(transferred, total.unwrap_or(0).max(transferred));
+    }
+    if total.is_some_and(|expected| transferred < expected) {
+        return Err(SftpError::Other(
+            "Source ended before its advertised size".into(),
+        ));
+    }
+    Ok(transferred)
+}
+
+async fn check_cancel_and_pause(cancel: &AtomicBool, pause: &AtomicBool) -> Result<(), SftpError> {
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(SftpError::Cancelled);
@@ -582,6 +687,7 @@ pub(crate) mod test_support {
                 .read(pflags.contains(OpenFlags::READ))
                 .write(pflags.contains(OpenFlags::WRITE))
                 .create(pflags.contains(OpenFlags::CREATE))
+                .create_new(pflags.contains(OpenFlags::EXCLUDE))
                 .truncate(pflags.contains(OpenFlags::TRUNCATE))
                 .open(&fs_path)
                 .map_err(Self::map_io_err)?;
@@ -743,6 +849,143 @@ mod tests {
         // Delete non-empty directory recursively
         client.delete("/docs", true).await.unwrap();
         assert!(!remote_root.path().join("docs").exists());
+    }
+
+    #[tokio::test]
+    async fn cancellation_preserves_both_destinations_and_cleans_up_staging_files() {
+        let remote = TempDir::new().unwrap();
+        let local = TempDir::new().unwrap();
+        let client = test_support::spawn_test_client(remote.path(), Duration::ZERO).await;
+        let src = vec![7; TRANSFER_CHUNK_SIZE * 3];
+        let local_path = local.path().join("data");
+        let remote_path = remote.path().join("data");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        for upload in [false, true] {
+            let (from, to) = if upload {
+                (&local_path, &remote_path)
+            } else {
+                (&remote_path, &local_path)
+            };
+            std::fs::write(from, &src).unwrap();
+            std::fs::write(to, b"original").unwrap();
+            cancel.store(false, Ordering::Relaxed);
+            let stop = |n, _| cancel.store(n > 0, Ordering::Relaxed);
+            let result = if upload {
+                client
+                    .upload_file(from, "/data", cancel.clone(), pause.clone(), stop)
+                    .await
+            } else {
+                client
+                    .download_file("/data", to, cancel.clone(), pause.clone(), stop)
+                    .await
+            };
+            assert!(matches!(result, Err(SftpError::Cancelled)));
+            assert_eq!(std::fs::read(to).unwrap(), b"original");
+            assert_eq!(std::fs::read_dir(to.parent().unwrap()).unwrap().count(), 1);
+        }
+        client.write_all("/data", b"replacement").await.unwrap();
+        assert_eq!(std::fs::read(remote_path).unwrap(), b"replacement");
+    }
+
+    #[tokio::test]
+    async fn growing_sources_can_exceed_the_initial_size() {
+        let idle = AtomicBool::new(false);
+        for size in [0, 3] {
+            let mut output = Vec::new();
+            let copied = copy_stream(
+                &mut &b"appended"[..],
+                &mut output,
+                Some(size),
+                &idle,
+                &idle,
+                |done, total| assert!(done <= total),
+            )
+            .await
+            .unwrap();
+            assert_eq!(copied, 8);
+            assert_eq!(output, b"appended");
+        }
+    }
+
+    #[tokio::test]
+    async fn virtual_files_have_no_fixed_download_length() {
+        let remote = TempDir::new().unwrap();
+        let local = TempDir::new().unwrap();
+        let client = test_support::spawn_test_client(remote.path(), Duration::ZERO).await;
+        let idle = Arc::new(AtomicBool::new(false));
+        for path in ["/proc/status", "/sys/state"] {
+            client.write_all(path, b"active").await.unwrap();
+            let target = local.path().join("data");
+            let mut progress = Vec::new();
+            client
+                .download_file(path, &target, idle.clone(), idle.clone(), |done, total| {
+                    progress.push((done, total))
+                })
+                .await
+                .unwrap();
+            assert_eq!(progress.first(), Some(&(0, 0)));
+            assert_eq!(std::fs::read(target).unwrap(), b"active");
+        }
+        assert!(!is_virtual_path(Path::new("/system/logs")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn downloads_use_the_umask_for_new_files_and_preserve_existing_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let remote = TempDir::new().unwrap();
+        let local = TempDir::new().unwrap();
+        let client = test_support::spawn_test_client(remote.path(), Duration::ZERO).await;
+        std::fs::write(remote.path().join("file"), b"new data").unwrap();
+        let normal = local.path().join("normal");
+        let target = local.path().join("download");
+        std::fs::write(&normal, b"").unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let idle = Arc::new(AtomicBool::new(false));
+        for expected in [mode(&normal), 0o640] {
+            client
+                .download_file("/file", &target, idle.clone(), idle.clone(), |_, _| {})
+                .await
+                .unwrap();
+            assert_eq!(mode(&target), expected);
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_upload_does_not_replace_existing_content() {
+        let remote = TempDir::new().unwrap();
+        let client = test_support::spawn_test_client(remote.path(), Duration::ZERO).await;
+        let path = remote.path().join("data");
+        std::fs::write(&path, b"original").unwrap();
+        let idle = AtomicBool::new(false);
+        let result = client
+            .upload_stream(&b"short"[..], 30, "/data", &idle, &idle, |_, _| {})
+            .await;
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(remote.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_replaces_the_target_without_destroying_a_symlink() {
+        let remote = TempDir::new().unwrap();
+        let local = TempDir::new().unwrap();
+        let client = test_support::spawn_test_client(remote.path(), Duration::ZERO).await;
+        let path = local.path().join("target");
+        let link = local.path().join("link");
+        std::fs::write(remote.path().join("file"), b"new").unwrap();
+        std::fs::write(&path, b"old").unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let idle = Arc::new(AtomicBool::new(false));
+        client
+            .download_file("/file", &link, idle.clone(), idle, |_, _| {})
+            .await
+            .unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(path).unwrap(), b"new");
     }
 
     #[tokio::test]

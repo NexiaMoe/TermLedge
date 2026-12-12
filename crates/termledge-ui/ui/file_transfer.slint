@@ -417,11 +417,18 @@ export component FileTransferPanel inherits Rectangle {
     // 0=none, 1=new folder, 2=rename, 3=confirm delete
     property <int> prompt;
     property <bool> prompt-remote;
+    property <string> prompt-session;
     property <string> prompt-path;
     property <string> prompt-name;
     property <string> prompt-text;
 
-    property <bool> has-session: FileTransfer.active-session-id != "";
+    property <string> session-id: FileTransfer.active-session-id;
+    changed session-id => {
+        if root.prompt-remote {
+            root.prompt = 0;
+        }
+    }
+    property <bool> has-session: root.session-id != "";
     property <bool> local-is-dir: root.local-entry.path == FileTransfer.selected-local-path && root.local-entry.is-dir;
     property <bool> remote-is-dir: root.remote-entry.path == FileTransfer.selected-remote-path && root.remote-entry.is-dir;
     property <string> active-selection: root.remote-active ? FileTransfer.selected-remote-path : FileTransfer.selected-local-path;
@@ -430,6 +437,7 @@ export component FileTransferPanel inherits Rectangle {
 
     function open-prompt(mode: int) {
         root.prompt-remote = root.remote-active;
+        root.prompt-session = root.session-id;
         root.prompt-path = root.active-selection;
         root.prompt-name = root.remote-active ? (root.remote-entry.path == root.prompt-path ? root.remote-entry.name : root.prompt-path) : (root.local-entry.path == root.prompt-path ? root.local-entry.name : root.prompt-path);
         root.prompt-text = mode == 2 && root.prompt-name != root.prompt-path ? root.prompt-name : "";
@@ -437,6 +445,10 @@ export component FileTransferPanel inherits Rectangle {
     }
 
     function submit-prompt() {
+        if (root.prompt-remote && root.prompt-session != root.session-id) {
+            root.prompt = 0;
+            return;
+        }
         if (root.prompt == 1 && root.prompt-text != "") {
             FileTransfer.create-dir(root.prompt-remote, root.prompt-text);
         } else if (root.prompt == 2 && root.prompt-text != "" && root.prompt-text != root.prompt-name) {
@@ -458,7 +470,6 @@ export component FileTransferPanel inherits Rectangle {
                 text: session.label;
                 current: session.id == FileTransfer.active-session-id;
                 clicked => {
-                    FileTransfer.active-session-id = session.id;
                     FileTransfer.select-session(session.id);
                 }
             }

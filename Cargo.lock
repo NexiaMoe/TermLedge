@@ -6687,7 +6687,7 @@ dependencies = [
 
 [[package]]
 name = "termledge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -6715,7 +6715,7 @@ dependencies = [
 
 [[package]]
 name = "termledge-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "alacritty_terminal",
  "chrono",
@@ -6731,7 +6731,7 @@ dependencies = [
 
 [[package]]
 name = "termledge-sftp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "notify",
@@ -6748,7 +6748,7 @@ dependencies = [
 
 [[package]]
 name = "termledge-ssh"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -6761,7 +6761,7 @@ dependencies = [
 
 [[package]]
 name = "termledge-sync"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -6785,7 +6785,7 @@ dependencies = [
 
 [[package]]
 name = "termledge-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "slint",
  "slint-build",
@@ -6793,7 +6793,7 @@ dependencies = [
 
 [[package]]
 name = "termledge-vault"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "argon2",

@@ -227,8 +227,7 @@ fn union_tombstones(
 /// - Tombstone maps are unioned, preserving the latest deletion timestamp per ID.
 /// - Hosts are merged by `id` using `host.updated_at` (with bundle `updated_at` as tie-breaker)
 ///   and suppressed if a tombstone exists with `deleted_at >= host.updated_at`.
-/// - Tunnels and snippets are merged by `id` (preferring the bundle with higher `updated_at`
-///   when both define the same ID) and suppressed if present in their tombstone map.
+/// - Tunnels and snippets use their own last edit time, independent of when sync ran.
 /// - All resulting vectors are ordered deterministically by `id`.
 #[must_use]
 pub fn merge_bundles(local: &SyncBundle, remote: &SyncBundle) -> SyncBundle {
@@ -272,36 +271,36 @@ pub fn merge_bundles(local: &SyncBundle, remote: &SyncBundle) -> SyncBundle {
         }
     }
 
-    // Tunnels: merged by ID + tombstones.
+    // Legacy items have no edit timestamp. Prefer the stored remote copy on a tie.
     let mut tunnels_by_id: BTreeMap<String, TunnelConfig> = BTreeMap::new();
-    for tunnel in &local.tunnels {
-        if deleted_tunnel_ids.contains_key(&tunnel.id) {
+    for tunnel in local.tunnels.iter().chain(&remote.tunnels) {
+        if !hosts_by_id.contains_key(&tunnel.host_id)
+            || deleted_tunnel_ids
+                .get(&tunnel.id)
+                .is_some_and(|&ts| ts >= tunnel.updated_at_us)
+        {
             continue;
         }
-        tunnels_by_id.insert(tunnel.id.clone(), tunnel.clone());
-    }
-    for tunnel in &remote.tunnels {
-        if deleted_tunnel_ids.contains_key(&tunnel.id) {
-            continue;
-        }
-        if !tunnels_by_id.contains_key(&tunnel.id) || prefer_remote_on_tie {
+        if tunnels_by_id
+            .get(&tunnel.id)
+            .is_none_or(|old| tunnel.updated_at_us >= old.updated_at_us)
+        {
             tunnels_by_id.insert(tunnel.id.clone(), tunnel.clone());
         }
     }
 
-    // Snippets: merged by ID + tombstones.
     let mut snippets_by_id: BTreeMap<String, Snippet> = BTreeMap::new();
-    for snippet in &local.snippets {
-        if deleted_snippet_ids.contains_key(&snippet.id) {
+    for snippet in local.snippets.iter().chain(&remote.snippets) {
+        if deleted_snippet_ids
+            .get(&snippet.id)
+            .is_some_and(|&ts| ts >= snippet.updated_at_us)
+        {
             continue;
         }
-        snippets_by_id.insert(snippet.id.clone(), snippet.clone());
-    }
-    for snippet in &remote.snippets {
-        if deleted_snippet_ids.contains_key(&snippet.id) {
-            continue;
-        }
-        if !snippets_by_id.contains_key(&snippet.id) || prefer_remote_on_tie {
+        if snippets_by_id
+            .get(&snippet.id)
+            .is_none_or(|old| snippet.updated_at_us >= old.updated_at_us)
+        {
             snippets_by_id.insert(snippet.id.clone(), snippet.clone());
         }
     }
@@ -311,6 +310,17 @@ pub fn merge_bundles(local: &SyncBundle, remote: &SyncBundle) -> SyncBundle {
     } else {
         remote.workspace_id.clone()
     };
+
+    // Devices can assign different IDs to the same synced workspace. Shared
+    // snippets keep their unscoped identity.
+    for host in hosts_by_id.values_mut() {
+        host.workspace_id.clone_from(&workspace_id);
+    }
+    for snippet in snippets_by_id.values_mut() {
+        if let Some(scope) = &mut snippet.workspace_id {
+            scope.clone_from(&workspace_id);
+        }
+    }
 
     SyncBundle {
         version: local.version.max(remote.version).max(SYNC_BUNDLE_VERSION),

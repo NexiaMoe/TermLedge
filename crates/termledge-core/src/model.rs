@@ -231,8 +231,11 @@ pub enum TunnelKind {
     Dynamic,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunnelConfig {
+    /// Last content edit in Unix microseconds. Zero identifies a pre-0.1.1 record.
+    #[serde(default)]
+    pub updated_at_us: i64,
     pub id: String,
     pub host_id: String,
     pub kind: TunnelKind,
@@ -243,8 +246,11 @@ pub struct TunnelConfig {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snippet {
+    /// Last content edit in Unix microseconds. Zero identifies a pre-0.1.1 record.
+    #[serde(default)]
+    pub updated_at_us: i64,
     pub id: String,
     /// `None` means shared across all workspaces.
     pub workspace_id: Option<String>,
