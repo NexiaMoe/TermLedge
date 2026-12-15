@@ -1,3 +1,9 @@
+mod desktop;
+mod host_tools;
+mod image_paste;
+mod inventory;
+pub use host_tools::ForwardAction;
+
 use crate::keymap::encode_terminal_key;
 use crate::renderer::{PaneSurface, TerminalRasterizer};
 use crate::update::{CURRENT_VERSION, GITHUB_RELEASES_URL, UpdateInfo, check_github_release};
@@ -15,7 +21,7 @@ use termledge_core::model::{
     TunnelConfig, TunnelKind, WindowTint, WorkspaceProfile,
 };
 use termledge_core::snippets::{extract_variables, render_snippet, snippet_preview};
-use termledge_core::ssh_config::{export_ssh_config, import_ssh_config};
+use termledge_core::ssh_config::import_ssh_config;
 use termledge_core::store::{Store, SyncDeletions};
 use termledge_core::terminal::{
     CellPoint, ProgressKind, SmartCdTarget, TerminalAttention, TerminalEngine, TextSelection,
@@ -73,14 +79,17 @@ pub enum RuntimeMessage {
     },
     SftpReady {
         pane_id: PaneId,
+        request: uuid::Uuid,
+        home: String,
         client: SftpClient,
         path: String,
         entries: Vec<FileEntryInfo>,
     },
     SftpListed {
         pane_id: PaneId,
-        path: String,
-        entries: Vec<FileEntryInfo>,
+        request: uuid::Uuid,
+        result: Result<(String, Vec<FileEntryInfo>), String>,
+        silent: bool,
     },
     SftpError {
         pane_id: PaneId,
@@ -134,7 +143,63 @@ pub enum PaneConnState {
     Disconnected,
 }
 
+// The shell may change the visible title at any time via OSC.
+enum PathShell {
+    Posix,
+    PowerShell,
+    Cmd,
+}
+
+impl PathShell {
+    fn local(shell: &str) -> Self {
+        match shell.to_ascii_lowercase().as_str() {
+            "cmd" => Self::Cmd,
+            "powershell" | "pwsh" => Self::PowerShell,
+            _ => Self::Posix,
+        }
+    }
+
+    fn quote(&self, path: &str) -> Option<String> {
+        if path.is_empty() || path.chars().any(char::is_control) {
+            return None;
+        }
+        match self {
+            // Escape backslashes outside quotes so a trailing backslash cannot
+            // consume the closing quote in fish, even on a remote shell.
+            Self::Posix => Some(
+                path.split('\\')
+                    .map(shell_quote_single)
+                    .collect::<Vec<_>>()
+                    .join("\\\\"),
+            ),
+            Self::PowerShell => {
+                let mut quoted = String::from("'");
+                for ch in path.chars() {
+                    // PowerShell also treats smart single quotes as delimiters.
+                    if matches!(ch, '\'' | '‘' | '’' | '‚' | '‛') {
+                        quoted.push(ch);
+                    }
+                    quoted.push(ch);
+                }
+                quoted.push('\'');
+                Some(quoted)
+            }
+            Self::Cmd if path.contains(['"', '%', '!']) => None,
+            // Keep the directory separator away from the closing quote for
+            // Windows argument parsers. C:\. and C:\ denote the same directory.
+            Self::Cmd if path.ends_with('\\') => Some(format!("\"{path}.\"")),
+            Self::Cmd => Some(format!("\"{path}\"")),
+        }
+    }
+}
+
+struct ShellCwd {
+    path: String,
+    previous: Option<String>,
+}
+
 pub struct PaneState {
+    path_shell: Option<PathShell>,
     pub id: PaneId,
     pub host_id: Option<String>,
     pub title: String,
@@ -172,10 +237,86 @@ pub struct PaneState {
     pub last_output_at: Option<Instant>,
     pub output_chunks_since_enter: u32,
     pub pending_cd_sync: Option<(SmartCdTarget, Instant)>,
+    // The file panel shows only completed listings. Relative cd commands must
+    // also account for a destination still being fetched over SFTP.
+    remote_request: Option<uuid::Uuid>,
+    pending_remote_cwd: Option<ShellCwd>,
+    // Shell cd defaults to logical paths. SFTP realpath and local canonicalize
+    // may point at a different parent after entering a symlink.
+    shell_cwd: Option<ShellCwd>,
     pub attention: Option<(TerminalAttention, Instant)>,
     pub running_command: Option<(String, Instant)>,
     pub last_tab_cmd_shown: Option<String>,
     pub last_progress_ui: (i32, f32),
+}
+
+impl PaneState {
+    pub fn can_change_directory(&self) -> bool {
+        self.conn_state == PaneConnState::Connected
+            && self.pending_host_key.is_none()
+            && self.transport.is_some()
+            && self.path_shell.is_some()
+            && !self.engine.is_alt_screen()
+            && !self.engine.shell_command_running()
+    }
+
+    fn next_cwd(&self, path: String, fallback: Option<&str>) -> ShellCwd {
+        let current = self.pending_remote_cwd.as_ref().or(self.shell_cwd.as_ref());
+        let previous = match current {
+            Some(cwd) if cwd.path == path => cwd.previous.clone(),
+            Some(cwd) => Some(cwd.path.clone()),
+            None => fallback.filter(|p| *p != path).map(str::to_owned),
+        };
+        ShellCwd { path, previous }
+    }
+
+    fn accept_cwd(&mut self, cwd: ShellCwd, previous: &mut HashMap<PaneId, String>) {
+        if let Some(prev) = &cwd.previous {
+            previous.insert(self.id, prev.clone());
+        }
+        self.shell_cwd = Some(cwd);
+    }
+
+    /// The restored SFTP folder may be unrelated to the shell's working directory.
+    /// Return the path to list if the shell moved while SFTP was starting.
+    fn sftp_ready_cwd(
+        &mut self,
+        home: &str,
+        restored: &str,
+        follow: bool,
+        previous: &mut HashMap<PaneId, String>,
+    ) -> Option<String> {
+        let Some(cwd) = &mut self.pending_remote_cwd else {
+            self.shell_cwd.get_or_insert_with(|| ShellCwd {
+                path: home.to_owned(),
+                previous: None,
+            });
+            return None;
+        };
+        if cwd.previous.is_none() && cwd.path != home {
+            cwd.previous = Some(home.to_owned());
+        }
+        if follow && cwd.path != restored {
+            return Some(cwd.path.clone());
+        }
+        if let Some(cwd) = self.pending_remote_cwd.take() {
+            if follow {
+                self.accept_cwd(cwd, previous);
+            } else {
+                self.shell_cwd = Some(cwd);
+            }
+        }
+        None
+    }
+
+    fn follow_input(&mut self) {
+        // Selection coordinates are relative to the viewport we are leaving.
+        self.selecting = false;
+        if self.selection.take().is_some() {
+            self.engine.mark_dirty();
+        }
+        self.engine.scroll_to_bottom();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,6 +324,7 @@ pub enum TabKind {
     Terminal,
     Hosts,
     FileTransfer,
+    Vnc,
 }
 
 pub struct TabState {
@@ -197,6 +339,34 @@ pub struct TabState {
 enum FtPending {
     Checking(uuid::Uuid),
     Conflict(TransferRequest, Destination),
+}
+
+pub struct ExplorerTransfer {
+    pane_id: PaneId,
+    client: SftpClient,
+    direction: TransferDirection,
+    remote_path: String,
+    dialog: rfd::AsyncFileDialog,
+}
+
+pub fn parent_dialog(app: &AppWindow, dialog: rfd::AsyncFileDialog) -> rfd::AsyncFileDialog {
+    app.window()
+        .with_winit_window(|win| dialog.clone().set_parent(win))
+        .unwrap_or(dialog)
+}
+
+impl ExplorerTransfer {
+    pub async fn pick_files(&self, app: &AppWindow) -> Vec<PathBuf> {
+        let dialog = parent_dialog(app, self.dialog.clone());
+        let files = match self.direction {
+            TransferDirection::Download => dialog.save_file().await.into_iter().collect(),
+            TransferDirection::Upload => dialog.pick_files().await.unwrap_or_default(),
+        };
+        files
+            .into_iter()
+            .map(|file| file.path().to_owned())
+            .collect()
+    }
 }
 
 pub struct AppController {
@@ -218,6 +388,9 @@ pub struct AppController {
     pub sync_passphrases: HashMap<String, String>,
     pub sync_ui_dirty: bool,
     pub tunnel_manager: TunnelManager,
+    desktops: HashMap<TabId, desktop::Desktop>,
+    host_tools: host_tools::HostState,
+    image_pastes: image_paste::ImagePastes,
     pub tunnel_errors: HashMap<String, String>,
     pub sftp_clients: HashMap<PaneId, SftpClient>,
     pub sftp_last_dirs: HashMap<PaneId, String>,
@@ -366,6 +539,9 @@ impl AppController {
             sync_passphrases: HashMap::new(),
             sync_ui_dirty: true,
             tunnel_manager: TunnelManager::new(),
+            desktops: HashMap::new(),
+            host_tools: host_tools::HostState::default(),
+            image_pastes: image_paste::ImagePastes::default(),
             tunnel_errors: HashMap::new(),
             sftp_clients: HashMap::new(),
             sftp_last_dirs: HashMap::new(),
@@ -567,6 +743,7 @@ impl AppController {
         let title = format!("local · {shell_label}");
 
         let pane = PaneState {
+            path_shell: Some(PathShell::local(shell_label)),
             id: pane_id,
             host_id: None,
             title,
@@ -606,6 +783,9 @@ impl AppController {
             last_output_at: None,
             output_chunks_since_enter: 0,
             pending_cd_sync: None,
+            remote_request: None,
+            pending_remote_cwd: None,
+            shell_cwd: None,
             attention: None,
             running_command: None,
             last_tab_cmd_shown: None,
@@ -650,6 +830,7 @@ impl AppController {
         };
 
         let pane = PaneState {
+            path_shell: None,
             id: pane_id,
             host_id: None,
             title: cfg.port_name.clone(),
@@ -687,6 +868,9 @@ impl AppController {
             last_output_at: None,
             output_chunks_since_enter: 0,
             pending_cd_sync: None,
+            remote_request: None,
+            pending_remote_cwd: None,
+            shell_cwd: None,
             attention: None,
             running_command: None,
             last_tab_cmd_shown: None,
@@ -712,6 +896,7 @@ impl AppController {
         let engine = Arc::new(TerminalEngine::new(100, 30, scrollback));
 
         let pane = PaneState {
+            path_shell: Some(PathShell::Posix),
             id: pane_id,
             host_id,
             title: cfg.host_label.clone(),
@@ -749,6 +934,9 @@ impl AppController {
             last_output_at: None,
             output_chunks_since_enter: 0,
             pending_cd_sync: None,
+            remote_request: None,
+            pending_remote_cwd: None,
+            shell_cwd: None,
             attention: None,
             running_command: None,
             last_tab_cmd_shown: None,
@@ -876,6 +1064,9 @@ impl AppController {
     /// Tears down all active PTY/SSH/Serial sessions, session logs, SFTP clients, and wake hooks
     /// so the process exits cleanly without lingering child shells or background threads.
     pub fn shutdown(&mut self) {
+        self.image_pastes.shutdown(&self.runtime);
+        self.desktops.clear();
+        self.host_tools = host_tools::HostState::default();
         if let Ok(mut wake) = self.wake_cb.lock() {
             *wake = None;
         }
@@ -897,6 +1088,9 @@ impl AppController {
     }
 
     fn cleanup_closed_pane(&mut self, pane_id: PaneId, host_id: Option<String>) {
+        self.image_pastes.disconnect(pane_id);
+        self.host_tools.disconnect(pane_id);
+        self.disconnect_desktops(pane_id);
         self.sftp_clients.remove(&pane_id);
         self.sftp_last_dirs.remove(&pane_id);
         self.sftp_opening.remove(&pane_id);
@@ -964,6 +1158,7 @@ impl AppController {
             return;
         };
         let removed = self.tabs.remove(idx);
+        self.desktops.remove(&tab_id);
         if removed.kind == TabKind::Terminal {
             for pid in removed.tree.pane_ids() {
                 let closed_host_id = if let Some(mut pane) = self.panes.remove(&pid) {
@@ -1125,9 +1320,7 @@ impl AppController {
                                     pane.running_command = None;
                                 }
                             }
-                            if let Some(cwd) = cwd_update
-                                && self.settings.explorer_follow_cwd
-                            {
+                            if let Some(cwd) = cwd_update {
                                 self.apply_terminal_cwd_sync(pane_id, &cwd);
                             }
                         }
@@ -1142,6 +1335,9 @@ impl AppController {
                             }
                         }
                         SessionEvent::Disconnected(err) => {
+                            self.image_pastes.disconnect(pane_id);
+                            self.host_tools.disconnect(pane_id);
+                            self.disconnect_desktops(pane_id);
                             let mut disconnected_host: Option<String> = None;
                             let mut auto_close_local = false;
                             if let Some(pane) = self.panes.get_mut(&pane_id) {
@@ -1183,8 +1379,16 @@ impl AppController {
                                     self.open_hosts_tab();
                                 }
                             } else {
+                                if let Some(pane) = self.panes.get_mut(&pane_id) {
+                                    pane.remote_request = None;
+                                    pane.pending_remote_cwd = None;
+                                    pane.shell_cwd = None;
+                                    self.explorer_prev_dirs.remove(&pane_id);
+                                    pane.pending_cd_sync = None;
+                                }
                                 if let Some(client) = self.sftp_clients.remove(&pane_id) {
-                                    let last = client.last_remote_dir();
+                                    let last = self.sftp_last_dirs.get(&pane_id).cloned()
+                                        .unwrap_or_else(|| client.last_remote_dir());
                                     self.sftp_last_dirs.insert(pane_id, last.clone());
                                     if let Some(ref hid) = disconnected_host {
                                         self.persist_host_remote_dir(hid, &last);
@@ -1292,14 +1496,19 @@ impl AppController {
                 }
                 RuntimeMessage::SftpReady {
                     pane_id,
+                    request,
+                    home,
                     client,
                     path,
                     entries,
                 } => {
+                    let Some(pane) = self.panes.get_mut(&pane_id) else { continue };
+                    if pane.remote_request != Some(request) { continue; }
+                    pane.remote_request = None;
+                    let follow = pane.sftp_ready_cwd(
+                        &home, &path, self.settings.explorer_follow_cwd, &mut self.explorer_prev_dirs,
+                    );
                     self.sftp_opening.remove(&pane_id);
-                    if !self.panes.contains_key(&pane_id) {
-                        continue;
-                    }
                     if let Some(ref mgr) = self.remote_edit {
                         mgr.update_session_client(&pane_id.to_string(), client.clone());
                     }
@@ -1308,9 +1517,7 @@ impl AppController {
                     }
                     self.sftp_clients.insert(pane_id, client);
                     self.sftp_last_dirs.insert(pane_id, path.clone());
-                    self.explorer_home_dirs
-                        .entry(pane_id)
-                        .or_insert_with(|| path.clone());
+                    self.explorer_home_dirs.insert(pane_id, home);
                     self.explorer_remote_dirs.insert(pane_id, path.clone());
                     self.explorer_remote_entries
                         .insert(pane_id, entries.clone());
@@ -1324,20 +1531,50 @@ impl AppController {
                         self.ft_connecting = false;
                         self.ft_error = None;
                     }
+                    if let Some(path) = follow {
+                        self.spawn_remote_list_inner(pane_id, path, true);
+                    }
                     self.ui_dirty = true;
                 }
-                RuntimeMessage::SftpListed {
-                    pane_id,
-                    path,
-                    entries,
-                } => {
-                    if self.ft_active_pane == Some(pane_id) && self.ft_remote_dir != path {
-                        self.ft_pending = None;
-                    }
-                    if let Some(prev) = self.explorer_remote_dirs.get(&pane_id)
-                        && prev != &path
+                RuntimeMessage::SftpListed { pane_id, request, result, silent } => {
+                    let Some(pane) = self.panes.get_mut(&pane_id) else { continue };
+                    if pane.remote_request != Some(request) { continue; }
+                    pane.remote_request = None;
+                    let pending = pane.pending_remote_cwd.take();
+                    let (path, entries) = match result {
+                        Ok(listing) => listing,
+                        Err(error) => {
+                            self.sftp_opening.remove(&pane_id);
+                            if self.ft_active_pane == Some(pane_id) {
+                                self.ft_connecting = false;
+                                if !silent { self.ft_error = Some(error.clone()); }
+                            }
+                            if !silent { self.explorer_error.insert(pane_id, error); }
+                            self.ui_dirty = true;
+                            continue;
+                        }
+                    };
+                    if let Some(cwd) = pending {
+                        if !self.settings.explorer_follow_cwd {
+                            pane.shell_cwd = Some(cwd);
+                            if self.ft_active_pane == Some(pane_id) {
+                                self.ft_connecting = false;
+                                self.ui_dirty = true;
+                            }
+                            continue;
+                        }
+                        pane.accept_cwd(cwd, &mut self.explorer_prev_dirs);
+                    } else if pane.shell_cwd.is_none()
+                        && let Some(prior) = self.explorer_remote_dirs.get(&pane_id)
                     {
-                        self.explorer_prev_dirs.insert(pane_id, prev.clone());
+                        pane.shell_cwd = Some(ShellCwd { path: prior.clone(), previous: None });
+                    }
+                    // Following the shell must not change an independent transfer
+                    // destination or dismiss its overwrite confirmation.
+                    let update_transfer = self.ft_active_pane == Some(pane_id)
+                        && (!silent || self.ft_connecting || self.ft_remote_dir.is_empty());
+                    if update_transfer && self.ft_remote_dir != path {
+                        self.ft_pending = None;
                     }
                     self.sftp_last_dirs.insert(pane_id, path.clone());
                     self.explorer_remote_dirs.insert(pane_id, path.clone());
@@ -1347,7 +1584,7 @@ impl AppController {
                     if let Some(hid) = self.panes.get(&pane_id).and_then(|p| p.host_id.clone()) {
                         self.persist_host_remote_dir(&hid, &path);
                     }
-                    if self.ft_active_pane == Some(pane_id) {
+                    if update_transfer {
                         self.ft_remote_dir = path;
                         self.ft_remote_entries = entries;
                         self.ft_connecting = false;
@@ -1391,7 +1628,7 @@ impl AppController {
                             })
                             .or_else(|| self.sftp_last_dirs.get(&pane_id).cloned())
                             .unwrap_or_else(|| ".".to_string());
-                        self.spawn_remote_list(pane_id, dir);
+                        self.refresh_remote_list(pane_id, dir);
                     }
                     self.ui_dirty = true;
                 }
@@ -1424,7 +1661,7 @@ impl AppController {
                                     })
                                     .or_else(|| self.sftp_last_dirs.get(&pid).cloned())
                             {
-                                self.spawn_remote_list(pid, dir);
+                                self.refresh_remote_list(pid, dir);
                             }
                         }
                         RemoteEditEvent::Opened { .. } | RemoteEditEvent::Uploading { .. } => {}
@@ -1502,7 +1739,7 @@ impl AppController {
                             to_refresh.push((pid, dir));
                         }
                         for (pid, dir) in to_refresh {
-                            self.spawn_remote_list(pid, dir);
+                            self.refresh_remote_list(pid, dir);
                         }
                     }
                     self.ui_dirty = true;
@@ -1602,9 +1839,20 @@ impl AppController {
         changed
     }
 
+    // Native file dialogs on macOS can run Slint timers inside a UI callback.
+    // Leave pending work for the next tick if that callback still owns the controller.
+    pub fn tick_if_idle(ctrl: &std::cell::RefCell<Self>, app: &AppWindow) {
+        if let Ok(mut state) = ctrl.try_borrow_mut() {
+            state.tick(app);
+        }
+    }
+
     pub fn tick(&mut self, app: &AppWindow) {
         self.wake_pending.store(false, Ordering::Release);
         let _had_msgs = self.drain_runtime_messages();
+        self.poll_image_paste(app);
+        self.poll_host_panel(app);
+        self.sync_desktop(app);
         if self.vault.check_auto_lock() {
             self.ui_dirty = true;
         }
@@ -1888,6 +2136,8 @@ impl AppController {
     }
 
     pub fn sync_ui(&mut self, app: &AppWindow) {
+        self.follow_host_focus(app);
+        self.sync_desktop(app);
         let scale = app.window().scale_factor().max(1.0);
         let icons = app.global::<Icons>();
 
@@ -1963,6 +2213,10 @@ impl AppController {
                         false,
                         0,
                         0.0f32,
+                    ),
+                    TabKind::Vnc => (
+                        self.desktops.get(&t.id).map(|d| format!("VNC · {}", d.host)).unwrap_or_else(|| "VNC".into()),
+                        icons.get_theme_system(), false, false, false, 0, 0.0f32,
                     ),
                     TabKind::FileTransfer => {
                         let title = self
@@ -2063,6 +2317,7 @@ impl AppController {
         ws_g.set_active_tab_kind(match active_tab_kind {
             Some(TabKind::Hosts) => 1,
             Some(TabKind::FileTransfer) => 2,
+            Some(TabKind::Vnc) => 3,
             Some(TabKind::Terminal) | None => 0,
         });
         ws_g.set_active_tab_is_sftp(active_tab_kind == Some(TabKind::FileTransfer));
@@ -2158,6 +2413,7 @@ impl AppController {
                         focused: p.id == tab.focused_pane,
                         show_header,
                         broadcasting: tab.broadcast_enabled,
+                        paste_notice: self.image_pastes.notice(p.id).into(),
                         frame: p.frame.clone(),
                         frame_width: p.frame_w,
                         frame_height: p.frame_h,
@@ -2605,6 +2861,8 @@ impl AppController {
         fe.set_connecting(connecting);
         fe.set_error(error.into());
         if fe.get_current_path().as_str() != current_path {
+            fe.set_selected_path("".into());
+            fe.set_menu_open(false);
             fe.set_current_path(current_path.into());
         }
 
@@ -2685,11 +2943,15 @@ impl AppController {
         match list_local_dir(&next) {
             Ok(entries) => {
                 let canon = clean_local_path(std::fs::canonicalize(&next).unwrap_or(next));
-                if let Some(prev) = self.explorer_local_dirs.get(&pid)
-                    && prev != &canon
+                // Remember the original shell location before independent browsing.
+                if let Some(pane) = self.panes.get_mut(&pid)
+                    && pane.shell_cwd.is_none()
+                    && let Some(start) = self.explorer_local_dirs.get(&pid)
                 {
-                    self.explorer_prev_dirs
-                        .insert(pid, prev.to_string_lossy().into_owned());
+                    pane.shell_cwd = Some(ShellCwd {
+                        path: start.to_string_lossy().into_owned(),
+                        previous: None,
+                    });
                 }
                 self.explorer_local_dirs.insert(pid, canon);
                 self.explorer_local_entries.insert(pid, entries);
@@ -2717,7 +2979,7 @@ impl AppController {
                     .cloned()
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| ".".to_string());
-                self.spawn_remote_list(pid, dir);
+                self.refresh_remote_list(pid, dir);
             } else {
                 self.ensure_sftp_for_pane(pid);
             }
@@ -2802,11 +3064,14 @@ impl AppController {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| ".".to_string())
         };
-        if let Some(pane) = self.panes.get(&pid)
-            && pane.conn_state == PaneConnState::Connected
-            && pane.pending_host_key.is_none()
-            && let Some(ref transport) = pane.transport
-        {
+        let Some(pane) = self.panes.get_mut(&pid) else { return };
+        // Check again at click time. The terminal may have started an editor
+        // or another foreground command since the context menu opened.
+        if !pane.can_change_directory() {
+            pane.pending_cd_sync = None;
+            return;
+        }
+        if let Some(ref transport) = pane.transport {
             let clean_dir = if is_remote {
                 dir
             } else {
@@ -2814,99 +3079,134 @@ impl AppController {
                     .to_string_lossy()
                     .into_owned()
             };
-            // Never inject paths containing control characters (\r, \n, \0, ESC) into a PTY.
-            if clean_dir.chars().any(|c| c.is_control()) {
+            let Some(shell) = &pane.path_shell else {
                 return;
-            }
-            let cmd = if !is_remote && cfg!(target_os = "windows") {
-                if pane.title.to_ascii_lowercase().contains("cmd") {
-                    format!("cd /d \"{}\"\r", clean_dir.replace('"', "\"\""))
-                } else {
-                    format!("cd '{}'\r", clean_dir.replace('\'', "''"))
-                }
-            } else {
-                format!("cd {}\r", shell_quote_single(&clean_dir))
             };
-            let _ = transport.write(cmd.as_bytes());
+            let Some(quoted) = shell.quote(&clean_dir) else {
+                return;
+            };
+            let cd = if matches!(shell, PathShell::Cmd) {
+                "cd /d"
+            } else {
+                "cd"
+            };
+            let cmd = format!("{cd} {quoted}\r");
+            if transport.write(cmd.as_bytes()).is_ok() {
+                pane.follow_input();
+                pane.pending_cd_sync = None;
+                // This command bypasses handle_term_key, so no Enter event will
+                // trigger the normal cd fallback. Shell reports can still correct it.
+                self.apply_terminal_cwd_sync(pid, &clean_dir);
+            }
         }
     }
 
-    pub fn explorer_download_file(&mut self, remote_path: &str) {
-        if remote_path.is_empty() {
-            return;
-        }
-        let Some((pid, true)) = self.active_explorer_pane() else {
-            return;
+    fn explorer_transfer_client(&mut self) -> Option<(PaneId, SftpClient)> {
+        let (pid, true) = self.active_explorer_pane()? else {
+            return None;
         };
         let Some(client) = self.sftp_clients.get(&pid).cloned() else {
             self.explorer_error
                 .insert(pid, "SFTP session is not ready yet".to_string());
             self.ui_dirty = true;
-            return;
+            return None;
         };
-        let filename = remote_path
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or("");
+        Some((pid, client))
+    }
+
+    pub fn explorer_download_file(&mut self, remote_path: &str) -> Option<ExplorerTransfer> {
+        if remote_path.is_empty() {
+            return None;
+        }
+        let (pane_id, client) = self.explorer_transfer_client()?;
+        let filename = remote_path.trim_end_matches('/').rsplit('/').next()?;
         if filename.is_empty() {
             self.explorer_error
-                .insert(pid, "Invalid remote file path".to_string());
+                .insert(pane_id, "Invalid remote file path".to_string());
             self.ui_dirty = true;
-            return;
+            return None;
         }
-        let mut dialog = rfd::FileDialog::new().set_file_name(filename);
+        let mut dialog = rfd::AsyncFileDialog::new().set_file_name(filename);
         if self.ft_local_dir.is_dir() {
             dialog = dialog.set_directory(&self.ft_local_dir);
         } else if let Some(dl) = dirs::download_dir().or_else(dirs::home_dir) {
             dialog = dialog.set_directory(dl);
         }
-        if let Some(local_dest) = dialog.save_file() {
-            self.transfer_queue
-                .enqueue_download(client, remote_path.to_string(), local_dest);
-            self.explorer_error.remove(&pid);
-            self.ui_dirty = true;
-        }
+        Some(ExplorerTransfer {
+            pane_id,
+            client,
+            direction: TransferDirection::Download,
+            remote_path: remote_path.to_owned(),
+            dialog,
+        })
     }
 
-    pub fn explorer_upload_here(&mut self) {
-        let Some((pid, true)) = self.active_explorer_pane() else {
-            return;
-        };
-        let Some(client) = self.sftp_clients.get(&pid).cloned() else {
-            self.explorer_error
-                .insert(pid, "SFTP session is not ready yet".to_string());
-            self.ui_dirty = true;
-            return;
-        };
-        let remote_dir = self
+    pub fn explorer_upload_here(&mut self) -> Option<ExplorerTransfer> {
+        let (pane_id, client) = self.explorer_transfer_client()?;
+        let remote_path = self
             .explorer_remote_dirs
-            .get(&pid)
-            .or_else(|| self.sftp_last_dirs.get(&pid))
+            .get(&pane_id)
+            .or_else(|| self.sftp_last_dirs.get(&pane_id))
             .cloned()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| client.last_remote_dir());
-        let mut dialog = rfd::FileDialog::new();
+        let mut dialog = rfd::AsyncFileDialog::new();
         if self.ft_local_dir.is_dir() {
             dialog = dialog.set_directory(&self.ft_local_dir);
         } else if let Some(home) = dirs::home_dir() {
             dialog = dialog.set_directory(home);
         }
-        if let Some(files) = dialog.pick_files() {
-            for local_path in files {
-                if let Some(filename) = local_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .filter(|s| !s.is_empty())
-                {
-                    let remote_dest = join_remote_path(&remote_dir, &filename);
-                    self.transfer_queue
-                        .enqueue_upload(client.clone(), local_path, remote_dest);
+        Some(ExplorerTransfer {
+            pane_id,
+            client,
+            direction: TransferDirection::Upload,
+            remote_path,
+            dialog,
+        })
+    }
+
+    pub fn finish_explorer_transfer(&mut self, transfer: ExplorerTransfer, paths: Vec<PathBuf>) {
+        let pid = transfer.pane_id;
+        let Some(first) = paths.first() else {
+            return;
+        };
+        // A reconnect can replace the SFTP session while the chooser is open.
+        let Some(client) = self.sftp_clients.get(&pid) else {
+            if self.panes.contains_key(&pid) {
+                self.explorer_error.insert(
+                    pid,
+                    "SFTP disconnected. Reconnect and start the transfer again.".into(),
+                );
+                self.ui_dirty = true;
+            }
+            return;
+        };
+        if !Arc::ptr_eq(client.raw_session(), transfer.client.raw_session()) {
+            self.explorer_error.insert(
+                pid,
+                "The SFTP session changed. Start the transfer again.".into(),
+            );
+            self.ui_dirty = true;
+            return;
+        }
+        match transfer.direction {
+            TransferDirection::Download => {
+                self.transfer_queue
+                    .enqueue_download(transfer.client, transfer.remote_path, first);
+            }
+            TransferDirection::Upload => {
+                for path in paths {
+                    if let Some(filename) = path.file_name() {
+                        let remote =
+                            join_remote_path(&transfer.remote_path, &filename.to_string_lossy());
+                        self.transfer_queue
+                            .enqueue_upload(client.clone(), path, remote);
+                    }
                 }
             }
-            self.explorer_error.remove(&pid);
-            self.ui_dirty = true;
         }
+        self.explorer_error.remove(&pid);
+        self.ui_dirty = true;
     }
 
     pub fn explorer_copy_path(&self, path: &str) {
@@ -3230,6 +3530,9 @@ impl AppController {
             ("act:new-local", "New local terminal", "Open local shell tab", "Action", "", icons.get_local_terminal()),
             ("act:quick-connect", "New connection", "Connect via SSH, Serial, or Local", "Action", "", icons.get_plus()),
             ("act:file-transfer", "Open File Transfer", "Dual-panel SFTP browser and queue", "Tool", "", icons.get_file_transfer()),
+            ("act:ports", "Server Ports", "Open or forward a TCP listener", "Tool", "", icons.get_serial_port()),
+            ("act:containers", "Containers", "List Docker, Podman or Incus instances", "Tool", "", icons.get_ssh_host()),
+            ("act:vnc", "Connect VNC", "Open a remote desktop through SSH", "Tool", "", icons.get_theme_system()),
             ("act:tunnels", "Open Tunnels", "Manage -L / -R / -D port forwarding", "Tool", "", icons.get_tunnel()),
             ("act:snippets", "Open Snippets", "Run or edit saved command snippets", "Tool", "", icons.get_snippet()),
             ("act:vault", "Open Vault", "Manage encrypted credentials and SSH keys", "Tool", "", icons.get_vault_locked()),
@@ -3300,7 +3603,7 @@ impl AppController {
                 return true;
             }
             if text.eq_ignore_ascii_case("v") {
-                self.paste_to_pane(pane_id);
+                self.keyboard_paste(pane_id);
                 return true;
             }
         }
@@ -3321,17 +3624,22 @@ impl AppController {
             return false;
         };
 
+        let plain_escape = text == "\x1b" && !(ctrl || alt || shift || meta);
+        if self.image_paste_key(pane_id, &primary_bytes, plain_escape) {
+            return true;
+        }
         let targets = self.target_panes_for_input(pane_id);
         self.cursor_blink_epoch = Instant::now();
         let force_cursor_show = !self.last_cursor_blink_on;
         self.last_cursor_blink_on = true;
         for pid in targets {
+            // Focus can switch before the next tick cancels the prior paste.
+            if pid != pane_id && self.image_pastes.pending(pid) {
+                continue;
+            }
             if let Some(p) = self.panes.get_mut(&pid) {
                 if p.conn_state != PaneConnState::Connected || p.pending_host_key.is_some() {
                     continue;
-                }
-                if p.selection.take().is_some() || force_cursor_show {
-                    p.engine.mark_dirty();
                 }
                 let bytes = if pid == pane_id {
                     primary_bytes.clone()
@@ -3346,6 +3654,17 @@ impl AppController {
                     )
                     .unwrap_or_else(|| primary_bytes.clone())
                 };
+                if !p
+                    .transport
+                    .as_ref()
+                    .is_some_and(|t| t.write(&bytes).is_ok())
+                {
+                    continue;
+                }
+                p.follow_input();
+                if force_cursor_show {
+                    p.engine.mark_dirty();
+                }
                 // Typing any key in a pane acknowledges an active Question prompt immediately,
                 // and acknowledges an Error wave as soon as the user starts a new command / interrupts.
                 if let Some((attn, _)) = p.attention
@@ -3364,9 +3683,7 @@ impl AppController {
                         let grid_line = p.engine.cursor_line_text();
                         let cmd = extract_command_from_prompt_line(&grid_line);
                         if let Some(cd_target) = parse_smart_cd_command(cmd) {
-                            if self.settings.explorer_follow_cwd
-                                && !p.engine.osc7_seen()
-                                && !p.engine.shell_command_running()
+                            if !p.engine.osc7_seen() && !p.engine.shell_command_running()
                             {
                                 p.pending_cd_sync = Some((cd_target, Instant::now()));
                             }
@@ -3405,9 +3722,6 @@ impl AppController {
                     p.output_chunks_since_enter = 0;
                     p.running_command = None;
                     p.engine.clear_scraped_progress();
-                }
-                if let Some(ref transport) = p.transport {
-                    let _ = transport.write(&bytes);
                 }
             }
         }
@@ -3546,24 +3860,8 @@ impl AppController {
         s.set_bg_image_name(String::new().into());
     }
 
-    pub fn choose_bg_image(&mut self, app: &AppWindow) {
-        let picked = rfd::FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-            .pick_file();
-        if let Some(path) = picked {
-            self.settings.bg_image_path = Some(path.to_string_lossy().into_owned());
-            self.save_settings();
-            self.apply_bg_image_to_ui(app);
-            for p in self.panes.values_mut() {
-                p.surface.invalidate();
-                p.engine.mark_dirty();
-            }
-            self.ui_dirty = true;
-        }
-    }
-
-    pub fn remove_bg_image(&mut self, app: &AppWindow) {
-        self.settings.bg_image_path = None;
+    pub fn set_bg_image(&mut self, app: &AppWindow, path: Option<&Path>) {
+        self.settings.bg_image_path = path.map(|p| p.to_string_lossy().into_owned());
         self.save_settings();
         self.apply_bg_image_to_ui(app);
         for p in self.panes.values_mut() {
@@ -3571,31 +3869,6 @@ impl AppController {
             p.engine.mark_dirty();
         }
         self.ui_dirty = true;
-    }
-
-    pub fn choose_identity_file(&self, app: &AppWindow) {
-        let mut dialog = rfd::FileDialog::new();
-        if let Some(home) = dirs::home_dir() {
-            let ssh_dir = home.join(".ssh");
-            if ssh_dir.exists() {
-                dialog = dialog.set_directory(ssh_dir);
-            }
-        }
-        if let Some(path) = dialog.pick_file() {
-            let normalized = normalize_identity_path(&path.to_string_lossy());
-            app.global::<Overlays>().set_qc_identity(normalized.into());
-        }
-    }
-
-    pub fn export_hosts_ssh_config(&self) {
-        let content = export_ssh_config(&self.hosts);
-        let mut dialog = rfd::FileDialog::new().set_file_name("ssh_config");
-        if let Some(home) = dirs::home_dir() {
-            dialog = dialog.set_directory(home);
-        }
-        if let Some(path) = dialog.save_file() {
-            let _ = std::fs::write(path, content);
-        }
     }
 
     fn build_host_from_modal(&self, app: &AppWindow) -> Result<(Host, Option<String>), String> {
@@ -3872,6 +4145,7 @@ impl AppController {
                 "Could not delete the host. Check disk space and permissions, then retry."
             })?;
         self.spawn_stop_host_tunnels(host_id.to_string());
+        self.host_tools.vnc_list_dirty = true;
         self.hosts.retain(|h| h.id != host_id);
         self.tunnels.retain(|t| t.host_id != host_id);
         self.tunnel_errors
@@ -4168,39 +4442,64 @@ impl AppController {
     }
 
     pub fn open_tool_panel(&mut self, app: &AppWindow, idx: i32) {
-        let clamped = idx.clamp(0, 2);
-        match clamped {
-            0 => self.open_file_transfer(app, None),
+        let shell = app.global::<Shell>();
+        let current = (shell.get_overlay() == 6).then_some(self.ft_active_pane).flatten();
+        match idx {
+            3..=5 => self.open_host_panel(app, idx),
+            0 => self.open_file_transfer(app, current),
             1 => self.open_tunnels_panel(app, false),
             _ => self.open_snippets_panel(app, false),
         }
     }
 
-    pub fn open_file_transfer(&mut self, app: &AppWindow, preferred_pane: Option<PaneId>) {
+    fn transfer_target(
+        preferred: Option<PaneId>,
+        focused: Option<PaneId>,
+        previous: Option<PaneId>,
+        connected: &[(PaneId, String, String)],
+    ) -> Option<PaneId> {
+        [preferred, focused, previous]
+            .into_iter()
+            .flatten()
+            .find(|pid| connected.iter().any(|(id, _, _)| id == pid))
+            .or_else(|| connected.first().map(|(id, _, _)| *id))
+    }
+
+    pub fn select_tab(&mut self, tab_id: TabId) {
+        let ws_id = self.settings.active_workspace_id.clone();
+        let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id && t.workspace_id == ws_id)
+        else {
+            return;
+        };
+        // Resolve the focused split before changing the active tab to File Transfer.
+        if tab.kind == TabKind::FileTransfer && self.active_tab_id() != Some(tab_id) {
+            self.prepare_file_transfer(None);
+        }
+        self.active_tab_by_ws.insert(ws_id, tab_id);
+    }
+
+    fn prepare_file_transfer(&mut self, preferred_pane: Option<PaneId>) {
         self.refresh_local_entries();
         let connected = self.connected_ssh_panes();
 
-        let target = preferred_pane
-            .filter(|pid| self.panes.get(pid).and_then(|p| p.ssh_session.as_ref()).is_some())
-            .or_else(|| {
-                self.ft_active_pane.filter(|pid| {
-                    self.panes
-                        .get(pid)
-                        .map(|p| p.ssh_config.is_some())
-                        .unwrap_or(false)
-                })
-            })
-            .or_else(|| {
-                self.active_tab_id()
-                    .and_then(|tid| {
-                        self.tabs
-                            .iter()
-                            .find(|t| t.id == tid && t.kind == TabKind::Terminal)
-                    })
-                    .map(|t| t.focused_pane)
-                    .filter(|pid| connected.iter().any(|(id, _, _)| id == pid))
-            })
-            .or_else(|| connected.first().map(|(id, _, _)| *id));
+        let focused = self.active_focused_pane_id();
+        let target =
+            Self::transfer_target(preferred_pane, focused, self.ft_active_pane, &connected)
+                .or_else(|| {
+                    // Keep the reconnect banner and let SftpReady resume this pane.
+                    [preferred_pane, focused, self.ft_active_pane]
+                        .into_iter()
+                        .flatten()
+                        .find(|pid| {
+                            self.panes.get(pid).is_some_and(|pane| {
+                                pane.ssh_config.is_some()
+                                    && pane.conn_state == PaneConnState::Reconnecting
+                            })
+                        })
+                });
 
         if let Some(pid) = target {
             if self.ft_active_pane != Some(pid) {
@@ -4210,7 +4509,11 @@ impl AppController {
                 self.ft_remote_dir = self.sftp_last_dirs.get(&pid).cloned().unwrap_or_default();
                 self.ft_error = None;
             }
-            self.ensure_sftp_for_pane(pid);
+            if self.panes[&pid].conn_state == PaneConnState::Connected {
+                self.ensure_sftp_for_pane(pid);
+            } else {
+                self.ft_connecting = false;
+            }
         } else {
             self.ft_active_pane = None;
             self.ft_remote_dir.clear();
@@ -4218,7 +4521,10 @@ impl AppController {
             self.ft_remote_entries.clear();
             self.ft_connecting = false;
         }
+    }
 
+    pub fn open_file_transfer(&mut self, app: &AppWindow, preferred_pane: Option<PaneId>) {
+        self.prepare_file_transfer(preferred_pane);
         self.sync_file_transfer_ui(app);
 
         if self.settings.sftp_open_in_tab {
@@ -4330,7 +4636,7 @@ impl AppController {
                 .get(&pane_id)
                 .cloned()
                 .unwrap_or_else(|| client.last_remote_dir());
-            self.spawn_remote_list(pane_id, dir);
+            self.refresh_remote_list(pane_id, dir);
             return;
         }
         if self.sftp_opening.contains(&pane_id) {
@@ -4339,7 +4645,7 @@ impl AppController {
             }
             return;
         }
-        let Some(pane) = self.panes.get(&pane_id) else {
+        let Some(pane) = self.panes.get_mut(&pane_id) else {
             return;
         };
         let Some(ssh) = pane.ssh_session.clone() else {
@@ -4362,6 +4668,8 @@ impl AppController {
             })
             .unwrap_or_else(|| ".".to_string());
 
+        let request = uuid::Uuid::new_v4();
+        pane.remote_request = Some(request);
         self.sftp_opening.insert(pane_id);
         if self.ft_active_pane == Some(pane_id) {
             self.ft_connecting = true;
@@ -4379,6 +4687,7 @@ impl AppController {
                 let client = SftpClient::from_stream(stream)
                     .await
                     .map_err(|e| format!("SFTP initialization failed: {e}"))?;
+                let home = client.last_remote_dir();
                 let (path, entries) = match client.list_dir(&initial_dir).await {
                     Ok(res) => res,
                     Err(_) if initial_dir != "." => client
@@ -4387,25 +4696,35 @@ impl AppController {
                         .map_err(|e| format!("Failed to list remote folder: {e}"))?,
                     Err(e) => return Err(format!("Failed to list remote folder: {e}")),
                 };
-                Ok::<_, String>((client, path, entries))
+                Ok::<_, String>((client, home, path, entries))
             }
             .await;
 
             match outcome {
-                Ok((client, path, entries)) => {
+                Ok((client, home, path, entries)) => {
                     let _ = msg_tx.send(RuntimeMessage::SftpReady {
                         pane_id,
+                        request,
+                        home,
                         client,
                         path,
                         entries,
                     });
                 }
                 Err(error) => {
-                    let _ = msg_tx.send(RuntimeMessage::SftpError { pane_id, error });
+                    let _ = msg_tx.send(RuntimeMessage::SftpListed {
+                        pane_id, request, result: Err(error), silent: false,
+                    });
                 }
             }
             trigger_wake(&wake_cb, &wake_pending);
         });
+    }
+
+    fn refresh_remote_list(&mut self, pane_id: PaneId, path: String) {
+        if self.panes.get(&pane_id).is_some_and(|pane| pane.remote_request.is_none()) {
+            self.spawn_remote_list(pane_id, path);
+        }
     }
 
     fn spawn_remote_list(&mut self, pane_id: PaneId, path: String) {
@@ -4416,6 +4735,13 @@ impl AppController {
         let Some(client) = self.sftp_clients.get(&pane_id).cloned() else {
             return;
         };
+        let Some(pane) = self.panes.get_mut(&pane_id) else { return };
+        let request = uuid::Uuid::new_v4();
+        pane.remote_request = Some(request);
+        if !silent && let Some(cwd) = pane.pending_remote_cwd.take() {
+            // Browsing supersedes the listing, but the terminal still changed folders.
+            pane.accept_cwd(cwd, &mut self.explorer_prev_dirs);
+        }
         if !silent && self.ft_active_pane == Some(pane_id) {
             self.ft_connecting = true;
         }
@@ -4427,23 +4753,11 @@ impl AppController {
             } else {
                 path
             };
-            match client.list_dir(&target).await {
-                Ok((canon, entries)) => {
-                    let _ = msg_tx.send(RuntimeMessage::SftpListed {
-                        pane_id,
-                        path: canon,
-                        entries,
-                    });
-                }
-                Err(e) => {
-                    if !silent {
-                        let _ = msg_tx.send(RuntimeMessage::SftpError {
-                            pane_id,
-                            error: format!("Remote list failed: {e}"),
-                        });
-                    }
-                }
-            }
+            let result = client.list_dir(&target).await
+                .map_err(|e| format!("Remote list failed: {e}"));
+            let _ = msg_tx.send(RuntimeMessage::SftpListed {
+                pane_id, request, result, silent,
+            });
             trigger_wake(&wake_cb, &wake_pending);
         });
     }
@@ -4451,9 +4765,6 @@ impl AppController {
     /// Resolves a standalone `cd` target captured by the smart filter and silently syncs the
     /// pane's File Explorer directory (never flashes an error if the directory does not exist).
     pub fn apply_smart_cd_target(&mut self, pane_id: PaneId, target: &SmartCdTarget) {
-        if !self.settings.explorer_follow_cwd {
-            return;
-        }
         let Some(pane) = self.panes.get(&pane_id) else {
             return;
         };
@@ -4461,9 +4772,11 @@ impl AppController {
             return;
         }
         let is_remote = pane.ssh_config.is_some();
-        let current_dir = if is_remote {
-            self.explorer_remote_dirs
-                .get(&pane_id)
+        let shell = pane.pending_remote_cwd.as_ref().or(pane.shell_cwd.as_ref());
+        let current_dir = if let Some(cwd) = shell {
+            cwd.path.clone()
+        } else if is_remote {
+            self.explorer_remote_dirs.get(&pane_id)
                 .or_else(|| self.sftp_last_dirs.get(&pane_id))
                 .cloned()
                 .unwrap_or_default()
@@ -4482,13 +4795,14 @@ impl AppController {
         } else {
             dirs::home_dir().map(|p| p.to_string_lossy().into_owned())
         };
-        let prev_dir = self.explorer_prev_dirs.get(&pane_id).cloned();
+        let prev_dir = shell.and_then(|cwd| cwd.previous.as_ref())
+            .or_else(|| self.explorer_prev_dirs.get(&pane_id));
 
         if let Some(resolved) = resolve_smart_cd_path(
             target,
             &current_dir,
             home_dir.as_deref(),
-            prev_dir.as_deref(),
+            prev_dir.map(String::as_str),
         ) {
             self.apply_terminal_cwd_sync(pane_id, &resolved);
         }
@@ -4497,20 +4811,31 @@ impl AppController {
     /// Silently syncs a pane's File Explorer directory to `raw_path` reported by the terminal
     /// (via OSC 7 / 9;9 / 1337 or the smart standalone-`cd` filter).
     pub fn apply_terminal_cwd_sync(&mut self, pane_id: PaneId, raw_path: &str) {
-        if !self.settings.explorer_follow_cwd {
-            return;
-        }
         if raw_path.is_empty() || raw_path.chars().any(|c| c.is_control()) {
             return;
         }
-        let Some(is_remote) = self.panes.get(&pane_id).map(|p| p.ssh_config.is_some()) else {
-            return;
-        };
-        if is_remote {
+        let Some(pane) = self.panes.get_mut(&pane_id) else { return };
+        if pane.ssh_config.is_some() {
             let next = normalize_remote_path(raw_path);
-            if self.explorer_remote_dirs.get(&pane_id).map(String::as_str) == Some(next.as_str()) {
+            let current = self.explorer_remote_dirs.get(&pane_id);
+            if pane.pending_remote_cwd.as_ref().is_some_and(|cwd| cwd.path == next) {
                 return;
             }
+            let cwd = pane.next_cwd(next.clone(), current.map(String::as_str));
+            if !self.settings.explorer_follow_cwd {
+                if pane.pending_remote_cwd.take().is_some() && self.sftp_clients.contains_key(&pane_id) {
+                    pane.remote_request = None;
+                }
+                pane.shell_cwd = Some(cwd);
+                return;
+            }
+            if pane.remote_request.is_none() && current == Some(&next)
+                && self.sftp_clients.contains_key(&pane_id)
+            {
+                pane.accept_cwd(cwd, &mut self.explorer_prev_dirs);
+                return;
+            }
+            pane.pending_remote_cwd = Some(cwd);
             if self.sftp_clients.contains_key(&pane_id) {
                 self.spawn_remote_list_inner(pane_id, next, true);
             }
@@ -4531,15 +4856,19 @@ impl AppController {
         if !candidate.is_dir() {
             return;
         }
+        let prior = self.explorer_local_dirs.get(&pane_id).map(|p| p.to_string_lossy());
+        let cwd = pane.next_cwd(candidate.to_string_lossy().into_owned(), prior.as_deref());
+        if !self.settings.explorer_follow_cwd {
+            pane.shell_cwd = Some(cwd);
+            return;
+        }
         let canon = clean_local_path(std::fs::canonicalize(&candidate).unwrap_or(candidate));
         if self.explorer_local_dirs.get(&pane_id) == Some(&canon) {
+            pane.accept_cwd(cwd, &mut self.explorer_prev_dirs);
             return;
         }
         if let Ok(entries) = list_local_dir(&canon) {
-            if let Some(prev) = self.explorer_local_dirs.get(&pane_id) {
-                self.explorer_prev_dirs
-                    .insert(pane_id, prev.to_string_lossy().into_owned());
-            }
+            pane.accept_cwd(cwd, &mut self.explorer_prev_dirs);
             self.explorer_local_dirs.insert(pane_id, canon);
             self.explorer_local_entries.insert(pane_id, entries);
             self.explorer_error.remove(&pane_id);
@@ -4688,7 +5017,7 @@ impl AppController {
                 } else {
                     self.ft_remote_dir.clone()
                 };
-                self.spawn_remote_list(pid, dir);
+                self.refresh_remote_list(pid, dir);
             } else {
                 self.ensure_sftp_for_pane(pid);
             }
@@ -5535,6 +5864,38 @@ impl AppController {
         vec![pane_id]
     }
 
+    fn terminal_cell(&self, pane: &PaneState, x: f32, y: f32, scale_factor: f32) -> CellPoint {
+        let (cols, rows) = pane.engine.dimensions();
+        let scale = scale_factor.max(1.0);
+        let cell_w = self.rasterizer.cell_w.max(1) as f32;
+        let cell_h = self.rasterizer.cell_h.max(1) as f32;
+        CellPoint {
+            row: ((y * scale / cell_h) as usize).min(rows - 1),
+            col: ((x * scale / cell_w) as usize).min(cols - 1),
+        }
+    }
+
+    pub fn handle_term_scroll(
+        &self,
+        pane_id: PaneId,
+        delta_px: f32,
+        x: f32,
+        y: f32,
+        scale_factor: f32,
+        shift: bool,
+    ) {
+        let Some(pane) = self.panes.get(&pane_id) else { return };
+        let cell = self.terminal_cell(pane, x, y, scale_factor);
+        // Wheel input belongs only to the pane under the pointer, even in broadcast mode.
+        let local = shift || pane.conn_state != PaneConnState::Connected || pane.pending_host_key.is_some();
+        if let Some(bytes) = pane.engine.scroll_wheel(delta_px, cell, local)
+            && let Some(transport) = &pane.transport
+            && let Err(err) = transport.write(&bytes)
+        {
+            tracing::warn!(%err, "Could not send terminal scroll input");
+        }
+    }
+
     /// Handles pointer interactions in a terminal grid area.
     /// `kind`: 0=left press, 1=left release, 2=drag, 3=right press, 4=middle press, 5=double click.
     pub fn handle_term_pointer(
@@ -5550,22 +5911,8 @@ impl AppController {
             return;
         }
 
-        let Some((cols, rows)) = self.panes.get(&pane_id).map(|p| p.engine.dimensions()) else {
-            return;
-        };
-        if cols == 0 || rows == 0 {
-            return;
-        }
-
-        let scale = scale_factor.max(1.0);
-        let cell_w = self.rasterizer.cell_w.max(1) as f32;
-        let cell_h = self.rasterizer.cell_h.max(1) as f32;
-        let col = ((x.max(0.0) * scale) / cell_w).floor() as usize;
-        let row = ((y.max(0.0) * scale) / cell_h).floor() as usize;
-        let pt = CellPoint {
-            row: row.min(rows - 1),
-            col: col.min(cols - 1),
-        };
+        let Some(pane) = self.panes.get(&pane_id) else { return };
+        let pt = self.terminal_cell(pane, x, y, scale_factor);
 
         let copy_on_select = self.settings.copy_on_select;
         let theme = self.active_terminal_theme();
@@ -5668,28 +6015,76 @@ impl AppController {
         }
     }
 
-    pub fn paste_text_to_pane(&self, pane_id: PaneId, text: &str) {
-        if text.is_empty() {
+    pub fn quoted_drop_path(&self, pid: PaneId, path: &str) -> Option<String> {
+        let pane = self.panes.get(&pid)?;
+        if pane.conn_state != PaneConnState::Connected || pane.pending_host_key.is_some() {
+            return None;
+        }
+        pane.transport.as_ref()?;
+        pane.path_shell.as_ref()?.quote(path)
+    }
+
+    /// A path drop is a single, literal argument for the pane under the mouse.
+    /// It never sends Enter or broadcasts to other terminals.
+    pub fn drop_explorer_path(&mut self, pid: PaneId, path: &str) -> bool {
+        let Some(quoted) = self.quoted_drop_path(pid, path) else {
+            return false;
+        };
+        self.write_path_to_pane(pid, &quoted)
+    }
+
+    fn write_path_to_pane(&mut self, pid: PaneId, path: &str) -> bool {
+        let Some(pane) = self.panes.get_mut(&pid) else {
+            return false;
+        };
+        let Some(transport) = &pane.transport else {
+            return false;
+        };
+        let wrapped;
+        let payload = if pane.engine.bracketed_paste() {
+            wrapped = format!("\x1b[200~{path}\x1b[201~");
+            wrapped.as_str()
+        } else {
+            path
+        };
+        if transport.write(payload.as_bytes()).is_err() {
+            return false;
+        }
+        pane.follow_input();
+        true
+    }
+
+    pub fn paste_text_to_pane(&mut self, pane_id: PaneId, text: &str) {
+        if text.is_empty() || self.image_pastes.pending(pane_id) {
             return;
         }
         for pid in self.target_panes_for_input(pane_id) {
-            if let Some(pane) = self.panes.get(&pid) {
+            if self.image_pastes.pending(pid) {
+                continue;
+            }
+            if let Some(pane) = self.panes.get_mut(&pid) {
                 if pane.conn_state != PaneConnState::Connected || pane.pending_host_key.is_some() {
                     continue;
                 }
                 if let Some(ref transport) = pane.transport {
-                    if pane.engine.bracketed_paste() {
+                    let result = if pane.engine.bracketed_paste() {
                         let wrapped = format!("\x1b[200~{text}\x1b[201~");
-                        let _ = transport.write(wrapped.as_bytes());
+                        transport.write(wrapped.as_bytes())
                     } else {
-                        let _ = transport.write(text.as_bytes());
+                        transport.write(text.as_bytes())
+                    };
+                    if result.is_ok() {
+                        pane.follow_input();
                     }
                 }
             }
         }
     }
 
-    pub fn paste_to_pane(&self, pane_id: PaneId) {
+    pub fn paste_to_pane(&mut self, pane_id: PaneId) {
+        if self.image_pastes.pending(pane_id) {
+            return;
+        }
         match read_from_clipboard() {
             Ok(text) => self.paste_text_to_pane(pane_id, &text),
             Err(err) => tracing::warn!(%err, "Could not read the clipboard"),
@@ -5894,7 +6289,7 @@ impl AppController {
         self.ui_dirty = true;
     }
 
-    pub fn send_snippet_text(&self, rendered: &str) {
+    pub fn send_snippet_text(&mut self, rendered: &str) {
         let Some(focused) = self.active_focused_pane_id() else {
             return;
         };
@@ -5904,12 +6299,14 @@ impl AppController {
             format!("{rendered}\r")
         };
         for pid in self.target_panes_for_input(focused) {
-            if let Some(pane) = self.panes.get(&pid) {
+            if let Some(pane) = self.panes.get_mut(&pid) {
                 if pane.conn_state != PaneConnState::Connected || pane.pending_host_key.is_some() {
                     continue;
                 }
-                if let Some(ref transport) = pane.transport {
-                    let _ = transport.write(payload.as_bytes());
+                if let Some(ref transport) = pane.transport
+                    && transport.write(payload.as_bytes()).is_ok()
+                {
+                    pane.follow_input();
                 }
             }
         }
@@ -6451,6 +6848,7 @@ impl AppController {
             &merged.snippets,
             &deleted,
         )?;
+        self.host_tools.vnc_list_dirty |= !deleted.hosts.is_empty();
         *ws = updated;
         if workspace_id == self.settings.active_workspace_id {
             self.hosts = store.list_hosts(workspace_id)?;
@@ -7020,5 +7418,65 @@ fn trigger_wake(wake_cb: &WakeCallback, wake_pending: &Arc<AtomicBool>) {
         && let Some(ref f) = *guard
     {
         f();
+    }
+}
+
+#[cfg(test)]
+mod session_selection_tests {
+    use super::{AppController, PathShell};
+
+    #[test]
+    fn sftp_startup_preserves_shell_history_across_restored_folders() {
+        use std::sync::{Arc, Mutex};
+        use termledge_core::{ssh_config::import_ssh_config, store::Store, terminal::SmartCdTarget};
+
+        // No SSH task runs on this runtime until block_on.
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let mut ctrl = AppController::new(Arc::new(Mutex::new(store)), runtime);
+        ctrl.hosts = import_ssh_config("Host demo\n  HostName localhost\n", "ws-personal");
+        let id = ctrl.hosts[0].id.clone();
+        for restored in ["/last-session", "/repo/sub"] {
+            ctrl.open_host(&id, None);
+            let pid = ctrl.active_focused_pane_id().unwrap();
+            ctrl.apply_terminal_cwd_sync(pid, "/repo");
+            ctrl.apply_terminal_cwd_sync(pid, "/repo/sub");
+            let pane = ctrl.panes.get_mut(&pid).unwrap();
+            let list = pane.sftp_ready_cwd("/home/me", restored, true, &mut ctrl.explorer_prev_dirs);
+            assert_eq!(list.as_deref(), (restored != "/repo/sub").then_some("/repo/sub"));
+            ctrl.apply_smart_cd_target(pid, &SmartCdTarget::Previous);
+            let cwd = ctrl.panes[&pid].pending_remote_cwd.as_ref().unwrap();
+            assert_eq!(cwd.path, "/repo");
+            assert_eq!(cwd.previous.as_deref(), Some("/repo/sub"));
+        }
+    }
+
+    #[test]
+    fn paths_are_quoted_for_the_original_shell() {
+        for shell in ["pwsh", "PowerShell"] {
+            let ps = PathShell::local(shell);
+            assert_eq!(ps.quote("a'b‘c’d‚e‛").as_deref(), Some("'a''b‘‘c’’d‚‚e‛‛'"));
+            assert!(ps.quote("a\rb").is_none());
+        }
+        let cmd = PathShell::local("CMD");
+        assert_eq!(cmd.quote("C:\\").as_deref(), Some("\"C:\\.\""));
+        for path in ["a\"b", "%var%", "!var!", "a\nb"] {
+            assert!(cmd.quote(path).is_none());
+        }
+        for shell in ["fish", "bash", "zsh"] {
+            let posix = PathShell::local(shell);
+            assert_eq!(posix.quote("a'b\\").as_deref(), Some(r"'a'\''b'\\''"));
+        }
+    }
+
+    #[test]
+    fn file_transfer_prefers_the_focused_live_session_unless_explicitly_selected() {
+        let live = [(1, "a".into(), "".into()), (2, "b".into(), "".into())];
+        let target = AppController::transfer_target;
+        assert_eq!(target(None, Some(2), Some(1), &live), Some(2));
+        assert_eq!(target(Some(1), Some(2), None, &live), Some(1));
+        assert_eq!(target(None, Some(3), Some(2), &live), Some(2));
+        assert_eq!(target(None, None, Some(3), &live), Some(1));
+        assert_eq!(target(Some(1), Some(2), Some(1), &[]), None);
     }
 }

@@ -2,6 +2,8 @@
 //! auto-reconnect with last-directory restore, and remote file editing.
 
 pub mod client;
+mod clipboard;
+pub use clipboard::{ImageSession, RemoteImage};
 pub mod entries;
 pub mod error;
 pub mod queue;

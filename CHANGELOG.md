@@ -1,3 +1,25 @@
+# TermLedge 0.1.3
+
+## Terminal and file transfers
+
+- Paste screenshots into local and SSH terminal apps with ⌘V or Ctrl+Shift+V. TermLedge saves a temporary PNG, uploads it over SFTP for SSH sessions and inserts the path only into the focused pane. Press Esc to cancel a pending paste.
+- **Go to this directory** now updates the sidebar when **Follow terminal** is enabled. Browsing folders in the sidebar keeps the terminal’s `cd -` history intact. Older SFTP responses can no longer undo a more recent directory change.
+- Drag a file or folder from the sidebar onto a terminal to insert its quoted path. The drop targets that split only, even when broadcast is on. Press Enter yourself to run the command.
+- Fixed wheel and trackpad scrolling in Codex CLI and other full-screen terminal apps. Slow gestures now scroll reliably in regular shells too.
+- Typing or pasting while reading scrollback returns you to the live prompt and preserves your history.
+- Opening File Transfer from a connected SSH pane now selects that session. You can still switch sessions in File Transfer.
+- Fixed a macOS crash when choosing Download from the sidebar. The Save and Upload dialogs now let terminal updates continue while you choose files.
+
+## Host tools
+
+- Save named VNC shortcuts and reconnect from the selected SSH host’s recent desktops in one click.
+- Open Ports, Containers and VNC in a resizable right panel that follows the active SSH session.
+- **Ports** lists TCP listeners on a connected SSH server. Click a port to connect, or right-click to choose a protocol, copy the address or forward to a local port. Optional refresh runs every five seconds.
+- **VNC** opens an interactive remote desktop in a new tab. The system viewer and manual forwarding are also available. Connect to the SSH host itself or specify another IP address or hostname reachable from it.
+- **Containers** lists Docker containers, Podman containers and Incus instances on this computer or a connected SSH host.
+- Copy, cut and paste plain text between the focused VNC desktop and your computer. Use the clipboard menu for manual transfers and Mac shortcuts.
+- VNC automatically adjusts color depth to the connection. Choose Low, Medium or High to override it without changing the remote screen resolution.
+
 # TermLedge 0.1.2
 
 ## Interface and file transfers

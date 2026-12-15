@@ -1,0 +1,224 @@
+import { Theme } from "theme.slint";
+import { Shell, MenuAction } from "chrome.slint";
+import { Workspace } from "workspace.slint";
+import { Icons } from "icons.slint";
+import { Label, Icon, IconButton, Button, TextField, Spinner } from "controls.slint";
+
+export global RemoteDesktop {
+    in property <int> session;
+    in property <string> target;
+    in property <image> frame;
+    in property <string> error;
+    in property <bool> login;
+    // 0 = Auto, 1 = Low, 2 = Medium, 3 = High
+    in property <int> quality;
+    in property <int> depth;
+    callback set-quality(int);
+    in property <string> clipboard-notice;
+    in property <bool> mac-keys;
+    callback set-mac-keys(bool);
+    callback clipboard(string, bool);
+    callback read-clipboard() -> string;
+    callback write-clipboard(string) -> bool;
+    callback password(string);
+    callback reconnect();
+    callback change-destination();
+    callback key(string, bool);
+    callback pointer(int, float, float);
+    callback release();
+}
+
+export component DesktopView inherits Rectangle {
+    background: Theme.canvas-solid;
+    clip: true;
+    property <int> session: RemoteDesktop.session;
+    property <bool> ready: RemoteDesktop.frame.width > 0;
+    property <int> epoch: Workspace.focus-epoch;
+    function grab-focus() {
+        if Shell.overlay == 0 && root.ready { keyboard.focus(); }
+    }
+    init => { root.grab-focus(); }
+    changed session => { root.grab-focus(); }
+    changed epoch => { root.grab-focus(); }
+    changed ready => { root.grab-focus(); }
+    toolbar := HorizontalLayout {
+        y: 0px;
+        height: 34px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        cross-axis-alignment: center;
+        Icon { source: Icons.theme-system; colorize: Theme.accent; }
+        Label { text: RemoteDesktop.target; horizontal-stretch: 1; font-weight: 600; }
+        if root.ready && RemoteDesktop.clipboard-notice != "": Label {
+            text: RemoteDesktop.clipboard-notice;
+            color: Theme.text-2;
+            max-width: max(90px, root.width - 250px);
+        }
+        if root.ready && RemoteDesktop.clipboard-notice == "": Label {
+            text: RemoteDesktop.frame.width + " × " + RemoteDesktop.frame.height;
+            color: Theme.text-3;
+        }
+        if root.ready: Button {
+            property <[string]> presets: ["Auto", "Low", "Medium", "High"];
+            text: self.presets[RemoteDesktop.quality] + " · " + (RemoteDesktop.depth == 1 ? "8-bit" : RemoteDesktop.depth == 2 ? "16-bit" : "24-bit") + " ▾";
+            clicked => { quality-menu.show(); }
+            quality-menu := PopupWindow {
+                x: parent.width - self.width;
+                y: parent.height + 3px;
+                width: 228px;
+                Rectangle {
+                    background: Theme.raised;
+                    border-radius: 7px;
+                    border-color: Theme.border;
+                    border-width: 1px;
+                }
+                VerticalLayout {
+                    padding: 5px;
+                    Label { height: 26px; text: "  Picture quality"; font-weight: 600; }
+                    for name[i] in ["Auto · Connection speed", "Low · 8-bit color", "Medium · 16-bit color", "High · 24-bit color"]: MenuAction {
+                        icon: i == 0 ? Icons.broadcast : Icons.image-picker;
+                        text: name;
+                        current: RemoteDesktop.quality == i;
+                        chosen => { quality-menu.close(); RemoteDesktop.set-quality(i); root.grab-focus(); }
+                    }
+                }
+            }
+        }
+        if root.ready: IconButton {
+            icon: Icons.copy;
+            label: "Clipboard";
+            clicked => { clipboard-menu.show(); }
+            clipboard-menu := PopupWindow {
+                x: parent.width - self.width;
+                y: parent.height + 3px;
+                width: 246px;
+                Rectangle {
+                    background: Theme.raised;
+                    border-radius: 7px;
+                    border-color: Theme.border;
+                    border-width: 1px;
+                }
+                VerticalLayout {
+                    padding: 5px;
+                    MenuAction {
+                        icon: Icons.upload; text: "Send local clipboard";
+                        chosen => { clipboard-menu.close(); RemoteDesktop.clipboard("send", false); root.grab-focus(); }
+                    }
+                    MenuAction {
+                        icon: Icons.download; text: "Get remote clipboard";
+                        chosen => { clipboard-menu.close(); RemoteDesktop.clipboard("get", false); root.grab-focus(); }
+                    }
+                    Rectangle { height: 1px; background: Theme.hairline; }
+                    MenuAction {
+                        icon: Icons.keyboard; text: "Remote Ctrl shortcuts"; current: !RemoteDesktop.mac-keys;
+                        chosen => { clipboard-menu.close(); RemoteDesktop.set-mac-keys(false); root.grab-focus(); }
+                    }
+                    MenuAction {
+                        icon: Icons.keyboard; text: "Remote Mac shortcuts"; current: RemoteDesktop.mac-keys;
+                        chosen => { clipboard-menu.close(); RemoteDesktop.set-mac-keys(true); root.grab-focus(); }
+                    }
+                }
+            }
+        }
+    }
+    Rectangle { y: toolbar.height - 1px; height: 1px; background: Theme.hairline; }
+    keyboard := FocusScope {
+        y: toolbar.height;
+        height: parent.height - self.y;
+        enabled: root.ready && Shell.overlay == 0;
+        key-pressed(event) => {
+            if Shell.tab-step(event) != 0 { return reject; }
+            if event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta &&
+                (event.text == "c" || event.text == "C" || event.text == "v" || event.text == "V" || event.text == "x" || event.text == "X") {
+                RemoteDesktop.clipboard(event.text, event.modifiers.shift);
+                return accept;
+            }
+            RemoteDesktop.key(event.text, true);
+            return accept;
+        }
+        key-released(event) => {
+            RemoteDesktop.key(event.text, false);
+            return accept;
+        }
+        changed has-focus => { if !self.has-focus { RemoteDesktop.release(); } }
+        if root.ready: Rectangle {
+            background: #101113;
+            property <length> pixel: min(self.width / max(1, RemoteDesktop.frame.width), self.height / max(1, RemoteDesktop.frame.height));
+            screen := Image {
+                source: RemoteDesktop.frame;
+                width: RemoteDesktop.frame.width * parent.pixel;
+                height: RemoteDesktop.frame.height * parent.pixel;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                image-fit: fill;
+            }
+            TouchArea {
+                x: screen.x;
+                y: screen.y;
+                width: screen.width;
+                height: screen.height;
+                function send(kind: int) {
+                    RemoteDesktop.pointer(kind, self.mouse-x / max(1px, self.width), self.mouse-y / max(1px, self.height));
+                }
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down || event.kind == PointerEventKind.up {
+                        keyboard.focus();
+                        self.send((event.button == PointerEventButton.left ? 1 : event.button == PointerEventButton.right ? 4 : 2)
+                            * (event.kind == PointerEventKind.down ? 1 : -1));
+                    } else if event.kind == PointerEventKind.move {
+                        self.send(0);
+                    } else if event.kind == PointerEventKind.cancel {
+                        RemoteDesktop.release();
+                    }
+                }
+                scroll-event(event) => {
+                    if event.delta-y != 0px { self.send(event.delta-y > 0px ? 8 : 16); }
+                    return accept;
+                }
+            }
+        }
+    }
+    if !root.ready: VerticalLayout {
+        y: toolbar.height;
+        height: parent.height - self.y;
+        width: min(340px, parent.width - 32px);
+        x: (parent.width - self.width) / 2;
+        alignment: center;
+        spacing: 12px;
+        if RemoteDesktop.login: VerticalLayout {
+            spacing: 10px;
+            property <int> current: root.session;
+            changed current => { secret.text = ""; }
+            init => { secret.focus-input(); }
+            function submit() {
+                RemoteDesktop.password(secret.text);
+                secret.text = "";
+            }
+            Label { text: "VNC password"; font-size: 16px; font-weight: 600; }
+            secret := TextField {
+                label: "VNC password"; password: true;
+                accepted(text) => { parent.submit(); }
+            }
+            Button { text: "Sign in"; kind: 1; clicked => { parent.submit(); } }
+        }
+        if RemoteDesktop.error != "": VerticalLayout {
+            spacing: 10px;
+            Label { text: "VNC unavailable"; font-size: 16px; font-weight: 600; horizontal-alignment: center; }
+            Text { text: RemoteDesktop.error; color: Theme.text-2; wrap: word-wrap; horizontal-alignment: center; }
+            HorizontalLayout {
+                padding-top: 6px;
+                alignment: center;
+                spacing: 8px;
+                Button { text: "Change destination"; clicked => { RemoteDesktop.change-destination(); } }
+                Button { text: "Reconnect"; kind: 1; clicked => { RemoteDesktop.reconnect(); } }
+            }
+        }
+        if RemoteDesktop.error == "" && !RemoteDesktop.login: HorizontalLayout {
+            alignment: center;
+            spacing: 8px;
+            Spinner { }
+            Label { text: "Connecting to VNC…"; }
+        }
+    }
+}

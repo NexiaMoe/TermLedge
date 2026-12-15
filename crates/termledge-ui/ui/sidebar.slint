@@ -25,6 +25,8 @@ export global FileExplorer {
     in-out property <string> menu-entry-path;
     in-out property <string> menu-entry-name;
     in-out property <bool> menu-entry-is-dir;
+    in-out property <bool> menu-can-go-to-dir;
+    callback can-go-to-dir() -> bool;
 
     // Bar under the filter. 0=none, 1=new folder, 2=rename, 3=confirm delete
     in-out property <int> inline-prompt: 0;
@@ -40,6 +42,9 @@ export global FileExplorer {
     callback open-file(string);
     // (entry path, is folder). Changes the directory of the active terminal.
     callback go-to-dir(string, bool);
+    pure callback path-data(string) -> data-transfer;
+    pure callback accepts-path(int, data-transfer) -> bool;
+    callback drop-path(int, data-transfer) -> bool;
     callback download-file(string);
     // Picks local files and uploads them into `current-path`.
     callback upload-here();
@@ -84,23 +89,30 @@ component ExplorerRow inherits Rectangle {
         background: root.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
     }
 
-    touch := TouchArea {
-        pointer-event(event) => {
-            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
-                FileExplorer.selected-path = root.entry.path;
-                FileExplorer.menu-entry-path = root.entry.path;
-                FileExplorer.menu-entry-name = root.entry.name;
-                FileExplorer.menu-entry-is-dir = root.entry.is-dir;
-                FileExplorer.menu-x = self.absolute-position.x + self.mouse-x;
-                FileExplorer.menu-y = self.absolute-position.y + self.mouse-y;
-                FileExplorer.menu-open = true;
+    DragArea {
+        enabled: root.entry.path != "";
+        allow-copy: true;
+        data: FileExplorer.path-data(root.entry.path);
+        drag-image: root.entry.is-dir ? Icons.folder : Icons.file;
+        touch := TouchArea {
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                    FileExplorer.selected-path = root.entry.path;
+                    FileExplorer.menu-entry-path = root.entry.path;
+                    FileExplorer.menu-entry-name = root.entry.name;
+                    FileExplorer.menu-entry-is-dir = root.entry.is-dir;
+                    FileExplorer.menu-x = self.absolute-position.x + self.mouse-x;
+                    FileExplorer.menu-y = self.absolute-position.y + self.mouse-y;
+                    FileExplorer.menu-can-go-to-dir = FileExplorer.can-go-to-dir();
+                    FileExplorer.menu-open = true;
+                }
             }
-        }
-        clicked => {
-            FileExplorer.selected-path = root.entry.path;
-        }
-        double-clicked => {
-            root.open();
+            clicked => {
+                FileExplorer.selected-path = root.entry.path;
+            }
+            double-clicked => {
+                root.open();
+            }
         }
     }
 
@@ -360,6 +372,8 @@ export component Sidebar inherits Rectangle {
 component MenuRow inherits Rectangle {
     in property <string> text;
     in property <bool> danger;
+    in property <bool> enabled: true;
+    opacity: root.enabled ? 1 : 0.5;
     callback clicked;
 
     height: 28px;
@@ -368,12 +382,16 @@ component MenuRow inherits Rectangle {
 
     accessible-role: button;
     accessible-label: root.text;
+    accessible-enabled: root.enabled;
     accessible-action-default => {
-        FileExplorer.menu-open = false;
-        root.clicked();
+        if (root.enabled) {
+            FileExplorer.menu-open = false;
+            root.clicked();
+        }
     }
 
     touch := TouchArea {
+        enabled: root.enabled;
         clicked => {
             FileExplorer.menu-open = false;
             root.clicked();
@@ -419,6 +437,7 @@ export component ExplorerContextMenu inherits Card {
 
         MenuRow {
             text: "Go to this directory";
+            enabled: FileExplorer.menu-can-go-to-dir;
             clicked => {
                 FileExplorer.go-to-dir(root.path, root.is-dir);
             }

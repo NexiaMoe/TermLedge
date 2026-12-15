@@ -117,7 +117,7 @@ impl TunnelManager {
         self.stop_tunnel(&tunnel.id).await;
 
         let result = match tunnel.kind {
-            TunnelKind::Local => self.start_local_tunnel(tunnel, handle).await,
+            TunnelKind::Local => Self::start_local_tunnel(tunnel, handle).await,
             TunnelKind::Remote => self.start_remote_tunnel(tunnel, handle, remote_forwards).await,
             TunnelKind::Dynamic => self.start_dynamic_tunnel(tunnel, handle).await,
         };
@@ -146,7 +146,6 @@ impl TunnelManager {
     }
 
     async fn start_local_tunnel(
-        &self,
         tunnel: &TunnelConfig,
         handle: Arc<client::Handle<ClientHandler>>,
     ) -> Result<ActiveTunnel, TunnelError> {
@@ -180,8 +179,11 @@ impl TunnelManager {
         let err_slot = last_error.clone();
 
         let task = tokio::spawn(async move {
+            // Dropping the listener must also end its established SSH channels.
+            let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
+                    Some(_) = connections.join_next(), if !connections.is_empty() => {}
                     _ = &mut shutdown_rx => {
                         break;
                     }
@@ -192,7 +194,7 @@ impl TunnelManager {
                                 let target_host = target_host.clone();
                                 let conn_counter = conn_counter.clone();
                                 let err_slot = err_slot.clone();
-                                tokio::spawn(async move {
+                                connections.spawn(async move {
                                     let _guard = ConnectionGuard::new(conn_counter);
                                     let peer_ip = peer_addr.ip().to_string();
                                     let peer_port = u32::from(peer_addr.port());
@@ -522,6 +524,52 @@ impl TunnelManager {
             TunnelRuntime::Remote { bind_port, .. } => Some(*bind_port),
             TunnelRuntime::Listener { .. } => None,
         }
+    }
+}
+
+/// A loopback-only local forward owned by a single terminal session. Dropping
+/// the last sender in the listener runtime signals shutdown, including on cancellation.
+pub struct SessionForward {
+    active: ActiveTunnel,
+    pub local_port: u16,
+}
+
+impl SessionForward {
+    pub async fn start(
+        session: &crate::client::SshSession,
+        host: &str,
+        port: u16,
+        local_port: u16,
+    ) -> Result<Self, TunnelError> {
+        let config = TunnelConfig {
+            id: String::new(),
+            host_id: String::new(),
+            kind: TunnelKind::Local,
+            bind_addr: "127.0.0.1".into(),
+            bind_port: local_port,
+            target_host: host.into(),
+            target_port: port,
+            enabled: true,
+            updated_at_us: 0,
+        };
+        let active = TunnelManager::start_local_tunnel(&config, session.handle()).await?;
+        let TunnelRuntime::Listener {
+            local_addr: Some(addr),
+            ..
+        } = &active.runtime
+        else {
+            return Err(TunnelError::InvalidConfig(
+                "Cannot determine local port".into(),
+            ));
+        };
+        Ok(Self {
+            local_port: addr.port(),
+            active,
+        })
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.active.last_error.lock().ok()?.clone()
     }
 }
 

@@ -1,3 +1,5 @@
+mod vnc;
+pub use vnc::{VncDestination, VncScope};
 use crate::model::{
     AppSettings, EnvTag, Host, KnownHostEntry, Protocol, ProxyConfig, SerialConfig, Snippet,
     TunnelConfig, TunnelKind, WindowTint, WorkspaceProfile,
@@ -10,6 +12,12 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("Use a shortcut name of 1 to 64 characters.")]
+    InvalidShortcutName,
+    #[error("This host has 100 VNC shortcuts. Remove one to save another.")]
+    ShortcutLimit,
+    #[error("This SSH host was deleted. Connect to a saved host or use Quick Connect to save shortcuts.")]
+    MissingVncHost,
     #[error("sqlite error: {0}")]
     Sql(#[from] rusqlite::Error),
     #[error("serialization error: {0}")]
@@ -94,6 +102,17 @@ impl Store {
                  updated_at INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_hosts_workspace ON hosts(workspace_id);
+
+             CREATE TABLE IF NOT EXISTS vnc_destinations (
+                 workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                 ssh_key TEXT NOT NULL,
+                 host_id TEXT REFERENCES hosts(id) ON DELETE CASCADE,
+                 address TEXT NOT NULL,
+                 port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+                 name TEXT NOT NULL DEFAULT '',
+                 last_used INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY(workspace_id, ssh_key, address, port)
+             );
 
              CREATE TABLE IF NOT EXISTS tunnels (
                  id TEXT PRIMARY KEY,

@@ -104,10 +104,8 @@ fn main() -> anyhow::Result<()> {
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(a) = weak.upgrade() {
                     MAIN_CTRL.with(|slot| {
-                        if let Some(ctrl_rc) = slot.borrow().as_ref()
-                            && let Ok(mut guard) = ctrl_rc.try_borrow_mut()
-                        {
-                            guard.tick(&a);
+                        if let Some(ctrl_rc) = slot.borrow().as_ref() {
+                            AppController::tick_if_idle(ctrl_rc, &a);
                         }
                     });
                 } else {
@@ -130,6 +128,7 @@ fn main() -> anyhow::Result<()> {
     wire_settings(&app, ctrl.clone());
     wire_overlays(&app, ctrl.clone());
     wire_file_transfer(&app, ctrl.clone());
+    wire_host_tools(&app, ctrl.clone());
     wire_tunnels(&app, ctrl.clone());
     wire_snippets(&app, ctrl.clone());
     wire_vault(&app, ctrl.clone());
@@ -142,7 +141,7 @@ fn main() -> anyhow::Result<()> {
     let tick_weak = app.as_weak();
     timer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
         if let Some(a) = tick_weak.upgrade() {
-            tick_ctrl.borrow_mut().tick(&a);
+            AppController::tick_if_idle(&tick_ctrl, &a);
         }
     });
 
@@ -353,14 +352,8 @@ fn wire_shell(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                 2 => c.borrow().prepare_quick_connect(&a),
                 3 => c.borrow().sync_settings_ui(&a),
                 6 => {
-                    let mut st = c.borrow_mut();
                     let active = a.global::<Shell>().get_active_tool_panel();
-                    if active == 0 {
-                        st.refresh_local_entries();
-                    }
-                    st.sync_file_transfer_ui(&a);
-                    st.sync_tunnels_ui(&a);
-                    st.sync_snippets_ui(&a);
+                    c.borrow_mut().open_tool_panel(&a, active);
                 }
                 7 => {
                     let st = c.borrow();
@@ -430,8 +423,7 @@ fn wire_workspace(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     ws.on_select_tab(move |id| {
         if let Some(a) = w.upgrade() {
             let mut st = c.borrow_mut();
-            let ws_id = st.settings.active_workspace_id.clone();
-            st.active_tab_by_ws.insert(ws_id, id as u64);
+            st.select_tab(id as u64);
             st.sync_ui(&a);
             let wg = a.global::<Workspace>();
             wg.set_focus_epoch(wg.get_focus_epoch() + 1);
@@ -556,13 +548,13 @@ fn wire_workspace(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
             .handle_term_key(pane_id as u64, text.as_str(), control, alt, shift, meta)
     });
 
+    let w = app.as_weak();
     let c = ctrl.clone();
-    ws.on_term_scroll(move |pane_id, delta_px| {
-        let lines = (delta_px / 18.0).round() as i32;
-        if lines != 0
-            && let Some(p) = c.borrow().panes.get(&(pane_id as u64))
-        {
-            p.engine.scroll_lines(lines);
+    ws.on_term_scroll(move |pane_id, delta_px, x, y, shift| {
+        if let Some(a) = w.upgrade() {
+            c.borrow().handle_term_scroll(
+                pane_id as u64, delta_px, x, y, a.window().scale_factor(), shift,
+            );
         }
     });
 
@@ -737,8 +729,74 @@ fn wire_hosts_home(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     });
 }
 
+// Only one native sheet at a time. Return from the UI callback and release
+// controller borrows before the OS starts its nested event loop.
+fn show_file_dialog<F: Future<Output = ()> + 'static>(
+    app: &AppWindow,
+    show: impl FnOnce(AppWindow) -> F + 'static,
+) {
+    thread_local! {
+        static OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if OPEN.replace(true) {
+        return;
+    }
+    let weak = app.as_weak();
+    if let Err(err) = slint::spawn_local(async move {
+        if let Some(app) = weak.upgrade() {
+            show(app).await;
+        }
+        OPEN.set(false);
+    }) {
+        OPEN.set(false);
+        tracing::error!("Could not open file dialog: {err}");
+    }
+}
+
+fn show_explorer_dialog(
+    app: &AppWindow,
+    ctrl: &Rc<RefCell<AppController>>,
+    transfer: Option<app::ExplorerTransfer>,
+) {
+    let Some(transfer) = transfer else { return };
+    let ctrl = ctrl.clone();
+    show_file_dialog(app, move |a| async move {
+        let paths = transfer.pick_files(&a).await;
+        ctrl.borrow_mut().finish_explorer_transfer(transfer, paths);
+    });
+}
+
 fn wire_file_explorer(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     let fe = app.global::<FileExplorer>();
+
+    // In-process data keeps remote paths out of the OS file drag protocol.
+    struct ExplorerPath(String);
+    fe.on_path_data(|path| {
+        let mut data = slint::DataTransfer::default();
+        data.set_user_data(Rc::new(ExplorerPath(path.to_string())));
+        data
+    });
+    let c = ctrl.clone();
+    fe.on_accepts_path(move |id, data| {
+        let Some(item) = data.user_data() else {
+            return false;
+        };
+        let Some(path) = item.downcast_ref::<ExplorerPath>() else {
+            return false;
+        };
+        c.try_borrow()
+            .is_ok_and(|st| st.quoted_drop_path(id as u64, &path.0).is_some())
+    });
+    let c = ctrl.clone();
+    fe.on_drop_path(move |id, data| {
+        let Some(item) = data.user_data() else {
+            return false;
+        };
+        let Some(path) = item.downcast_ref::<ExplorerPath>() else {
+            return false;
+        };
+        c.borrow_mut().drop_explorer_path(id as u64, &path.0)
+    });
 
     let w = app.as_weak();
     let c = ctrl.clone();
@@ -780,6 +838,14 @@ fn wire_file_explorer(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
         }
     });
 
+    let c = ctrl.clone();
+    fe.on_can_go_to_dir(move || {
+        let Ok(st) = c.try_borrow() else { return false };
+        st.active_focused_pane_id()
+            .and_then(|pid| st.panes.get(&pid))
+            .is_some_and(|pane| pane.can_change_directory())
+    });
+
     let w = app.as_weak();
     let c = ctrl.clone();
     fe.on_go_to_dir(move |entry_path, is_dir| {
@@ -795,9 +861,8 @@ fn wire_file_explorer(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     let c = ctrl.clone();
     fe.on_download_file(move |remote_path| {
         if let Some(a) = w.upgrade() {
-            let mut st = c.borrow_mut();
-            st.explorer_download_file(remote_path.as_str());
-            st.sync_ui(&a);
+            let transfer = c.borrow_mut().explorer_download_file(remote_path.as_str());
+            show_explorer_dialog(&a, &c, transfer);
         }
     });
 
@@ -805,9 +870,8 @@ fn wire_file_explorer(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     let c = ctrl.clone();
     fe.on_upload_here(move || {
         if let Some(a) = w.upgrade() {
-            let mut st = c.borrow_mut();
-            st.explorer_upload_here();
-            st.sync_ui(&a);
+            let transfer = c.borrow_mut().explorer_upload_here();
+            show_explorer_dialog(&a, &c, transfer);
         }
     });
 
@@ -1045,9 +1109,16 @@ fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     let c = ctrl.clone();
     s.on_choose_bg_image(move || {
         if let Some(a) = w.upgrade() {
-            let mut st = c.borrow_mut();
-            st.choose_bg_image(&a);
-            st.sync_ui(&a);
+            let ctrl = c.clone();
+            show_file_dialog(&a, move |a| async move {
+                let dialog = rfd::AsyncFileDialog::new()
+                    .add_filter("Images", &["png", "jpg", "jpeg", "webp"]);
+                if let Some(file) = app::parent_dialog(&a, dialog).pick_file().await {
+                    let mut st = ctrl.borrow_mut();
+                    st.set_bg_image(&a, Some(file.path()));
+                    st.sync_ui(&a);
+                }
+            });
         }
     });
 
@@ -1056,7 +1127,7 @@ fn wire_settings(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     s.on_remove_bg_image(move || {
         if let Some(a) = w.upgrade() {
             let mut st = c.borrow_mut();
-            st.remove_bg_image(&a);
+            st.set_bg_image(&a, None);
             st.sync_ui(&a);
         }
     });
@@ -1349,11 +1420,14 @@ fn wire_overlays(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                     "act:file-transfer" => {
                         st.open_file_transfer(&a, None);
                     }
+                    "act:ports" => st.open_tool_panel(&a, 3),
+                    "act:containers" => st.open_tool_panel(&a, 4),
+                    "act:vnc" => st.open_tool_panel(&a, 5),
                     "act:tunnels" => {
-                        st.open_tunnels_panel(&a, false);
+                        st.open_tool_panel(&a, 1);
                     }
                     "act:snippets" => {
-                        st.open_snippets_panel(&a, false);
+                        st.open_tool_panel(&a, 2);
                     }
                     "act:vault" => {
                         st.open_vault_modal(&a);
@@ -1389,7 +1463,19 @@ fn wire_overlays(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                         a.global::<Shell>().set_overlay(3);
                     }
                     "act:export-ssh" => {
-                        st.export_hosts_ssh_config();
+                        let content = termledge_core::ssh_config::export_ssh_config(&st.hosts);
+                        show_file_dialog(&a, move |a| async move {
+                            let mut dialog =
+                                rfd::AsyncFileDialog::new().set_file_name("ssh_config");
+                            if let Some(home) = dirs::home_dir() {
+                                dialog = dialog.set_directory(home);
+                            }
+                            if let Some(file) = app::parent_dialog(&a, dialog).save_file().await
+                                && let Err(err) = std::fs::write(file.path(), content)
+                            {
+                                tracing::error!("Could not export SSH configuration: {err}");
+                            }
+                        });
                     }
                     _ => {}
                 }
@@ -1429,10 +1515,25 @@ fn wire_overlays(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
     });
 
     let w = app.as_weak();
-    let c = ctrl.clone();
     ov.on_qc_choose_identity(move || {
         if let Some(a) = w.upgrade() {
-            c.borrow().choose_identity_file(&a);
+            let host = a.global::<Overlays>().get_qc_editing_host_id();
+            show_file_dialog(&a, move |a| async move {
+                let mut dialog = rfd::AsyncFileDialog::new();
+                if let Some(dir) = dirs::home_dir()
+                    .map(|p| p.join(".ssh"))
+                    .filter(|p| p.is_dir())
+                {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(file) = app::parent_dialog(&a, dialog).pick_file().await
+                    && a.global::<Shell>().get_overlay() == 2
+                    && a.global::<Overlays>().get_qc_editing_host_id() == host
+                {
+                    let path = app::normalize_identity_path(&file.path().to_string_lossy());
+                    a.global::<Overlays>().set_qc_identity(path.into());
+                }
+            });
         }
     });
 
@@ -1530,6 +1631,127 @@ fn wire_overlays(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
                 st.select_workspace(&first_id);
             }
             st.sync_ui(&a);
+        }
+    });
+}
+
+fn wire_host_tools(app: &AppWindow, ctrl: Rc<RefCell<AppController>>) {
+    use app::ForwardAction;
+    let tools = app.global::<termledge_ui::HostTools>();
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    app.global::<Shell>().on_close_host_panel(move || {
+        if let Some(a) = w.upgrade() { c.borrow_mut().close_host_panel(&a); }
+    });
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    tools.on_save_vnc(move |name| {
+        w.upgrade().is_some_and(|a| c.borrow().save_vnc(&a, &name))
+    });
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    tools.on_remove_vnc(move |row| {
+        if let Some(a) = w.upgrade() { c.borrow().remove_vnc(&a, &row); }
+    });
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    tools.on_clear_vnc_history(move || {
+        if let Some(a) = w.upgrade() { c.borrow().clear_vnc_history(&a); }
+    });
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    tools.on_embedded(move |index| {
+        if let Some(a) = w.upgrade() { c.borrow_mut().open_embedded_vnc(&a,index); }
+    });
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    tools.on_copy_remote(move |index| {
+        if let Some(a) = w.upgrade() { c.borrow().copy_remote_port(&a,index); }
+    });
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    tools.on_reload_ports(move || {
+        if let Some(a) = w.upgrade() { c.borrow_mut().reload_ports(&a); }
+    });
+    let desktop = app.global::<termledge_ui::RemoteDesktop>();
+    let c = ctrl.clone();
+    desktop.on_password(move |value| c.borrow_mut().desktop_password(&value));
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    desktop.on_reconnect(move || {
+        if let Some(a) = w.upgrade() { c.borrow_mut().reconnect_desktop(&a); }
+    });
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    desktop.on_change_destination(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().change_desktop_destination(&a);
+        }
+    });
+    let c = ctrl.clone();
+    desktop.on_key(move |text,down| c.borrow_mut().desktop_key(&text,down));
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    desktop.on_set_quality(move |value| {
+        if let Some(a) = w.upgrade() { c.borrow_mut().desktop_quality(&a,value); }
+    });
+    desktop.on_read_clipboard(|| app::read_from_clipboard().unwrap_or_default().into());
+    desktop.on_write_clipboard(|text| app::copy_to_clipboard(&text).is_ok());
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    desktop.on_clipboard(move |action,shift| {
+        if let Some(a) = w.upgrade() { c.borrow_mut().desktop_clipboard(&a, &action, shift); }
+    });
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    desktop.on_set_mac_keys(move |enabled| {
+        if let Some(a) = w.upgrade() { c.borrow_mut().desktop_mac_keys(&a, enabled); }
+    });
+    let c = ctrl.clone();
+    desktop.on_pointer(move |kind,x,y| c.borrow_mut().desktop_pointer(kind,x,y));
+    let c = ctrl.clone();
+    desktop.on_release(move || {
+        if let Ok(mut st) = c.try_borrow_mut() { st.desktop_release(); }
+    });
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    tools.on_choose_host(move |id| {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().choose_tool_host(&a, &id);
+        }
+    });
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    tools.on_refresh(move || {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().refresh_host_panel(&a);
+        }
+    });
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    tools.on_forward(move |index, launch| {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().forward_host_port(&a, index, launch);
+        }
+    });
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    tools.on_stop(move |port| {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().forward_action(&a, port, ForwardAction::Stop);
+        }
+    });
+    let w = app.as_weak();
+    let c = ctrl.clone();
+    tools.on_copy_address(move |port| {
+        if let Some(a) = w.upgrade() {
+            c.borrow_mut().forward_action(&a, port, ForwardAction::Copy);
+        }
+    });
+    let w = app.as_weak();
+    tools.on_open_address(move |port| {
+        if let Some(a) = w.upgrade() {
+            ctrl.borrow_mut().forward_action(&a, port, ForwardAction::Open);
         }
     });
 }

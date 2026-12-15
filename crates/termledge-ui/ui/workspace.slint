@@ -12,7 +12,7 @@ export global Workspace {
     in property <bool> can-split: true;
     // The active tab is a File Transfer tab: the workspace area shows the file panes instead of terminals.
     in property <bool> active-tab-is-sftp: false;
-    // 0=Terminal, 1=Hosts page, 2=File Transfer
+    // 0=Terminal, 1=Hosts page, 2=File Transfer, 3=VNC
     in property <int> active-tab-kind: 0;
     // `active-tab-kind` with `active-tab-is-sftp` folded in.
     out property <int> tab-kind: self.active-tab-is-sftp ? 2 : self.active-tab-kind;
@@ -45,7 +45,7 @@ export global Workspace {
     // (pane, key text, control, alt, shift, meta) -> handled
     callback term-key(int, string, bool, bool, bool, bool) -> bool;
     // Scroll delta in logical pixels; positive scrolls toward older output.
-    callback term-scroll(int, float);
+    callback term-scroll(int, float, length, length, bool);
     // kind: 0=left press, 1=left release, 2=drag, 3=right press, 4=middle press, 5=double click.
     // Coordinates are relative to the terminal grid area.
     callback term-pointer(int, int, length, length);

@@ -30,8 +30,9 @@ export global Tunnels {
     callback delete-tunnel(string);
 }
 
-component HostSelect inherits Rectangle {
+export component HostSelect inherits Rectangle {
     in property <[HostOption]> options;
+    in property <string> empty-text: "No saved hosts";
     in property <string> current-id;
     in property <string> label;
     callback selected(string);
@@ -60,7 +61,7 @@ component HostSelect inherits Rectangle {
         if root.current-id == "": Label {
             x: 0;
             width: parent.width;
-            text: root.options.length == 0 ? "No saved hosts" : "Choose a host";
+            text: root.options.length == 0 ? root.empty-text : "Choose a host";
             color: Theme.text-3;
         }
         for option in root.options: Label {

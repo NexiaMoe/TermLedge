@@ -11,3 +11,6 @@ termledge-core = { path = "../termledge-core" }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-socks.workspace = true
+
+[dev-dependencies]
+rand.workspace = true

@@ -1,0 +1,431 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Shell, MenuAction } from "chrome.slint";
+import { HostOption } from "types.slint";
+import { HostSelect } from "tunnels.slint";
+import { ActionFocus, Button, Icon, IconButton, Label, SegmentedControl, Spinner, Switch, TextField } from "controls.slint";
+
+export struct HostRow {
+    name: string,
+    detail: string,
+    state: string,
+    running: bool,
+}
+
+export struct VncRow {
+    endpoint: string,
+    address: string,
+    port: string,
+    name: string,
+}
+
+export struct ForwardRow {
+    port: int,
+    scheme: string,
+    remote: string,
+    error: string,
+}
+
+export global HostTools {
+    in property <[HostOption]> hosts;
+    in property <string> host-id;
+    in property <[HostRow]> rows;
+    in property <[ForwardRow]> forwards;
+    in property <bool> loading;
+    in property <string> error;
+    in property <string> notice;
+    in-out property <int> engine;
+    in-out property <int> protocol;
+    in-out property <bool> auto-refresh;
+    callback copy-remote(int);
+    callback embedded(int);
+    callback reload-ports();
+    in-out property <string> destination: "127.0.0.1";
+    in-out property <string> vnc-port: "5900";
+    in property <[VncRow]> vnc-saved;
+    in property <[VncRow]> vnc-history;
+    callback save-vnc(string) -> bool;
+    callback remove-vnc(VncRow);
+    callback clear-vnc-history();
+    in-out property <string> local-port;
+    callback choose-host(string);
+    callback refresh();
+    // A row index of -1 selects the custom VNC destination.
+    callback forward(int, bool);
+    callback stop(int);
+    callback copy-address(int);
+    callback open-address(int);
+}
+
+component ActiveForwards inherits VerticalLayout {
+    in property <bool> compact;
+    spacing: 3px;
+    Rectangle { height: 1px; background: Theme.border; }
+    Label { height: 23px; text: "Active forwards  ·  " + HostTools.forwards.length; font-weight: 600; }
+    ListView {
+        height: min(HostTools.forwards.length, root.compact ? 1 : 3) * 50px;
+        for f in HostTools.forwards: Rectangle {
+            height: 50px;
+            HorizontalLayout {
+                padding-right: 10px;
+                cross-axis-alignment: center;
+                spacing: 3px;
+                Rectangle { width: 7px; height: 7px; border-radius: 4px; background: f.error == "" ? Theme.success : Theme.warning; }
+                VerticalLayout {
+                    padding-left: 5px;
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Label { text: "127.0.0.1:" + f.port; font-weight: 600; }
+                    Label { text: f.error == "" ? "→ " + f.remote : f.error; font-size: 12px; color: f.error == "" ? Theme.text-2 : Theme.warning; }
+                }
+                IconButton { icon: Icons.copy; label: "Copy local address"; clicked => { HostTools.copy-address(f.port); } }
+                IconButton { icon: Icons.external-link; label: "Open " + f.scheme; clicked => { HostTools.open-address(f.port); } }
+                IconButton { icon: Icons.close; danger: true; label: "Stop forwarding"; clicked => { HostTools.stop(f.port); } }
+            }
+        }
+    }
+}
+
+component PortLine inherits Rectangle {
+    in property <HostRow> item;
+    in property <int> index;
+    property <bool> vnc: root.item.name.to-float() >= 5900 && root.item.name.to-float() < 6000;
+    height: 46px;
+    border-radius: 6px;
+    background: actions.is-open ? Theme.selected : hit.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: "Connect to port " + root.item.name;
+    accessible-action-default => { root.connect(); }
+    function connect() {
+        if root.vnc { HostTools.embedded(root.index); }
+        else {
+            HostTools.protocol = root.item.name == "443" || root.item.name == "8443" ? 1 : 0;
+            HostTools.forward(root.index, true);
+        }
+    }
+    hit := TouchArea {
+        enabled: !HostTools.loading;
+        clicked => { root.connect(); }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                actions.show();
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 12px;
+        cross-axis-alignment: center;
+        spacing: 6px;
+        Label { text: root.item.name; width: 48px; font-weight: 600; color: Theme.accent; }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Label { text: root.item.state == "—" ? "TCP" : root.item.state; font-weight: 600; }
+            Label { text: root.item.detail; color: Theme.text-3; font-size: 12px; }
+        }
+        IconButton {
+            icon: Icons.more; label: "Port actions"; enabled: !HostTools.loading;
+            clicked => { actions.show(); }
+        }
+    }
+    actions := PopupWindow {
+        x: root.width - self.width - 12px;
+        y: root.height - 6px;
+        width: 188px;
+        Rectangle {
+            background: Theme.raised;
+            border-radius: 7px;
+            border-color: Theme.border;
+            border-width: 1px;
+        }
+        VerticalLayout {
+            padding: 5px;
+            MenuAction { icon: Icons.external-link; text: "Open HTTP"; chosen => { actions.close(); HostTools.protocol = 0; HostTools.forward(root.index, true); } }
+            MenuAction { icon: Icons.external-link; text: "Open HTTPS"; chosen => { actions.close(); HostTools.protocol = 1; HostTools.forward(root.index, true); } }
+            MenuAction { icon: Icons.theme-system; text: "Open VNC tab"; chosen => { actions.close(); HostTools.embedded(root.index); } }
+            MenuAction { icon: Icons.tunnel; text: "Forward to local"; chosen => { actions.close(); HostTools.protocol = root.vnc ? 2 : root.item.name == "443" || root.item.name == "8443" ? 1 : 0; HostTools.forward(root.index, false); } }
+            MenuAction { icon: Icons.copy; text: "Copy address"; chosen => { actions.close(); HostTools.copy-remote(root.index); } }
+        }
+    }
+}
+
+component InventoryView inherits VerticalLayout {
+    in property <bool> ports;
+    spacing: 6px;
+    if root.ports: HorizontalLayout {
+        height: 32px;
+        spacing: 7px;
+        cross-axis-alignment: center;
+        Label { text: "Local port"; color: Theme.text-2; }
+        TextField { width: 70px; label: "Local port"; placeholder: "Auto"; numeric: true; text <=> HostTools.local-port; }
+        Rectangle { horizontal-stretch: 1; }
+        Label { text: "5s refresh"; font-size: 12px; color: Theme.text-2; }
+        Switch { checked: HostTools.auto-refresh; label: "Refresh ports every 5 seconds"; toggled(value) => { HostTools.auto-refresh = value; } }
+    }
+    if !root.ports: SegmentedControl {
+        options: ["Docker", "Podman", "Incus"];
+        current: HostTools.engine;
+        selected(index) => { HostTools.engine = index; HostTools.refresh(); }
+    }
+    Label { height: 22px; text: (root.ports ? "Listening ports" : "Instances") + "  ·  " + HostTools.rows.length; font-weight: 600; }
+    Rectangle {
+        vertical-stretch: 1;
+        clip: true;
+        if HostTools.rows.length == 0: Label {
+            horizontal-alignment: center;
+            color: Theme.text-2;
+            text: HostTools.loading ? "Loading…" : HostTools.host-id == "" ? "Select a connected SSH host."
+                : HostTools.error != "" ? "" : root.ports ? "No TCP listeners found" : "No instances found";
+        }
+        if root.ports: ListView {
+            for row[i] in HostTools.rows: PortLine { item: row; index: i; }
+        }
+        if !root.ports: ListView {
+            for row in HostTools.rows: Rectangle {
+                height: 56px;
+                HorizontalLayout {
+                    padding-right: 12px;
+                    cross-axis-alignment: center;
+                    spacing: 8px;
+                    Rectangle { width: 7px; height: 7px; border-radius: 4px; background: row.running ? Theme.success : Theme.text-3; }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Label { text: row.name; horizontal-stretch: 1; font-weight: 600; }
+                            Label { text: row.state; max-width: root.width * 0.43; color: row.running ? Theme.success : Theme.text-2; font-size: 12px; }
+                        }
+                        Label { text: row.detail; color: Theme.text-3; font-size: 12px; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component VncForm inherits VerticalLayout {
+    in property <bool> show-hint;
+    alignment: start;
+    in-out property <string> shortcut-name;
+    in-out property <bool> saving;
+    function save() {
+        if root.can-connect && HostTools.save-vnc(root.shortcut-name) {
+            root.shortcut-name = "";
+            root.saving = false;
+        }
+    }
+    spacing: 8px;
+    property <bool> can-connect: HostTools.host-id != "" && !HostTools.loading && HostTools.destination != "" && HostTools.vnc-port != "";
+    HorizontalLayout {
+        height: 30px;
+        cross-axis-alignment: center;
+        Label { horizontal-stretch: 1; text: "VNC over SSH"; font-weight: 600; }
+        if HostTools.destination != "127.0.0.1": Button {
+            text: "Use SSH host";
+            clicked => { HostTools.destination = "127.0.0.1"; }
+        }
+    }
+    if root.show-hint: Text {
+        text: "Use 127.0.0.1 for this host or an address reachable from it.";
+        color: Theme.text-2; font-size: 13px; wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            spacing: 5px;
+            horizontal-stretch: 1;
+            Label { text: "IP or hostname"; color: Theme.text-2; }
+            TextField {
+                text <=> HostTools.destination; label: "VNC destination"; placeholder: "127.0.0.1";
+                accepted(text) => { if root.can-connect { HostTools.embedded(-1); } }
+            }
+        }
+        VerticalLayout {
+            spacing: 5px;
+            width: 70px;
+            Label { text: "Port"; color: Theme.text-2; }
+            TextField {
+                text <=> HostTools.vnc-port; label: "VNC port"; numeric: true;
+                accepted(text) => { if root.can-connect { HostTools.embedded(-1); } }
+            }
+        }
+    }
+    if root.saving: HorizontalLayout {
+        spacing: 5px;
+        cross-axis-alignment: center;
+        TextField {
+            horizontal-stretch: 1; label: "Shortcut name"; placeholder: "Shortcut name";
+            text <=> root.shortcut-name;
+            init => { self.focus-input(); }
+            accepted(text) => { root.save(); }
+        }
+        Button { text: "Save"; enabled: root.can-connect && root.shortcut-name != ""; clicked => { root.save(); } }
+        IconButton { icon: Icons.close; label: "Cancel saving"; clicked => { root.saving = false; root.shortcut-name = ""; } }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Button { text: "Open VNC tab"; horizontal-stretch: 1; kind: 1; enabled: root.can-connect; clicked => { HostTools.embedded(-1); } }
+        if !root.saving: Button { text: "Save…"; enabled: root.can-connect; clicked => { root.saving = true; } }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Button { text: "External viewer"; enabled: root.can-connect; clicked => { HostTools.forward(-1, true); } }
+        Button { text: "Forward only"; enabled: root.can-connect; clicked => { HostTools.forward(-1, false); } }
+    }
+}
+
+component VncLine inherits Rectangle {
+    in property <VncRow> item;
+    callback fill(bool);
+    property <bool> saved: root.item.name != "";
+    property <string> endpoint: root.item.endpoint;
+    height: root.saved ? 46px : 34px;
+    border-radius: 5px;
+    background: hit.has-hover || actions.is-open ? Theme.hover : transparent;
+    function connect() {
+        if HostTools.loading { return; }
+        root.fill(false);
+        HostTools.embedded(-1);
+    }
+    accessible-role: button;
+    accessible-label: "Open VNC " + root.item.name + " " + root.endpoint;
+    accessible-action-default => { root.connect(); }
+    ActionFocus { activated => { root.connect(); } }
+    hit := TouchArea {
+        enabled: !HostTools.loading;
+        clicked => { root.connect(); }
+    }
+    HorizontalLayout {
+        padding-left: 5px;
+        spacing: 6px;
+        cross-axis-alignment: center;
+        Icon { source: Icons.theme-system; colorize: root.saved ? Theme.accent : Theme.text-2; }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            if root.saved: Label { text: root.item.name; font-weight: 600; }
+            Label { text: root.endpoint; font-size: root.saved ? 12px : 13px; color: root.saved ? Theme.text-2 : Theme.text; }
+        }
+        IconButton { icon: Icons.more; label: "Options for " + root.endpoint; clicked => { actions.show(); } }
+    }
+    actions := PopupWindow {
+        x: root.width - self.width;
+        y: root.height - 3px;
+        width: 184px;
+        Rectangle { background: Theme.raised; border-radius: 7px; border-color: Theme.border; border-width: 1px; }
+        VerticalLayout {
+            padding: 5px;
+            MenuAction { icon: Icons.chevron-up; text: "Use in form"; chosen => { actions.close(); root.fill(false); } }
+            MenuAction { icon: root.saved ? Icons.edit : Icons.plus; text: root.saved ? "Rename shortcut" : "Save shortcut"; chosen => { actions.close(); root.fill(true); } }
+            MenuAction { icon: Icons.delete; text: root.saved ? "Remove shortcut" : "Remove from history"; chosen => { actions.close(); HostTools.remove-vnc(root.item); } }
+        }
+    }
+}
+
+component VncView inherits Rectangle {
+    in property <bool> show-hint;
+    vertical-stretch: 1;
+    property <string> session: HostTools.host-id;
+    changed session => {
+        scroll.content-y = 0px;
+        form.shortcut-name = "";
+        form.saving = false;
+    }
+    function fill(item: VncRow, save: bool) {
+        HostTools.destination = item.address;
+        HostTools.vnc-port = item.port;
+        form.shortcut-name = save ? item.name : "";
+        form.saving = save;
+        scroll.content-y = 0px;
+    }
+    scroll := ScrollView {
+        content-width: self.visible-width;
+        content-height: body.preferred-height;
+        body := VerticalLayout {
+            width: scroll.visible-width;
+            alignment: start;
+            spacing: 8px;
+            form := VncForm { show-hint: root.show-hint; }
+            if HostTools.vnc-saved.length > 0: VerticalLayout {
+                Rectangle { height: 1px; background: Theme.hairline; }
+                Label { height: 30px; text: "Saved"; font-weight: 600; }
+                for row in HostTools.vnc-saved: VncLine { item: row; fill(save) => { root.fill(row, save); } }
+            }
+            if HostTools.vnc-history.length > 0: VerticalLayout {
+                Rectangle { height: 1px; background: Theme.hairline; }
+                HorizontalLayout {
+                    height: 32px;
+                    cross-axis-alignment: center;
+                    Label { text: "History"; font-weight: 600; horizontal-stretch: 1; }
+                    IconButton {
+                        icon: Icons.delete; label: "Clear VNC history";
+                        clicked => { clear-menu.show(); }
+                        clear-menu := PopupWindow {
+                            width: 170px;
+                            y: parent.height; x: parent.width - self.width;
+                            Rectangle { background: Theme.raised; border-radius: 7px; border-width: 1px; border-color: Theme.border; }
+                            VerticalLayout {
+                                padding: 5px;
+                                MenuAction { text: "Clear history"; icon: Icons.delete; chosen => { clear-menu.close(); HostTools.clear-vnc-history(); } }
+                            }
+                        }
+                    }
+                }
+                for row in HostTools.vnc-history: VncLine { item: row; fill(save) => { root.fill(row, save); } }
+            }
+        }
+    }
+}
+
+export component HostPanel inherits VerticalLayout {
+    property <bool> ports: Shell.host-panel == 3;
+    property <bool> containers: Shell.host-panel == 4;
+    property <bool> compact: self.height < 510px;
+    padding: root.compact ? 8px : 12px;
+    spacing: root.compact ? 5px : 9px;
+    Timer {
+        interval: 5s;
+        running: root.ports && HostTools.auto-refresh && HostTools.host-id != "" && !HostTools.loading && Shell.overlay == 0;
+        triggered => { HostTools.reload-ports(); }
+    }
+    HorizontalLayout {
+        height: 32px;
+        spacing: 5px;
+        cross-axis-alignment: center;
+        SegmentedControl {
+            width: parent.width - 33px;
+            options: ["Ports", "Containers", "VNC"];
+            current: Shell.host-panel - 3;
+            selected(index) => { if index != Shell.host-panel - 3 { Shell.open-tool-panel(index + 3); } }
+        }
+        IconButton { icon: Icons.close; label: "Hide host tools"; clicked => { Shell.close-host-panel(); } }
+    }
+    HorizontalLayout {
+        height: 32px;
+        spacing: 5px;
+        cross-axis-alignment: center;
+        HostSelect {
+            horizontal-stretch: 1; label: "Host";
+            empty-text: "No connected SSH hosts";
+            current-id: HostTools.host-id; options: HostTools.hosts;
+            selected(id) => { HostTools.choose-host(id); }
+        }
+        if HostTools.loading: Spinner { }
+        if root.ports || root.containers: IconButton {
+            icon: Icons.refresh; label: "Refresh";
+            enabled: !HostTools.loading && HostTools.host-id != "";
+            clicked => { HostTools.refresh(); }
+        }
+    }
+    if HostTools.error != "" || HostTools.notice != "": Text {
+        text: HostTools.error != "" ? HostTools.error : HostTools.notice;
+        color: HostTools.error != "" ? Theme.warning : Theme.text-2;
+        font-size: 12px; wrap: word-wrap; max-height: 44px; overflow: elide;
+    }
+    if root.ports || root.containers: InventoryView { ports: root.ports; }
+    if Shell.host-panel == 5: VncView { show-hint: !root.compact || HostTools.forwards.length == 0; }
+    if !root.containers && HostTools.forwards.length > 0: ActiveForwards { compact: root.compact; }
+}

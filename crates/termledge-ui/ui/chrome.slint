@@ -15,6 +15,11 @@ export global Shell {
     in-out property <int> overlay: 0;
     // Panel shown by overlay 6. 0=File Transfer, 1=Tunnels, 2=Snippets
     in-out property <int> active-tool-panel: 0;
+    // Independent of modal overlays. 0=hidden, 3=Ports, 4=Containers, 5=VNC.
+    in property <int> host-panel;
+    in-out property <length> host-width: 304px;
+    in-out property <int> last-host-panel: 3;
+    callback close-host-panel();
     // 0=Sidebar, 1=Modal
     in-out property <int> tool-panels-mode: 0;
     in property <string> active-workspace-name: "Work";
@@ -39,7 +44,7 @@ export global Shell {
     callback open-workspace-settings();
     callback open-overlay(int);
     callback close-overlay();
-    // 0=File Transfer, 1=Tunnels, 2=Snippets
+    // 0=File Transfer, 1=Tunnels, 2=Snippets, 3=Ports, 4=Containers, 5=VNC
     callback open-tool-panel(int);
     callback vault-clicked();
     callback minimize();
@@ -240,7 +245,7 @@ component Tab inherits Rectangle {
     }
 }
 
-component MenuAction inherits Rectangle {
+export component MenuAction inherits Rectangle {
     in property <image> icon;
     in property <string> text;
     in property <bool> current;
@@ -370,6 +375,21 @@ component ToolMenu inherits BarButton {
                 icon: Icons.snippet;
                 text: "Snippets";
                 chosen => { tools.close(); Shell.open-tool-panel(2); }
+            }
+            MenuAction {
+                icon: Icons.serial-port;
+                text: "Ports";
+                chosen => { tools.close(); Shell.open-tool-panel(3); }
+            }
+            MenuAction {
+                icon: Icons.ssh-host;
+                text: "Containers";
+                chosen => { tools.close(); Shell.open-tool-panel(4); }
+            }
+            MenuAction {
+                icon: Icons.theme-system;
+                text: "VNC";
+                chosen => { tools.close(); Shell.open-tool-panel(5); }
             }
             if root.compact && Workspace.can-split: MenuAction {
                 icon: Icons.split-right;
@@ -646,6 +666,15 @@ export component TopBar inherits Rectangle {
             }
 
             ToolMenu { compact: root.compact; }
+            BarButton {
+                icon: Icons.panel-right;
+                label: Shell.host-panel == 0 ? "Show host tools" : "Hide host tools";
+                active: Shell.host-panel != 0;
+                clicked => {
+                    if Shell.host-panel == 0 { Shell.open-tool-panel(Shell.last-host-panel); }
+                    else { Shell.close-host-panel(); }
+                }
+            }
             if Shell.tunnels-active > 0 && root.width >= 940px: CountPill {
                 icon: Icons.tunnel;
                 count: Shell.tunnels-active;

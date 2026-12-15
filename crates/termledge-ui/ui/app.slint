@@ -13,13 +13,16 @@ import { Tunnels, TunnelsPanel } from "tunnels.slint";
 import { Overlays, CommandPalette, QuickConnectModal, WorkspacePopover, WorkspaceSettingsModal, BroadcastProdModal } from "overlays.slint";
 import { Vault, VaultModal } from "vault.slint";
 import { Snippets, SnippetsPanel, SnippetVarModal } from "snippets.slint";
+import { HostTools, HostPanel, HostRow, ForwardRow, VncRow } from "host_tools.slint";
+import { DesktopView, RemoteDesktop } from "vnc.slint";
+export { RemoteDesktop }
 import { SyncState } from "sync.slint";
 
 export { Theme, Icons, Shell, Workspace, FileExplorer, HostsHome, Settings, Overlays }
 export { WorkspaceItem, TabItem, PaneItem, DividerItem, SidebarRow, ThemeSwatch, PaletteItem }
 export { FileTransfer, Tunnels, HostOption, FileEntry, TransferItem, TunnelItem }
 export { Vault, Snippets, VaultSecretItem, SnippetItem, SnippetVarItem }
-export { SyncState }
+export { SyncState, HostTools, HostRow, ForwardRow, VncRow }
 export { HostCardItem, HostGroupItem, ExplorerEntry }
 
 component ToolModal inherits Card {
@@ -29,11 +32,11 @@ component ToolModal inherits Card {
     SegmentedControl {
         x: 12px;
         y: 8px;
-        width: min(330px, parent.width - 64px);
+        width: min(360px, parent.width - 64px);
         options: ["File Transfer", "Tunnels", "Snippets"];
         current: Shell.active-tool-panel;
         selected(index) => {
-            Shell.active-tool-panel = index;
+            if index != Shell.active-tool-panel { Shell.open-tool-panel(index); }
         }
     }
 
@@ -120,6 +123,7 @@ component WorkspaceArea inherits Rectangle {
     }
 
     if Workspace.tab-kind == 1: HostsHomePage { }
+    if Workspace.tab-kind == 3: DesktopView { }
 
     if Workspace.panes.length == 0 && Workspace.tab-kind == 0: Rectangle {
         background: Theme.islands ? transparent : Theme.canvas;
@@ -151,7 +155,9 @@ export component AppWindow inherits Window {
     property <length> edge: Theme.islands ? 4px : 0px;
     // The file explorer belongs to a terminal tab; the Hosts page and File Transfer take the full width.
     property <bool> sidebar-shown: Shell.sidebar-visible && Workspace.tab-kind == 0;
-    property <length> sidebar-space: root.sidebar-shown ? Shell.sidebar-width : 0px;
+    property <length> tools-width: Shell.host-panel == 0 ? 0px : min(Shell.host-width, root.width - (root.sidebar-shown ? 440px : 400px));
+    property <length> tools-space: root.tools-width > 0px ? root.tools-width + (Theme.islands ? 8px : 0px) : 0px;
+    property <length> sidebar-space: root.sidebar-shown ? min(Shell.sidebar-width, root.width - root.tools-space - 244px) : 0px;
     property <length> area-x: Theme.islands ? (root.sidebar-shown ? 8px + root.sidebar-space + root.edge : root.edge) : root.sidebar-space;
 
     title: "TermLedge";
@@ -317,8 +323,34 @@ export component AppWindow inherits Window {
         WorkspaceArea {
             x: root.area-x;
             y: top-bar.height;
-            width: max(0px, parent.width - root.area-x - root.edge);
+            width: max(0px, parent.width - root.area-x - root.edge - root.tools-space);
             height: max(0px, parent.height - top-bar.height - root.edge);
+        }
+
+        if Shell.host-panel != 0: Rectangle {
+            x: parent.width - self.width - (Theme.islands ? 8px : 0px);
+            y: top-bar.height;
+            width: root.tools-width;
+            height: parent.height - self.y - (Theme.islands ? 8px : 0px);
+            background: Theme.chrome;
+            border-radius: Theme.islands ? 10px : 0px;
+            border-width: Theme.islands ? 1px : 0px;
+            border-color: Theme.frame-border;
+            clip: true;
+            HostPanel { }
+        }
+        if Shell.host-panel != 0: TouchArea {
+            x: parent.width - root.tools-width - (Theme.islands ? 13px : 3px);
+            y: top-bar.height;
+            width: 6px;
+            height: parent.height - self.y;
+            mouse-cursor: col-resize;
+            Rectangle { width: 1px; background: parent.has-hover || parent.pressed ? Theme.accent : Theme.hairline; }
+            moved => {
+                if self.pressed {
+                    Shell.host-width = clamp(root.tools-width + self.pressed-x - self.mouse-x, 280px, min(540px, root.width - (root.sidebar-shown ? 440px : 400px)));
+                }
+            }
         }
 
         if root.sidebar-shown: TouchArea {

@@ -3,6 +3,7 @@ import { Icons } from "icons.slint";
 import { PaneItem } from "types.slint";
 import { Button, Card, Icon, IconButton, Label, Motion, ProgressStrip } from "controls.slint";
 import { Shell } from "chrome.slint";
+import { FileExplorer } from "sidebar.slint";
 import { Workspace } from "workspace.slint";
 import { Settings } from "settings.slint";
 
@@ -534,6 +535,26 @@ export component TerminalPane inherits Rectangle {
                 image-fit: preserve;
             }
 
+            path-drop := DropArea {
+                enabled: Shell.overlay == 0 && !root.pane.host-key-active && !root.pane.connecting && !root.pane.reconnecting;
+                can-drop(event) => {
+                    return FileExplorer.accepts-path(root.pane.id, event.data) ? DragAction.copy : DragAction.none;
+                }
+                dropped(event) => {
+                    if FileExplorer.drop-path(root.pane.id, event.data) {
+                        Workspace.pane-focused(root.pane.id);
+                        scope.focus();
+                        return DragAction.copy;
+                    }
+                    return DragAction.none;
+                }
+            }
+            if path-drop.has-drag: Rectangle {
+                background: Theme.accent-soft;
+                border-color: Theme.accent;
+                border-width: 2px;
+                border-radius: 6px;
+            }
             TouchArea {
                 mouse-cursor: text;
                 pointer-event(event) => {
@@ -554,7 +575,9 @@ export component TerminalPane inherits Rectangle {
                     Workspace.term-pointer(root.pane.id, 5, self.mouse-x, self.mouse-y);
                 }
                 scroll-event(event) => {
-                    Workspace.term-scroll(root.pane.id, event.delta-y / 1px);
+                    if Shell.overlay == 0 && !root.pane.host-key-active {
+                        Workspace.term-scroll(root.pane.id, event.delta-y / 1px, self.mouse-x, self.mouse-y, event.modifiers.shift);
+                    }
                     return accept;
                 }
             }
@@ -733,6 +756,25 @@ export component PaneHost inherits Rectangle {
             overflow: elide;
             color: @linear-gradient(90deg, Theme.text-2 0, Theme.text-2 self.s0, Theme.text self.s1, Theme.text-2 self.s2, Theme.text-2 1);
             accessible-role: none;
+        }
+    }
+    if root.pane.paste-notice != "" && !root.pane.host-key-active: Rectangle {
+        x: parent.width - self.width - 12px;
+        y: parent.height - self.height - 10px;
+        width: min(max(0px, parent.width - 24px), paste-label.preferred-width + 20px);
+        height: paste-label.preferred-height + 12px;
+        border-radius: 5px;
+        background: Theme.raised;
+        border-color: Theme.hairline;
+        border-width: 1px;
+        paste-label := Text {
+            x: 10px;
+            y: 6px;
+            width: max(0px, parent.width - 20px);
+            text: root.pane.paste-notice;
+            color: Theme.text;
+            font-size: 12px;
+            wrap: word-wrap;
         }
     }
     if root.pane.find-open && !root.pane.host-key-active: FindBar {
